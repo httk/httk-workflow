@@ -83,6 +83,58 @@ A root `httk_workflow.toml` is still a single package. A `REMOTE:WS` workspace
 gets the pinned repository URI and expands it there. `httk job new
 --workflow` and `httk workflow show` still need `#subdir`.
 
+## Upgrade installed workflows
+
+An installation records the URI it was installed from when that URI names a
+branch, a tag or the default branch (`tracks` in `httk workflow list --json`).
+`httk workflow upgrade` installs each tracked URI again, so a workspace follows
+its branches:
+
+```console
+httk workflow upgrade --workspace WS
+httk workflow upgrade --workspace WS vasp.relax vasp.static@main
+```
+
+Without a selector, every installation that tracks a URI is upgraded, each URI
+once, and a plugin repository installed by its root URI is upgraded as a whole.
+A SELECTOR (an id, a short name or `NAME@REF`) upgrades the URIs that the
+installations it names track (every installation of a short name, not only
+the newest). Each line printed is `ID<TAB>NAME<TAB>STATUS`. When a tracked URI
+resolves to a commit that is already installed with the same sources and calls,
+that installation is `unchanged` and kept exactly as it is, whatever it was
+installed from: a commit pinned on purpose stays pinned, and a tag and a branch
+at one commit do not reinstall each other. A new commit is `installed` beside
+the old installation, which the jobs that use it keep, and becomes the newest
+installation of its short name. A tag normally still names the same commit, so
+its installation stays. Old installations are removed only by
+`httk workflow uninstall`.
+
+`upgrade` installs declared calls and builds a `[workflow.build]` package as
+`install` does; `--no-calls` and `--no-build` skip them, as for an installation
+made with them. A kept installation is not rebuilt (`httk workflow build`
+builds it).
+
+An installation records one URI, that of its last install, as it keeps one
+reference: installing its commit again by another URI (`@main`, then `@v1` at
+the same commit) makes it track the latter. It tracks nothing when it was
+installed from a full commit hash, a package directory, a runner file or a
+workflow name known on this machine, or when it is a copy from another
+workspace. `upgrade` leaves those as they are and names them in one `notice:`
+line. A call installed with another workflow tracks nothing either and is not
+named: the caller's new version binds its calls. To track a branch, install the
+workflow again by its URI once. Installations made before `tracks` existed
+track nothing.
+
+On a `REMOTE:WS` workspace, `upgrade` runs on the remote, which fetches the
+tracked URIs itself. A remote install records the URI given to the local
+`httk workflow install`, though the remote installs the commit resolved locally.
+
+`upgrade` acts on one workspace. A machine's own workflows are upgraded where
+they come from: `httk plugin install --force SOURCE` replaces a plugin,
+`pip install --upgrade` a pip-installed workflow repository, and
+`httk workflow fetch URI` fetches a branch's new commit into this machine's
+cache, where its short name then selects it.
+
 `httk workflow show URI` fetches and describes without installing: it
 describes a workflow installed in the workspace, and anything else as this
 machine resolves it.
@@ -111,8 +163,8 @@ workflows registered in-process and points plugin workflows to
 Within a workspace, `--workflow vasp.relax` selects the installation with that
 short name; when several installations share it, the most recently installed
 one. `--workflow vasp.relax@REF` selects among them by the tag or branch
-the installation was made from (as given to `httk workflow install`; an
-install on a remote workspace records none), or by at least seven characters
+the installation was made from (as given to `httk workflow install`), or by
+at least seven characters
 of its pinned commit, as in `vasp.relax@wf-v0.2.0` or `vasp.relax@561f44b`.
 An installation keeps one reference, the tag or branch of its last install
 (none when last installed by commit): two tags at one commit are one

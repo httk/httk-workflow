@@ -80,7 +80,7 @@ object: `daemon set WORKSPACE KEY=VALUE... [--add K=V] [--remove K=V]` and
 | Workspace application settings | `workspace show [KEY...]` | `workspace set KEY=VALUE...`, `workspace unset KEY...` | `workspace forget NAME` keeps files; `workspace delete NAME` deletes them after confirmation |
 | Workspace policy | `workspace show policy.KEY` | `workspace set policy.KEY=JSON...`; `workspace unset policy.KEY` restores the default | Required format members cannot be deleted |
 | Workflow preludes | `workspace show prelude.WORKFLOW_ID` | `workspace set prelude.WORKFLOW_ID=TEXT\|@FILE`, `workspace unset prelude.WORKFLOW_ID` | Unset a workflow's prelude |
-| Installed workflows | `workflow list`, `workflow show` | `workflow install` | `workflow uninstall` |
+| Installed workflows | `workflow list`, `workflow show` | `workflow install`, `workflow upgrade` | `workflow uninstall` |
 | Launcher | `launcher show NAME` | `launcher set NAME KEY=VALUE...`, `launcher unset NAME KEY...`; `set --add` / `--remove` for confinement path lists | `launcher remove NAME` |
 | Remote | `remote show NAME` | `remote set NAME KEY=VALUE...`, `remote unset NAME KEY...`, including private credentials | `remote remove NAME` |
 | User configuration | `config show` | `config set KEY=VALUE...`, `config unset KEY...`; `set --add` / `--remove` for `machine_names` | Unset its configurable keys |
@@ -112,7 +112,7 @@ workspace, the far side resolves the plain name in its own registry.
 
 Remote-capable commands (workspace status, settings, `gc`, `check`, `repair`,
 `job list`, `show`, `log`, `why`, `request` and `delete`, `workflow list`,
-`show`, `install`, `uninstall` and `build`, and `run`) go through the adapter. Jobs are created locally, moved with
+`show`, `install`, `upgrade`, `uninstall` and `build`, and `run`) go through the adapter. Jobs are created locally, moved with
 `push` and brought back with `pull` (or `job move` in general).
 
 ## Workspaces
@@ -261,11 +261,12 @@ in `workflows/<slug>--<h16>/` and are selected by id, short name (the most
 recently installed one of that name) or `NAME@REF` (see
 [Short names](workflow_uris.md#short-names)).
 
-### `install`, `uninstall`, `fetch` and `forget`
+### `install`, `upgrade`, `uninstall`, `fetch` and `forget`
 
 | Command | What it does | Notable options |
 | --- | --- | --- |
 | `workflow install SOURCE...` | install into a workspace: a package directory, a git URI, a runner file or workflow document (installed ad hoc), or a workflow name known here; a git URI without `#SUBDIR` whose repository root carries `httk_plugin.toml` installs every workflow that plugin lists; declared calls are installed too (call slot defaults never are: a `notice:` names each one not installed) and a `[workflow.build]` package is built | `--workspace`, `--no-calls`, `--no-build`, `--language`, `--json`, `--adapter-timeout` |
+| `workflow upgrade [SELECTOR...]` | install again the branch, tag or default-branch URI each installation tracks (every tracking installation without a selector; a plugin repository as a whole); an unchanged commit is kept, a new one installed beside the old installation; what tracks nothing is named in one `notice:` | `--workspace`, `--no-calls`, `--no-build`, `--json`, `--adapter-timeout` |
 | `workflow uninstall SELECTOR...` | remove installed workflows by id, short name or `NAME@REF`; a selector several installations share is refused | `--workspace`, `--check` (warn about unfinished jobs using it), `--json` |
 | `workflow fetch URI...` | fetch git workflows into this machine's cache, without a workspace | `--json` |
 | `workflow forget SELECTOR...` | forget fetched git workflows on this machine (a pinned URI removes that commit, an unpinned URI or a short name its whole lineage) | `--json` |
@@ -279,7 +280,9 @@ httk workflow install --workspace kappa:runs ./my-workflow
 The command prints `ID<TAB>NAME` per installed workflow. A git source is
 installed under its canonical URI pinned to the full commit. A `REMOTE:WS`
 workspace gets the source pushed through the remote's adapter (a git source is
-fetched there by its pinned URI). Without `--workspace`, `install`,
+fetched there by its pinned URI). `upgrade` prints `ID<TAB>NAME<TAB>STATUS`
+(`installed` or `unchanged`) and runs on the remote for a `REMOTE:WS`
+workspace. Without `--workspace`, `install`, `upgrade`,
 `uninstall` and `build` use the default workspace like every other command,
 creating the per-user default when it is missing (as `job new` does); when the
 project's recorded default does not resolve, `install` names `workflow fetch`

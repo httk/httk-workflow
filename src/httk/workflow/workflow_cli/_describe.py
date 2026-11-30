@@ -1,6 +1,6 @@
-"""The workflow list, show, install, uninstall, fetch and forget commands: a workspace's store and this machine.
+"""The workflow list, show, install, upgrade, uninstall, fetch and forget commands: a workspace's store and this machine.
 
-``list``, ``show``, ``install`` and ``uninstall`` act on the store of installed
+``list``, ``show``, ``install``, ``upgrade`` and ``uninstall`` act on the store of installed
 workflows (``workflows/<slug>--<h16>/``) of the workspace every command
 defaults to (the enclosing workspace, this project's workspace, or the per-user
 default); a ``REMOTE:WS`` workspace is reached through the remote's adapter.
@@ -476,6 +476,7 @@ def _installed_row(installed: _store.Installed) -> dict[str, object]:
         "name": installed.name,
         "source": record.get("source"),
         "reference": record.get("reference"),
+        "tracks": record.get("tracks"),
         "tree_sha256": record.get("tree_sha256"),
         "installed_at": record.get("installed_at"),
         "builds": sorted(path.parent.name for path in builds.glob("*/build.json")),
@@ -894,9 +895,11 @@ def handle_workflow_install(arguments: argparse.Namespace, context: Any) -> int:
         present = {installed.id for installed in _store.list_installed(workspace)}
         for source in arguments.sources:
             try:
+                # The members are installed by pinned id: the tag or branch given here is recorded for NAME@REF,
+                # and the URI given here (a remote's client sends it with --tracks) is what workflow upgrade installs.
+                tracks = _tracks_option(arguments, source) or _store.tracked_uri(source)
+                reference = _store._git_reference(tracks or source)
                 targets, siblings = _install_targets(source)
-                # The members are installed by pinned id: the tag or branch given here is recorded for NAME@REF.
-                reference = _store._git_reference(source)
                 for target in targets:  # a plugin root's members; stop at the first failure
                     with _stdout_to_stderr(arguments.json):
                         installed = _store.install(
@@ -908,6 +911,7 @@ def handle_workflow_install(arguments: argparse.Namespace, context: Any) -> int:
                             language=arguments.format,
                             siblings=siblings,
                             reference=reference,
+                            tracks=tracks,
                         )
                     rows.append(_installed_row(installed))
                     done.append(installed)
@@ -924,6 +928,119 @@ def handle_workflow_install(arguments: argparse.Namespace, context: Any) -> int:
         for notice in _store.slot_default_notices(workspace, installed):
             print(f"notice: {notice}", file=sys.stderr)
     _print_rows(rows, arguments, lambda row: f"{row['id']}\t{row['name']}")
+    return 1 if failed else 0
+
+
+def _tracks_option(arguments: argparse.Namespace, source: str) -> str | None:
+    """Return the checked ``--tracks`` URI a remote's client sends with the pinned git source it resolved."""
+
+    if arguments.tracks is None:
+        return None
+    tracks = _store.tracked_uri(arguments.tracks)
+    pinned = parse_git_uri(source) if source.startswith("git+") else None
+    tracked = None if tracks is None else parse_git_uri(tracks)
+    if (
+        tracked is None
+        or pinned is None
+        or not pinned.pinned
+        or (pinned.repository, pinned.subdir) != (tracked.repository, tracked.subdir)
+    ):
+        raise ValueError(f"--tracks {arguments.tracks} does not name a branch or tag of the pinned source {source}")
+    return tracks
+
+
+_UNTRACKED = (
+    "tracks no branch or tag: it was installed from a commit, a package directory, a file or a workflow name, "
+    "as a call of another workflow, or as a copy from another workspace; install it again by its git URI to track one"
+)
+
+
+def handle_workflow_upgrade(arguments: argparse.Namespace, context: Any) -> int:
+    """Install again the git URI each tracking installation of the workspace was installed from.
+
+    :param arguments: The parsed ``upgrade`` arguments.
+    :param context: The invocation context.
+    :return: The process exit status.
+    """
+
+    binding, root = _resolve_binding(arguments, context)
+    if root is None:
+        assert binding is not None
+        # The remote resolves the tracked URIs itself, as it fetches the pinned URIs of an install.
+        flags = [flag for flag in ("--no-calls", "--no-build") if getattr(arguments, flag[2:].replace("-", "_"))]
+        return _remote_relay(binding, context, arguments, "upgrade", *flags, *arguments.selectors)
+    workspace = _modifiable(arguments, context, action="upgrade workflows in it")
+    installations = _store.list_installed(workspace)
+    failed = False
+    chosen: list[_store.Installed] = []
+    for selector in arguments.selectors:
+        found = _store.lookup(workspace, selector)
+        # A short name or NAME@REF selects every installation of it that tracks a URI, not only the newest.
+        tracking = [
+            other
+            for other in ([found] if found is not None and found.name != selector else [])
+            + _store._candidates(installations, selector)
+            if isinstance(other.record.get("tracks"), str)
+        ]
+        if not tracking:
+            failed = True
+            print(f"{selector}: {'is not installed' if found is None else f'{found.id} {_UNTRACKED}'}", file=sys.stderr)
+        chosen.extend(tracking)
+    if not arguments.selectors:
+        chosen = [found for found in installations if isinstance(found.record.get("tracks"), str)]
+        # A call is upgraded with its caller, whose new version binds its calls anew.
+        called = {
+            callee
+            for found in installations
+            if isinstance(calls := found.record.get("calls"), dict)
+            for callee in calls.values()
+        }
+        untracked = [found.id for found in installations if found not in chosen and found.id not in called]
+        if untracked:
+            shown = ", ".join(untracked[:10]) + (f" and {len(untracked) - 10} more" if len(untracked) > 10 else "")
+            print(f"notice: left as installed: {shown}; each {_UNTRACKED}", file=sys.stderr)
+    # One install per tracked URI, in the order of its newest installation, so the short names keep their order.
+    order: dict[str, tuple[float, str]] = {}
+    for found in chosen:
+        uri = cast(str, found.record["tracks"])
+        order[uri] = max(order.get(uri, _store._installed_order(found)), _store._installed_order(found))
+    before = {found.id: found.record.get("installed_at") for found in installations}
+    rows: list[dict[str, object]] = []
+    done: list[_store.Installed] = []
+    warned: set[str] = set()
+    with _kernel.register_owner(
+        workspace, kind="cli", label="workflow upgrade", allocation=None, advertised={}
+    ) as owner:
+        for uri in sorted(order, key=order.__getitem__):
+            try:
+                targets, siblings = _install_targets(uri)
+                for target in targets:  # a plugin root's members; stop at the first failure
+                    with _stdout_to_stderr(arguments.json):
+                        installed = _store.install(
+                            workspace,
+                            owner,
+                            target,
+                            calls=not arguments.no_calls,
+                            build=not arguments.no_build,
+                            siblings=siblings,
+                            reference=_store._git_reference(uri),
+                            tracks=uri,
+                            upgrade=True,
+                        )
+                    unchanged = before.get(installed.id) == installed.record.get("installed_at")
+                    if not unchanged and installed.id in before and installed.id not in warned:
+                        warned.add(installed.id)
+                        _warn_reinstalled(workspace, installed.id)
+                    if all(row["id"] != installed.id for row in rows):  # several URIs may resolve to one commit
+                        rows.append({**_installed_row(installed), "status": "unchanged" if unchanged else "installed"})
+                        done.append(installed)
+            except _ERRORS as exc:
+                failed = True
+                print(f"{uri}: {exc}", file=sys.stderr)
+    for installed in done:
+        for notice in _store.slot_default_notices(workspace, installed):
+            print(f"notice: {notice}", file=sys.stderr)
+    _print_rows(rows, arguments, lambda row: f"{row['id']}\t{row['name']}\t{row['status']}")
     return 1 if failed else 0
 
 
@@ -966,7 +1083,9 @@ def _install_remote(binding: WorkspaceBinding, context: Any, arguments: argparse
         try:
             local = _push_source(source)
             if isinstance(local, str):
-                tail = [local]
+                # The far side records the URI given here, so workflow upgrade there installs it again.
+                tracks = _store.tracked_uri(source) if source.startswith("git+") else None
+                tail = [local] if tracks is None else ["--tracks", tracks, local]
             else:
                 destination = f"{root.rstrip('/')}/{WORKSPACE_DIRECTORY}/tmp/push.{uuid.uuid4().hex}/{local.name}"
                 pushed = run_adapter(
@@ -988,6 +1107,8 @@ def _install_remote(binding: WorkspaceBinding, context: Any, arguments: argparse
             continue
         sys.stdout.write(str(result.get("stdout", "")))
         sys.stderr.write(str(result.get("stderr", "")))
+        if result.get("returncode") == 2 and "unrecognized arguments" in str(result.get("stderr", "")):
+            sys.stderr.write("the remote may run an older httk-workflow; upgrade it\n")
         status = max(status, int(result.get("returncode", 0) or 0))
     return status
 
@@ -1161,7 +1282,7 @@ def build_show_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPa
 
 
 def build_install_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    """Declare the ``install``, ``uninstall``, ``fetch`` and ``forget`` workflow commands."""
+    """Declare the ``install``, ``upgrade``, ``uninstall``, ``fetch`` and ``forget`` workflow commands."""
 
     install = _leaf(
         subparsers,
@@ -1189,6 +1310,32 @@ def build_install_parser(subparsers: argparse._SubParsersAction[argparse.Argumen
         "--language", dest="format", metavar="LANGUAGE", help="force LANGUAGE for a bare workflow document or directory"
     )
     install.add_argument("--consume", action="store_true", help=argparse.SUPPRESS)
+    install.add_argument("--tracks", metavar="URI", help=argparse.SUPPRESS)
+    upgrade = _leaf(
+        subparsers,
+        "upgrade",
+        summary="install workflows again from the branch or tag they track",
+        description=(
+            "Install again the git URI that each installation tracks: the branch, tag or default branch a git "
+            "workflow was installed from (httk workflow list --json shows it as tracks). Without SELECTOR every "
+            "installation that tracks one is upgraded, a plugin repository's workflows together. An installation "
+            "whose tracked URI still resolves to an installed commit with the same sources is kept as it is; a new "
+            "commit is installed beside the old installation, which its jobs keep using, and becomes the newest "
+            "installation of its short name. Installations from a commit, a package directory, a file or a workflow name, calls installed "
+            "with another workflow, and copies from other workspaces track nothing and are left as they are. A "
+            "REMOTE:WS workspace is upgraded on the remote, which fetches the tracked URIs itself"
+        ),
+        handler=handle_workflow_upgrade,
+    )
+    upgrade.add_argument(
+        "selectors",
+        metavar="SELECTOR",
+        nargs="*",
+        help="an installed id, short name or NAME@REF (default: every installation that tracks a branch or tag)",
+    )
+    _add_store_options(upgrade, "the workspace to upgrade")
+    upgrade.add_argument("--no-calls", action="store_true", help="do not install the declared calls")
+    upgrade.add_argument("--no-build", action="store_true", help="do not build a [workflow.build] package")
     uninstall = _leaf(
         subparsers,
         "uninstall",

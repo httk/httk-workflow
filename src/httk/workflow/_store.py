@@ -87,6 +87,7 @@ __all__ = [
     "slot_default_notices",
     "source_digest",
     "stale_replacements",
+    "tracked_uri",
     "uninstall",
 ]
 
@@ -347,6 +348,20 @@ def _git_reference(text: str) -> str | None:
         return None
     uri = parse_git_uri(text)
     return None if uri.pinned else uri.ref
+
+
+def tracked_uri(text: str) -> str | None:
+    """Return the canonical git URI an install of *text* tracks: one naming a branch, a tag or the default branch.
+
+    :param text: An install source.
+    :return: The canonical URI, or ``None`` for a URI pinned to a full commit or a source other than a git URI.
+    :raises ValueError: If *text* is an invalid git URI.
+    """
+
+    if not text.startswith("git+"):
+        return None
+    uri = parse_git_uri(text)
+    return None if uri.pinned else str(uri)
 
 
 def _selected_by(found: Installed, ref: str) -> bool:
@@ -847,6 +862,7 @@ def _record(
     calls: Mapping[str, str],
     slots: Mapping[str, str | None],
     provider: WorkflowProvider,
+    tracks: str | None = None,
 ) -> dict[str, object]:
     """Return the ``install.json`` content of one installation."""
 
@@ -857,6 +873,7 @@ def _record(
         "name": name,
         "source": source,
         "reference": reference,
+        "tracks": tracks,
         "tree_sha256": tree_sha256,
         "installed_at": datetime.now(UTC).isoformat(),
         "calls": dict(calls),
@@ -882,6 +899,8 @@ def install(
     reference: str | None = None,
     by_name: bool = False,
     reuse: bool = False,
+    tracks: str | None = None,
+    upgrade: bool = False,
 ) -> Installed:
     """Install (or reinstall, replacing) a workflow package in the workspace.
 
@@ -912,6 +931,11 @@ def install(
         resolved (a git URI fetched), but when an installation of its id is already the newest of its short name,
         made from the same reference, of the same sources, binding the same calls and slot defaults, and built
         where a build is asked for, it is returned as it is.
+    :param tracks: Record this git URI (see :func:`tracked_uri`) as the one ``workflow upgrade`` installs again; by
+        default that of a source naming a branch, a tag or the default branch, never for a call installed with it.
+    :param upgrade: Keep an installation of the resolved id as *reuse* does, but whatever reference it was made from,
+        whether or not it is the newest of its short name or built, and with its uninstalled calls recorded as
+        written (``workflow upgrade``: an unchanged commit is kept with its record as it is).
     :return: The installation.
     :raises ValueError: For an unresolvable or invalid source, a job's ``embedded:`` id, a symlink or special file
         in the package, a package registered in-process only, a call cycle, or a fixed-call target with a
@@ -933,6 +957,8 @@ def install(
         reference=reference,
         by_name=by_name,
         reuse=reuse,
+        tracks=tracks,
+        upgrade=upgrade,
     )
 
 
@@ -951,6 +977,8 @@ def _install(
     caller: str | None = None,
     by_name: bool = False,
     reuse: bool = False,
+    tracks: str | None = None,
+    upgrade: bool = False,
 ) -> Installed:
     with _scratch(owner) as work:
         sibling = siblings.get(os.fspath(source))
@@ -963,6 +991,8 @@ def _install(
             )
         if reference is None:
             reference = _git_reference(origin)
+        if tracks is None and not stack:
+            tracks = tracked_uri(origin)
         if workflow_id in stack:
             raise ValueError(f"workflow calls form a cycle: {' -> '.join((*stack, workflow_id))}")
         if caller is not None:
@@ -971,8 +1001,8 @@ def _install(
             )
         if stack and (installed := lookup(workspace, workflow_id)) is not None and installed.id == workflow_id:
             return installed  # a callee already installed under its resolved id is kept
-        if reuse and not stack and calls:
-            kept = _unchanged(workspace, workflow_id, name, reference, provider, siblings, build=build)
+        if ((reuse and calls) or upgrade) and not stack:
+            kept = _unchanged(workspace, workflow_id, name, reference, provider, siblings, build=build, upgrade=upgrade)
             if kept is not None:
                 _LOGGER.info("workflow %s is installed in %s already; kept", workflow_id, kept.directory)
                 return kept
@@ -1020,7 +1050,7 @@ def _install(
             durable = barrier is not None and barrier.fsync_inline
             _copy_package(provider.directory, tree / "package", provider.build, durable=durable)
             tree_sha256 = source_digest(tree / "package")
-            record = _record(workflow_id, name, origin, reference, tree_sha256, recorded, defaults, provider)
+            record = _record(workflow_id, name, origin, reference, tree_sha256, recorded, defaults, provider, tracks)
             _fs.write_file(_fs.loc(tree / "install.json"), _encode(record), durable=durable)
             _commit(barrier, f"the workflow {workflow_id}")
         if build and provider.build is not None:
@@ -1049,6 +1079,7 @@ def _unchanged(
     siblings: Mapping[str, WorkflowProvider],
     *,
     build: bool,
+    upgrade: bool = False,
 ) -> Installed | None:
     """Return the installation of *workflow_id* that reinstalling *provider* would only repeat, if there is one.
 
@@ -1056,16 +1087,20 @@ def _unchanged(
     digest as both its record and its installed package tree, whose recorded calls and slot defaults are what the
     reinstall would record now (each call already installed), and built for this platform when *build* asks for a
     declared build (plan WORKFLOW_LOCAL_COMMANDS §2 L1.5). A callee missing its slot defaults is refused as the
-    reinstall would refuse it.
+    reinstall would refuse it. With *upgrade*, the installation of *workflow_id* need not be the newest, made from
+    *reference* or built, and a call that is not installed is compared as written.
     """
 
     found = lookup(workspace, workflow_id)
     if found is None or found.id != workflow_id or found.name != name:
         return None
-    named = [other for other in list_installed(workspace) if other.name == name]
-    newest = max(named, key=_installed_order, default=None)
-    if newest is None or newest.directory != found.directory or found.record.get("reference") != reference:
+    if not upgrade and found.record.get("reference") != reference:
         return None
+    if not upgrade:
+        named = [other for other in list_installed(workspace) if other.name == name]
+        latest = max(named, key=_installed_order, default=None)
+        if latest is None or latest.directory != found.directory:
+            return None
     assert provider.directory is not None  # _resolve refuses providers without a package directory
     recorded = found.record.get("tree_sha256")
     if recorded != source_digest(provider.directory):
@@ -1079,6 +1114,9 @@ def _unchanged(
     calls: dict[str, str] = {}
     for alias, written in (provider.calls or {}).items():
         callee = lookup(workspace, written if (sibling := siblings.get(written)) is None else sibling.workflow_id)
+        if callee is None and upgrade:
+            calls[alias] = written  # as an installation without calls records it
+            continue
         if callee is None:
             return None  # the reinstall installs it
         _require_defaults(callee.id, callee.record.get("slots"), f"[workflow.calls].{alias} of {workflow_id}")
@@ -1092,7 +1130,7 @@ def _unchanged(
         defaults[alias] = default.id if default is not None else slot.default
     if calls != found.record.get("calls") or defaults != found.record.get("slots"):
         return None
-    if build and provider.build is not None and built(found) is not True:
+    if build and not upgrade and provider.build is not None and built(found) is not True:
         return None
     return found
 

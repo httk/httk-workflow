@@ -552,7 +552,7 @@ def test_public_workflow_help_only_names_workflow_operations(capsys):
     help_text = capsys.readouterr().out
     for name in ("launcher", "remote", "config", "campaign", "seal", "manager", "run", "monitor", "postprocess"):
         assert f"    {name} " not in help_text
-    for name in ("list", "show", "install", "uninstall", "build", "fetch", "forget"):
+    for name in ("list", "show", "install", "upgrade", "uninstall", "build", "fetch", "forget"):
         assert f"    {name} " in help_text
 
 
@@ -626,6 +626,17 @@ def test_renamed_options_and_short_flags_parse_to_their_destinations(tmp_path: P
     monkeypatch.setattr(_describe, "run_adapter", adapter)
     installing = parser.parse_args(["install", "git+https://x/r", "--language", "cwl", "--workspace", "cluster:far"])
     assert _describe._install_remote(binding, _context(tmp_path), installing) == 0
+    # An unpinned git source is recorded there as the URI an upgrade installs again.
     assert invoked == [
-        [*_describe._WORKFLOW_COMMAND, "install", "--language", "cwl", "--workspace", "far", "git+https://x/r"]
+        [
+            *_describe._WORKFLOW_COMMAND,
+            "install",
+            "--language",
+            "cwl",
+            "--workspace",
+            "far",
+            "--tracks",
+            "git+https://x/r",
+            "git+https://x/r",
+        ]
     ]

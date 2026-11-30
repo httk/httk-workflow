@@ -2028,12 +2028,15 @@ file or a bare workflow document.
 
 ```json
 {"format": "httk-workflow-install", "format_version": 1, "id": "local:hello", "name": "hello",
- "source": "/home/me/hello", "reference": null, "tree_sha256": "<hex>", "installed_at": "<utc>",
+ "source": "/home/me/hello", "reference": null, "tracks": null, "tree_sha256": "<hex>", "installed_at": "<utc>",
  "calls": {"inner": "local:inner"}, "slots": {"forces": "local:pair"}, "requires": ["httk-workflow>=2.1"],
  "runner": {"command": null, "entry": "run.py", "builtin": null},
  "steps": ["start"], "initial_step": "start", "build": false}
 ```
 
+`tracks` is the canonical git URI naming a branch, tag or default branch that
+the install was given, which `workflow upgrade` installs again, or `null` (also
+in records written before it existed, and in copies from other workspaces).
 `calls` maps each fixed-call alias to the installed id it resolved to, and
 `slots` each call slot alias to its default's installed id, the default as
 written when it was not installed then (a later install of it resolves by that

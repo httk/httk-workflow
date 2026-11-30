@@ -65,13 +65,16 @@ git+https://github.com/<org>/<repo>[@<ref>][#<subdir>]
 ```console
 httk workflow install --workspace WS 'git+https://github.com/httk/workflows-vasp#vasp-relax'
 httk job new --workspace WS vasp.relax --input structure=POSCAR
+httk workflow upgrade --workspace WS
 httk workflow uninstall --workspace WS vasp.relax
 ```
 
 Installing a URI fetches the repository and installs the workflow under the
 canonical URI with the ref expanded to the full commit; every job records that
 id. Once installed, the manifest's `name` is its short name, and
-`job new URI --install` installs on first use. Only `git+https://`, `git+http://` and `git+file://`
+`job new URI --install` installs on first use. `httk workflow upgrade`
+installs a tracked branch's new commit beside the old installation
+({doc}`details <details/workflow_uris>`). Only `git+https://`, `git+http://` and `git+file://`
 URIs without credentials are accepted. Referencing a URI is consent to run its
 code with the trust of an installed plugin. A repository that also carries an
 `httk_plugin.toml` installs as a plugin with `httk plugin install`.

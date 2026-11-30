@@ -43,6 +43,7 @@ from ._describe import (
     handle_workflow_list,
     handle_workflow_show,
     handle_workflow_uninstall,
+    handle_workflow_upgrade,
 )
 from ._job import (
     build_job_parser,
@@ -208,6 +209,7 @@ __all__ = [
     "handle_workflow_list",
     "handle_workflow_show",
     "handle_workflow_uninstall",
+    "handle_workflow_upgrade",
     "handle_workspace_check",
     "handle_workspace_delete",
     "handle_workspace_forget",
