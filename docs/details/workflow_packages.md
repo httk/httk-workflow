@@ -427,7 +427,8 @@ mutated or deleted during the job), nor under a record selection
 (`collect --records`) whose structure record the import cannot embed. The
 importer version is part of the import's identity, so collecting a job again
 after upgrading *httk-workflow* adds a new import record. A store created
-before it held an import needs `--upgrade` once to add the `imports` family.
+before it held an import needs `--upgrade` once to add the `imports` family
+(and the `files` family, when it has none).
 
 ```toml
 [workflow.inputs.structure]

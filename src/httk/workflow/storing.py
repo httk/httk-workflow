@@ -371,7 +371,9 @@ def _storage_layout(
                 continue
             required_types.add(entry_type)
             if isinstance(value, StructureInput) and _embeddable(value, selected_records):
-                required_types.add("imports")
+                # The import record's original file is a FileRecord, so the store declares the
+                # files family now: rows stored before the family exists could never join it.
+                required_types.update(("imports", "files"))
         for edge in (*item.run.inputs, *item.run.artifacts, *item.run.outputs):
             required_types.add(edge.entry_type)
         for value in item.outputs.values():

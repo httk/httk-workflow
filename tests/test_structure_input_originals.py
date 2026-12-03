@@ -239,6 +239,38 @@ def test_collect_into_stores_the_original_and_its_import(tmp_path: Path, rooted:
     assert again["stored"] == report["stored"] and len(_imports(path)) == 1
 
 
+def test_a_store_with_imports_takes_postprocess_files_without_an_upgrade(tmp_path: Path) -> None:
+    """The import's original is a file row, so the store declares ``files`` from the start.
+
+    Without it the row is stored outside any family, and a later ``httk collect --postprocess``
+    into the same store is refused: the store cannot let such a row join a new ``files`` family.
+    """
+
+    pytest.importorskip("httk.store")
+    from httk.workflow import store_collected, store_postprocess
+
+    staged = {"path": "files/POSCAR", "size": len(_STAGED), "sha256": hashlib.sha256(_STAGED.encode()).hexdigest()}
+    original = {"name": "given.vasp", "size": 7, "sha256": "c" * 64}
+    # The package without its report file output, like a VASP relaxation storing a structure and an energy.
+    manifest = _MANIFEST.replace('\n[workflow.outputs.report]\nentry_type = "files"\nrole = "report"\n', "")
+    assert "[workflow.outputs.report]" not in manifest
+    no_files = (
+        "from httk.core import DataRecord\n\n\ndef collect(record):\n"
+        '    return {"relaxed_structure": DataRecord.from_value("https://example.test/energy", "total", 1.5)}\n'
+    )
+    jobs = _finished(
+        tmp_path, collect_hook=no_files, manifest=manifest, staged_files=[{**staged, "original": original}]
+    )
+    item = _only(collect(jobs, allow_job_collector=True))
+    assert not any(getattr(value, "type", None) == "files" for value in item.outputs.values())
+    path = tmp_path / "store.sqlite"
+    (report,) = store_collected([item], str(path), id_base="httk.t")
+    assert "storage_error" not in report, report
+    families = _persisted_record_order(path)
+    assert families is not None and {"imports", "files"} <= set(families)
+    assert store_postprocess([], str(path), id_base="httk.t") == []
+
+
 def test_a_job_without_an_original_stores_no_import(tmp_path: Path) -> None:
     pytest.importorskip("httk.store")
     from httk.workflow import store_collected
