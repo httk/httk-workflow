@@ -323,7 +323,9 @@ when the outcome is published. The label is mandatory and unique per parent job,
 activations; registering one twice in an attempt raises. `gather` and
 `a.children` use it to name the child. It is also the
 child's default job tag, so its payload directory is readable at a glance.
-`placement` defaults to the placement of the spawning job.
+`placement` defaults to `<this job's placement>/<this job's key>.children`, or
+to this job's own placement with the workspace setting
+`children.placement=flat`.
 
 A spawn or call whose label names an existing child of this job reuses it:
 nothing new is created, the given specification, payload and placement are

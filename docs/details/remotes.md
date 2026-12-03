@@ -28,6 +28,13 @@ $ httk remote add kappa --kind ssh \
 $ httk remote check kappa
 ```
 
+The `ssh` settings are `host`, `username` and `port` for the connection;
+`check_connectivity` (on unless `no`, `false`, `off` or `0`), which makes
+configuring log in once; `httk_command` and `cli_prelude` (see
+[Making `httk` available over SSH](#making-httk-available-over-ssh)); and
+`interactive_auth` and `connection_reuse` (see
+[Passwords and second factors](#passwords-and-second-factors)).
+
 `remote check` invokes the adapter's `install` operation. The name is
 historical: the maintained adapters only verify the remote and install nothing.
 Settings that are credentials go into `credentials.json`, which is excluded from
@@ -40,11 +47,15 @@ remote stays created and `remote set` fixes its settings.
 printing credential values. `remote list`, `remote remove` and
 `remote import-v1` cover the other common management tasks.
 
-Each push or pull is one uncompressed `tar` stream over a single ssh
-connection, however many paths it carries. The local side needs only `ssh`;
-the remote needs a POSIX `tar` on the login shell's `PATH`. A push keeps file
-modes with `tar -p`, but a pull extracts through Python's safe `tarfile`
-filters: pulled files lose group/other write and setuid/setgid bits, and pulled
+Job transfers (`httk push`, `httk pull`, `httk job move`) run over a transfer
+session (see [The transfer session](#the-transfer-session)). The adapter's own
+`push` and `pull` operations copy plain paths, such as the local workflow
+directory that `httk workflow install --workspace kappa:runs ./my-workflow`
+sends; each is one uncompressed `tar` stream over a single ssh connection,
+however many paths it carries. The local side needs only `ssh`; the remote
+needs a POSIX `tar` on the login shell's `PATH`. Such a push keeps file modes
+with `tar -p`, but a pull extracts through Python's safe `tarfile` filters:
+pulled files lose group/other write and setuid/setgid bits, and pulled
 directories take default permissions, so a setgid bit is not carried over.
 
 ### Making `httk` available over SSH
@@ -62,11 +73,12 @@ source ~/venv/bin/activate'
 
 The prelude runs under `set -e`, so a failing line aborts before anything else.
 It runs ahead of every `httk` command the adapter sends over ssh, including the
-`httk workspace status` that `remote check` uses to find httk and the adoption
-that receives a push. That command's stdin carries the pushed bundles, so a
-prelude must not read stdin, and whatever it prints on stdout comes before the
-command's JSON answer: the transfer then reports an answer it cannot read and
-keeps the holds for `--resume`. The `tar` that carries a pull runs without the
+`httk workspace status` that `remote check` uses to find httk and the transfer
+session that carries a push or a pull. The session's stdin and stdout carry its
+binary frames, so a prelude must not read stdin, and whatever it prints on
+stdout comes before the session's hello: the session then fails to open, and
+the transfer stops with nothing held. Send a prelude's own output to stderr.
+The `tar` of the adapter's `push` and `pull` operations runs without the
 prelude, since that stream must stay free of anything a prelude prints. If only the
 `httk` program is somewhere non-standard and the environment is otherwise
 ready, the narrower `httk_command=/path/to/httk` setting is enough.
@@ -521,13 +533,12 @@ Three settings describe it:
   path onto the mount and is not recommended.
 - `exec_command`: an executor prefix, parsed once with `shlex.split`, that runs
   one shell command line on the remote and relays its stdin, stdout, stderr and
-  exit status. A push streams its bundles on the executor's stdin into the
-  remote adoption, so the executor must pass stdin through (no `docker exec`
-  without `-i`, no wrapper that redirects `</dev/null`). An executor that drops
-  stdin makes the adoption read an empty stream, which it refuses: nothing
-  arrives, and the transfer reports each hold `not_moved` (a local SRC takes back
-  the jobs this run held) or, from a remote SRC, `failed` with the holds kept;
-  a hold left by an earlier run is never taken back (`failed`, held).
+  exit status. A transfer session runs over the executor's stdin and stdout,
+  so the executor must pass stdin through and carry binary data intact (no
+  `docker exec` without `-i`, no wrapper that redirects `</dev/null` or
+  rewrites line endings). Over an executor that does not, the session cannot
+  open, and the transfer stops before anything is held, with one of the
+  messages under [The transfer session](#the-transfer-session).
 
 ```console
 $ httk remote add sigma --kind mount \
@@ -798,12 +809,14 @@ print(result, workspace_id, root, binding)
 ## Writing a remote adapter
 
 A custom remote is a versioned bundle with `remote.json`, one executable named
-`adapter`, and an optional `credentials.json`. The dispatcher answers six
-operations, `configure`, `install` (the operation behind `remote check`),
-`invoke`, `push`, `pull` and `status`, with one JSON result per invocation. The
-optional `daemon` operation carries typed mailbox requests for `mount-daemon`;
-that restricted adapter refuses the four generic execution and transfer
-operations.
+`adapter`, and an optional `credentials.json`. The dispatcher answers the
+operations `configure`, `install` (the operation behind `remote check`),
+`invoke`, `push`, `pull` and `status` with one JSON result per invocation, and
+`session` by running the far-side command with its standard input and output
+connected to the caller and no result document (transfers and the monitor
+need it). The optional `daemon` operation carries typed mailbox requests for
+`mount-daemon`; that restricted adapter refuses the generic execution,
+transfer and session operations.
 
 An adapter implements transport, file movement and remote command execution,
 and leaves manager scheduling to the destination workspace's launcher. The

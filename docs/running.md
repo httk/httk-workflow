@@ -153,8 +153,8 @@ apply at once to a job no owner holds, print `queued` (exit `0`) for one an
 owner holds, and `refused` (exit `1`) when the request cannot apply. A
 succeeded job is protected: `httk job unseal` it before `job delete`.
 {doc}`restarting_jobs` covers failed jobs and failed children: what to edit,
-which request to use, how to raise a retry budget (`set_budget`), and how to
-resume a parent.
+which request to use, how to raise a retry budget (`job set JOB
+budget.max_total_attempts=N`), and how to resume a parent.
 
 A job changes hands only when its owner is proven dead: a manager that is
 killed, or whose node or allocation ended, has its jobs returned to where they

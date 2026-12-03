@@ -9,7 +9,7 @@ httk setup | identity      operator identities (core-owned)
 httk config                show | set | unset | import-v1
 
 Organize
-httk project               init | show | check | repair | manifest | verify | seal | unseal | import-v1 (core-owned)
+httk project               init | show | check | repair | manifest | verify | seal | unseal | template | export | import-v1 (core-owned)
 httk workspace             init | register | list | default | show | set | unset | status | owners | attest-dead | check | repair | gc | seal | unseal | verify | ...
 httk remote                list | add | set | unset | check | show | remove | import-v1 | take-back
 httk launcher              list | add | set | unset | check | show | remove
@@ -18,7 +18,7 @@ httk campaign              init | show | set | unset | remove
 
 Run
 httk workflow              list | show | install | upgrade | uninstall | build | fetch | forget
-httk job                   new | submit | cancel | pause | resume | restart | set | delete | detach | seal | unseal | unlock | list | show | log | why | precheck | debug | verify | move | eject | adopt
+httk job                   new | submit | cancel | pause | resume | restart | set | delete | recover | detach | seal | unseal | unlock | list | show | log | why | precheck | debug | verify | move | eject | adopt
 httk run | monitor          run managers; watch workspaces interactively
 httk push | pull            move ready jobs to a workspace, succeeded jobs back
 httk manager               status | log | cancel

@@ -64,7 +64,7 @@ an index map to a partition reproducibly, run after run.
 ```console
 $ httk job new vasp.relax --campaign \
       --input structure=structures/Si.vasp --tag silicon
-silicon--0c4f…	/…/screening-a/workspace/jobs/silicon--0c4f…
+silicon--0c4f…	/…/jobs/ready/silicon--0c4f…~p500~…
 $ httk job new vasp.relax --campaign --input-from structure structures/
 ```
 

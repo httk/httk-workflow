@@ -381,9 +381,11 @@ labels are unique per parent job). See
 ## Requirements and limits
 
 - **Installed callees.** Every workflow a job calls, transitively, is
-  installed in the job's workspace; jobs carry workflow ids, never the
-  workflows themselves, so a job moved to another workspace needs them
-  installed there too.
+  installed in the job's workspace; jobs carry workflow ids, not the
+  called workflows themselves (an embedded workflow carries only the job's own
+  workflow). `httk push`, `httk pull` and `httk job move` install the
+  workflows a moved job needs at the destination unless `--no-workflows` is
+  given; a job moved by other means needs them installed there.
 - **Workspace reachability.** `call` reads the callee's installed package
   from the workspace store and stages the child in the calling attempt's
   outcome, so the workspace root must be readable from where the step

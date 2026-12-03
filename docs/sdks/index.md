@@ -14,6 +14,14 @@ Every SDK is a bridge client that spawns `$HTTK_WORKFLOW_PYTHON -m httk.workflow
 
 The breadcrumb labels summarize the errors as ShellError; CError for C, Fortran, Ada, and C++; RustError; PerlError; and JavaError.
 
+A stop signal (`SIGTERM` or `SIGINT` from a manager drain or at the attempt's
+`maxtime`) ends a runner of any SDK without an outcome, so the manager
+classifies the attempt (`owner_lost` for a drain, `timeout` at `maxtime`) and
+the job's retry policy applies. The compiled SDKs install no handler,
+so the default disposition ends them; Python's `ProcessSupervisor` and Bash's
+`httk_workflow_main` first stop the supervised program, then end by the same
+signal.
+
 Single-file compiled runners are architecture-bound and should transfer only
 between matching machines. A self-contained package with a `[workflow.build]`
 declaration is the portable alternative: `httk workflow install` copies its

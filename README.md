@@ -15,7 +15,9 @@ It provides the `httk.workflow` Python API in three layers — the language-neut
 filesystem protocol (`httk.workflow.protocol`), the execution and authoring
 surface (`httk.workflow` — `Runner`, `Attempt`), and orchestration and management
 (`Workspace`, `TaskManager`, `collect`, and named submodules) — and registers
-`httk workflow`, the command tree for everything below. Legacy
+the `httk` commands for everything below: `job`, `workspace`, `workflow`, `run`,
+`monitor`, `collect`, `postprocess`, `push`, `pull`, `manager`, `daemon`,
+`launcher`, `remote`, `campaign`, `config` and `v1`. Legacy
 `ht_steps`/`ht_run` workflows are converted to packages and execute through
 the normal manager in the same *httk₂* workspace. Jobs change state and owner only
 by atomic renames of their directories, with no file locks, so interrupted
@@ -101,8 +103,9 @@ local clone. Module CI does not set it yet, so these tests skip there.
   [runners in Python](docs/runtime_helpers.md),
   [in Bash](docs/sdks/bash_api.md),
   [in C](docs/sdks/c_api.md),
-  [in modern Fortran](docs/sdks/fortran_api.md), or
-  [in safe Rust](docs/sdks/rust_api.md), with a
+  [in modern Fortran](docs/sdks/fortran_api.md),
+  [in safe Rust](docs/sdks/rust_api.md), or
+  [in C++, Ada, Java and Perl](docs/sdks/index.md), with a
   [normative parity table](docs/sdks/sdk_parity.md) between the language SDKs.
 - **Recovers instead of cleaning up.** A job's directory location is its state
   and only its owner writes it; work changes hands only when the owner is

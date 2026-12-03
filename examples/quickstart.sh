@@ -78,4 +78,4 @@ fi
 # 6. Make a plot from the workdir OUTCAR.
 httk_cmd postprocess relaxation-plot
 
-printf '\nthe result is in workspace/jobs/*/run/ (no data/ copy)\n'
+printf '\nthe result is in workspace/jobs/succeeded/*/run/ (no data/ copy)\n'

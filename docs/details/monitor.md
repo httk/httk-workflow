@@ -54,7 +54,8 @@ index. With a finite page limit and tag filtering, the reader examines at most
 `max(limit * 100, 10,000)` jobs per page. A filtered page can therefore be
 partial even when fewer than `limit` matches were found; its `next_after`
 cursor continues the filter scan. A human table request without a limit scans
-the complete selected stream. 
+the complete selected stream.
+
 ## Remote workspaces
 
 Remote workspaces use the existing JSON read protocol. When the monitor

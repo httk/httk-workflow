@@ -544,7 +544,7 @@ setting of a `mount-daemon` remote whose mount path changed.
 After updating *httk-workflow* on the remote host, restart the daemon. An
 enrollment from the earlier layout is not migrated; reconcile outstanding
 work first, then re-enroll as described in
-[Earlier enrollments](#earlier-enrollments). A snapshot from an earlier policy
+[Upgrading an enrollment](#upgrading-an-enrollment). A snapshot from an earlier policy
 format is refused at start; there is no migration. Update the client before or
 together with the remote host: the current client reads `exchange.json`,
 `daemon.json` and version 4 of `managers.json`. A bundle carrying `owner_key`
@@ -857,7 +857,8 @@ allowance. The filesystem rules of the mailbox are specified in
 - `UNKNOWN` status does not mean a job finished; `managers.json` reports the
   final state once accounting knows it.
 - `cancel_requested` means the filtered cancellation call succeeded, not that
-  termination is confirmed. Cancellation filters on controller-side job name
+  termination is confirmed; a job that Slurm reports as already completing,
+  completed or purged also counts as cancelled. Cancellation filters on controller-side job name
   and user to avoid acting on a reused numeric scheduler ID.
 - `uncertain`, `refused` and `busy` responses may carry a signed `detail`
   string with the scheduler's own error, for example

@@ -14,6 +14,9 @@ how a code-support distribution plugs into *httk-workflow*.
 | `git+https://github.com/httk/workflows-vasp#vasp-relax-bash` | `vasp.relax-bash` | the same relaxation, authored in Bash |
 | `git+https://github.com/httk/workflows-vasp#vasp-static` | `vasp.static` | one single-point calculation of a fixed structure |
 | `git+https://github.com/httk/workflows-vasp#vasp-relax-static` | `vasp.relax-static` | relax, then evaluate the relaxed structure statically |
+| `git+https://github.com/httk/workflows-vasp#vasp-relax-static-coarse` | `vasp.relax-static-coarse` | relax on a coarse k-point mesh with a Python BFGS driver, then one final-mesh static calculation |
+| `git+https://github.com/httk/workflows-vasp#vasp-relax-static-hse` | `vasp.relax-static-hse` | an HSE relaxation from a PBE-relaxed start, calling `vasp.relax-static-coarse` for each stage |
+| `git+https://github.com/httk/workflows-vasp#vasp-general` | `vasp.general` | any VASP calculation run on input files the job supplies; only the POTCAR may be assembled |
 | `git+https://github.com/httk/workflows-vasp#vasp-band-structure` | `vasp.band-structure` | the electronic band structure of a fixed structure along its HPKOT k-path |
 | `git+https://github.com/httk/workflows-vasp#vasp-relax-ions` | `vasp.relax-ions` | one accurate ionic relaxation in a fixed cell (`ISIF = 2`) or at fixed volume (`ISIF = 4`) |
 | `git+https://github.com/httk/workflows-vasp#vasp-dos` | `vasp.dos` | the density of states, Fermi energy and band gaps on a dense uniform mesh |
@@ -23,7 +26,8 @@ how a code-support distribution plugs into *httk-workflow*.
 | `git+https://github.com/httk/workflows-vasp#vasp-phonons` | `vasp.phonons` | harmonic phonons with phonopy from `vasp.static` child jobs, with an optional non-analytical correction |
 | `git+https://github.com/httk/workflows-vasp#vasp-full-characterization` | `vasp.full-characterization` | one material characterized by the packages above as child jobs, sharing one relaxation, one self-consistent density and one dielectric run |
 
-Each takes one required input, `structure`, staged as `files/POSCAR`. Their job
+Each takes one input, `structure`, staged as `files/POSCAR`; it is required
+except in `vasp.general`, whose job may supply its own input files. Their job
 parameters, failure codes, postprocess scripts (`relaxation-report`,
 `relaxation-plot`) and result layout are documented in that repository. The
 property workflows (`vasp.dos` through `vasp.full-characterization`) collect
@@ -48,8 +52,8 @@ httk collect
 httk workflow uninstall --workspace default vasp.relax
 ```
 
-`httk plugin install git+https://github.com/httk/workflows-vasp` makes all
-four known on this machine by short name, still to be installed in each
+`httk plugin install git+https://github.com/httk/workflows-vasp` makes all of
+the repository's workflows known on this machine by short name, still to be installed in each
 workspace. See {doc}`details/workflow_uris` for URI resolution,
 short names and the trust model.
 
@@ -70,8 +74,8 @@ workdir is the result; the workflows' own `publish_data` parameter
 
 ## Writing a VASP runner of your own
 
-The workflows-vasp runners (`vasp-relax/run`, `vasp-static/run`,
-`vasp-relax-static/run`) are ordinary runners ({doc}`runtime_helpers`) whose
+The workflows-vasp runners (`vasp-relax/run.py`, `vasp-static/run.py`,
+`vasp-relax-static/run.py`, and the Bash `vasp-relax-bash/run.sh`) are ordinary runners ({doc}`runtime_helpers`) whose
 steps call the `httk.codes.vasp` helpers of *httk-workflow-vasp*: `prepare`
 builds the inputs with `prepare_vasp_inputs`, `run` supervises VASP with
 `run_vasp` and, on a known failure, applies a remedy from `plan_vasp_remedy`

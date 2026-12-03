@@ -66,20 +66,20 @@ attempt's launch prefix, not from the command. If the machine needs shell setup 
 
 ## What each command did
 
-**`init`** sets up your per-user operator identity used to attribute and sign
+**`setup`** set up your per-user operator identity used to attribute and sign
 what you publish. It is idempotent, so an existing setup is reported and left
 unchanged.
 
-**`project init`** created the project anchor. The next command initialized and
-registered the workspace at the project root as `default`; project creation
-does not create or contain a workspace.
+**`project init`** created the project anchor. The next command initialized the
+workspace in `workspace/` and registered it as `default`, the project's default
+workspace; project creation does not create a workspace.
 The workspace is the state of the work. The VASP workflows keep their results
 in the persistent `run/` workdir and create no `data/` copy; add
 `--parameter publish_data=true` to `job new` to also publish a curated copy
 into `data/`.
 
-**`job new`** built and submitted one job. `--workflow 'git+https://github.com/httk/workflows-vasp#vasp-relax'`
-names the `vasp.relax` workflow of the workflows-vasp repository (one runner,
+**`job new`** built and submitted one job. Its source,
+`'git+https://github.com/httk/workflows-vasp#vasp-relax'`, names the `vasp.relax` workflow of the workflows-vasp repository (one runner,
 three steps, the reviewed remedy ladder), so no runner had to be written. A job
 runs only a workflow installed in its workspace, and `--install` fetched the
 repository and installed the workflow there first; `httk workflow install

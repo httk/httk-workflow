@@ -175,7 +175,9 @@ wins. Boolean and non-scalar settings are not exported. The
 variable in it.
 
 The manager also exports **`HTTK_WORKFLOW_RUNNER_ROOT`** with the installed
-workflow's `package/` directory. For an installed workflow with a
+workflow's `package/` directory, or the job's own `workflow/` for a job with an
+embedded workflow and for an unlocked job that has a runner copy (see
+{doc}`../details/workflow_packages`). For an installed workflow with a
 `[workflow.build]`, it exports **`HTTK_WORKFLOW_RUNNER_ARTIFACTS`** with
 `builds/<platform>/artifacts` of the installation (built by `workflow install`
 or `httk workflow build`); a package's `[workflow.runner] command` names it as

@@ -38,9 +38,12 @@ exactly the same implementation as the Python
 {doc}`authoring SDK <../runtime_helpers>`, so a Bash runner and a Python runner
 publish the same bytes for the same campaign.
 
-The manager exports absolute paths to the two packaged, sourced libraries, so a
-runner never has to locate Python package data itself. Each function of those
-libraries is one invocation of one subcommand of
+The manager exports the absolute path of the packaged, sourced library as
+`$HTTK_WORKFLOW_BASH_API`, so a runner never has to locate Python package data
+itself; a code-support distribution exports its own library the same way (see
+{doc}`../code_support`). The library sets `HTTK_WORKFLOW_BASH_API_VERSION`
+(currently `2`) when sourced. Each function of these libraries is one invocation
+of one subcommand of
 {py:mod}`httk.workflow.shell_bridge`, the public name of the command bridge that
 publishes through the same implementation the Python SDK does; read that module
 when writing a runner in a third language.
@@ -197,6 +200,7 @@ step composed lives in shell state, so the subshell costs a step nothing.
 | `$HTTK_WORKFLOW_STEP` | the step this attempt runs |
 | `$HTTK_WORKFLOW_WORKDIR`, `$HTTK_WORKFLOW_JOB_DIR`, `$HTTK_WORKFLOW_DATA_DIR` | absolute paths: the persistent `run/` workdir, the job directory, and its `data/`, which exists once a transaction put something there |
 | `$HTTK_WORKFLOW_DURABLE` | `1` on a storage-durable workspace, `0` otherwise |
+| `$HTTK_WORKFLOW_IS_RESTART`, `$HTTK_WORKFLOW_UNCLEAN_RESTART`, `$HTTK_WORKFLOW_ATTEMPT_REASON` | the context's `is_restart` and `is_unclean_restart` as `1`/`0`, and its `attempt_reason` |
 | `httk_workflow_context deadline`, `$HTTK_WORKFLOW_DEADLINE` | the epoch second at which the manager stops this attempt: the earlier of its start plus its `maxtime` and the manager's drain start; with neither, the call prints nothing and the variable is unset |
 | `httk_workflow_context stop_warning`, `$HTTK_WORKFLOW_STOP_WARNING` | the epoch second from which this attempt should wind down: its deadline minus its `warntime`, at least 0; without a deadline or a `warntime`, the call prints nothing and the variable is unset |
 | `httk_workflow_context binding`, `$HTTK_WORKFLOW_NODELIST`, `$HTTK_WORKFLOW_NODEFILE`, `$HTTK_WORKFLOW_LAUNCH` | the nodes, nodefile and launch prefix the attempt was given: the context object (its `file` member names `binding.json`, which adds per-node `gpu_ids` and `cpus`), the comma-separated hosts, the nodefile path (one host line per processor slot), and the shell-quoted launch prefix (such as `srun ...`, or in a confined attempt the launch client that has the manager start the ranks; set only when one applies; run it with `eval` when it may hold quoted words); only when the manager has a node inventory, otherwise the call exits 1 and the variables are unset |
@@ -573,8 +577,8 @@ Remedies are never automatic. Applying a decision uses a replayable workdir batc
 and records before/after input digests and policy history. Preparation also
 enforces the conservative 240-byte VASP workdir-path limit.
 
-Version 2 of this library keeps the function surface of version 1 and changes three
-defaults, in Bash and in Python at once:
+Since version 2 of that library (its current version is in
+`HTTK_VASP_BASH_API_VERSION`), three defaults hold in Bash and in Python at once:
 
 - k-point centering starts at `Monkhorst-Pack`, because the reviewed ladder promotes
   `Gamma` as the fix for two k-point failure classes;

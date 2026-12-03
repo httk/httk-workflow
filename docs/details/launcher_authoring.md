@@ -138,7 +138,9 @@ settings (workspace settings overridden by the bundle's) set a usable
 `slurm.time_limit` or `slurm.time_limit_max`, a `--time-limit` given to the
 manager command arrives instead as an optional `time_limit` string, a Slurm
 `--time` duration for the managers' jobs, and is omitted from `argv`; every
-other launcher receives `--time-limit` in `argv` as before. The maintained Slurm kind merges them, with bundle
+other launcher receives `--time-limit` in `argv` as before. A launcher that
+honors `time_limit` returns it as `time_limit` in its result; the engine warns
+when the result does not repeat the requested value. The maintained Slurm kind merges them, with bundle
 settings taking precedence over workspace settings for the keys the kind
 consumes; custom launchers define their own merge. Workspace settings are not
 copied into the bundle. The settings fall into four groups:
@@ -154,7 +156,8 @@ copied into the bundle. The settings fall into four groups:
 - `manager.workers` and `manager.allocation`, which belong to the manager
   command;
 - the manager's pinned settings `manager.confine`, `manager.launch_template`,
-  `manager.bind_cpus` and `confine.*`, which the manager itself reads (see
+  `manager.launch_mpi`, `manager.confine.block_mpi_spawn`, `manager.bind_cpus`
+  and `confine.*`, which the manager itself reads (see
   [confinement](launchers.md#confinement));
 - `environment.prelude`, shell setup such as module loads.
 
@@ -251,8 +254,8 @@ def main():
     settings = {**request.get("settings", {}), **request.get("launcher_settings", {})}
     directory = workspace / "logs" / "launchers"
     directory.mkdir(parents=True, exist_ok=True)
-    names = {"slurm.account": "#PBS -A", "slurm.partition": "#PBS -q",
-             "slurm.time_limit": "#PBS -l walltime", "slurm.nodes": "#PBS -l nodes"}
+    names = {"slurm.account": "#PBS -A {}", "slurm.partition": "#PBS -q {}",
+             "slurm.time_limit": "#PBS -l walltime={}", "slurm.nodes": "#PBS -l nodes={}"}
     argv = list(request["argv"])
     if "--allocation" not in argv:
         bundle = request["launcher_dir"]
@@ -262,9 +265,9 @@ def main():
         launch_id = uuid.uuid4().hex
         lines = ["#!/bin/bash -l", "#PBS -N httk-manager", f"#PBS -d {workspace}",
                  f"#PBS -o {directory}/{launch_id}.out", "#PBS -j oe"]
-        for key, prefix in names.items():
+        for key, directive in names.items():
             if key in settings:
-                lines.append(f"{prefix}={settings[key]}")
+                lines.append(directive.format(settings[key]))
         lines += ["set -e", f"export HTTK_LAUNCH_ID={launch_id}"]
         if settings.get("environment.prelude"):
             lines.append(str(settings["environment.prelude"]))

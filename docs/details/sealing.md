@@ -70,8 +70,9 @@ resolvable key the seal is unsigned. A payload the job made unsealable (a FIFO,
 a symlinked `.httk-job`) fails the job with `protocol_error` instead; an I/O
 error leaves the commit to be retried.
 
-A job's `seal_succeeded` member decides, and when it is unset two workspace
-application settings do:
+A job's `seal_succeeded` member decides (copied from the package's
+`[workflow.runner] seal_succeeded` at creation, or inherited from the parent by
+a spawned child), and when it is unset two workspace application settings do:
 
 - `seal.succeeded`: whether to seal succeeded jobs. Default on; set it to
   `false` (also `0`, `no`, `off`) to turn it off. A succeeded job without a seal

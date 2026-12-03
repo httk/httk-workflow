@@ -10,6 +10,9 @@ not run against this version. The numbers below are a historical reference
 until they are re-measured.
 ```
 
+Two benchmarks do run against this version; see
+[Current-layout benchmarks](#current-layout-benchmarks).
+
 This page records a measured scale snapshot from the opt-in runner
 `benchmarks/run_benchmarks.py`. It describes one local configuration and is not
 a capacity guarantee. Run it with:
@@ -58,7 +61,7 @@ case always uses one waiting parent and `C=500` terminal children.
 
 ## Snapshot
 
-Measured on 2026-07-27 in `/home/rar/Documents/containers/devel/agents/httk2/httk-workflow`:
+Measured on 2026-07-27 in an *httk-workflow* source checkout:
 
 | Benchmark | Size | Wall time (s) | Rate |
 | --- | ---: | ---: | ---: |
@@ -110,3 +113,29 @@ These numbers come from one local filesystem; shared filesystems behave
 differently. Large campaigns should use project-partitioned workspaces and size
 each partition from measurements on its own storage and workload; see
 {doc}`../campaigns`.
+
+## Current-layout benchmarks
+
+Two opt-in scripts in `benchmarks/` measure the filesystem kernel of this
+version. They are scripts, not tests: each writes one JSON result per run
+below `--out` (never `/tmp`), checks the run's validity (exit status, the
+expected outcomes and the final job states), redirects `HTTK_CONFIG_HOME` and
+`HTTK_DATA_HOME` into its own work directory, and with `--summarize` writes
+`OUT/summary.md` from the results collected there. Their module docstrings
+describe every option and measured quantity.
+
+- `benchmarks/local_scale.py` times the local many-job commands `job new`,
+  `job cancel`, `job delete`, `job pause` and `job resume` on N jobs (`--jobs`,
+  `--selector prefix|full|state`, `--io-sync auto|syncfs|fsync`), plain and
+  traced, counting synchronization calls and directory listings.
+- `benchmarks/transfer_scale.py` times one `httk job move` of N bundles between
+  two durable workspaces over the loopback stand-in `ssh` of the test fixtures
+  (`--direction push|pull|rr|local`, `--placement flat|distributed`,
+  `--deadline`, `--tree`, `--io-sync`), sampling memory and counting
+  connections, synchronizations and listings.
+
+```console
+nice -n 10 python benchmarks/local_scale.py --out DIR --jobs 100
+nice -n 10 python benchmarks/transfer_scale.py --out DIR --direction push --jobs 2000
+python benchmarks/local_scale.py --out DIR --summarize
+```

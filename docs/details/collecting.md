@@ -737,8 +737,10 @@ serve it as `relationships.references`; staged inputs do not cite. The stored
 ids appear as `"stored": {"references": [...]}`. References are deduplicated
 by content, so jobs of one package share one entry, and re-collecting adds no
 duplicate links. Links are never retracted: to drop a reference removed from
-the manifest, rebuild the store. An output whose record type declares no
-`references` weak link (a third-party record) is stored uncited, with a warning
+the manifest, rebuild the store. Every entry record (a record with both `id`
+and `immutable_id`) has the standard `references` weak link of
+`httk.core.standard_links`, whether or not it declares one. An output whose
+record type has no `references` link at all is stored uncited, with a warning
 and its role listed in `"stored": {"references_uncited": [...]}`. Collecting
 a package with references into a store built without them refuses with an
 additive-layout message; rerun with `--upgrade` to add the `references` family.

@@ -29,13 +29,14 @@ overrides a safety check instead.
 ```text
 httk workspace          show | set | unset | init | register | list | default | move | forget | delete | status | owners (managers) | attest-dead | check | repair | gc | seal | unseal | verify
 httk job new            SOURCE | --command TEMPLATE [--campaign [--partition NAME] [--campaign-index N]] [job options]
-httk job                new | submit | cancel | pause | resume | restart | set | delete | seal | unseal | detach | unlock | eject | adopt | list | show | log | why | precheck | debug | verify | move
+httk job                new | submit | cancel | pause | resume | restart | set | delete | recover | seal | unseal | detach | unlock | eject | adopt | list | show | log | why | precheck | debug | verify | move
 httk push               [SRC] DST [--job JOB] [--state STATE] [--step STEP] [--placement P] [--no-keep] [--no-workflows] [--json]
 httk pull               SRC [DST] [--job JOB] [--state STATE] [--step STEP] [--placement P] [--no-workflows] [--json]
 httk collect            [PATH] [--workspace WORKSPACE] [--into PATH] [--dry-run] …   (--campaign [--partition NAME]…: the campaign's partitions)
 httk workflow list      [--workspace WORKSPACE] [--available] [--json]
 httk workflow show      TARGET… [--workspace WORKSPACE] [--json]
 httk workflow install   SOURCE… [--workspace WORKSPACE] [--no-calls] [--no-build] [--json]
+httk workflow upgrade   [SELECTOR…] [--workspace WORKSPACE] [--no-calls] [--no-build] [--json]
 httk workflow uninstall SELECTOR… [--workspace WORKSPACE] [--check] [--json]
 httk workflow build     [--workspace WORKSPACE] [--list] WORKFLOW…
 httk workflow fetch     URI… [--json]
@@ -51,7 +52,7 @@ httk remote             list | add | set | unset | check | import-v1 | show | re
 httk config             show | set | unset | import-v1
 httk campaign           init | show | set | unset | remove   (job new, collect and run take --campaign)
 httk setup | identity    (core-owned: per-user configuration and named operator identities)
-httk project            init | show | import-v1 | export | check | repair | manifest | verify | seal | unseal   (core-owned)
+httk project            init | show | import-v1 | export | check | repair | manifest | verify | template | seal | unseal   (core-owned)
 ```
 
 ### Configuration conventions
@@ -335,7 +336,7 @@ manager's platform stays `ready` and unclaimed there.
 
 | Command | What it does | Notable options |
 | --- | --- | --- |
-| `job new SOURCE\|--command TEMPLATE` | scaffold and submit jobs of a workflow | `--workspace`, `--campaign` (with `--partition`, `--campaign-index`), `--install`, `--embed-workflow`, `--call`, `--call-parameter`, `--parameter`, `--environment`, `--language`, `--input`, `--input-move-from-job`, `--input-from`, `--file`, `--files`, `--tag`, `--placement`, `--priority`, `--start-step`, `--duplicate-tag`, `--json` |
+| `job new SOURCE\|--command TEMPLATE` | scaffold and submit jobs of a workflow | `--workspace`, `--campaign` (with `--partition`, `--campaign-index`), `--install`, `--embed-workflow`, `--call`, `--call-parameter`, `--parameter`, `--environment`, `--language`, `--input`, `--input-move-from-job`, `--input-from`, `--source-root`, `--file`, `--files`, `--tag`, `--placement`, `--priority`, `--start-step`, `--duplicate-tag`, `--json` |
 | `job submit SOURCE...` | submit prepared payload directories | `--workspace`, `--move`, `--json` |
 | `job cancel\|pause\|resume\|restart JOB...` | post one `cancel`, `pause`, `continue` or `restart` request per job (remote: signed envelope or typed daemon command) | `--workspace`, `--state`, `--step`, `--placement`, `--operator`, `--reason` (default: the command), `--adapter-timeout`, daemon-only `--request-id`; `pause`: `--wait`, `--timeout`; `resume`: `--tree`; `resume`, `restart`: `--force`, `--keep-budget` |
 | `job set JOB... KEY=VALUE...` | change jobs through requests: `workflow=`, `budget.max_attempts_per_activation=`, `budget.max_total_attempts=`, `budget.max_activations=`, `priority=`, `step=` | as the request verbs; `--force`, `--keep-budget` with `step=` |
@@ -1467,7 +1468,7 @@ through the workspace daemon's exchange.
 
 | Command | What it does | Notable options |
 | --- | --- | --- |
-| `run` | run managers through the workspace launcher until the workspace is idle, or keep serving with `--keep-running`; `--campaign` starts a manager per campaign partition (see [Campaigns](#campaigns)) | `--workspace`, `--campaign`, `--partition`, `--workers`, `--worker-resource`, `--allocation`, `--count`, `--pool`, `--capability`, `--placement`, `--keep-running`, `--idle-timeout`, `--idle-grace`, `--time-limit`, `--deadline-margin`, `--drain-timeout`, `--join-grace-seconds`, `--gc-interval`, `--inline`, `--launcher`, `--detach`, `--log-level`, `--log-file`, `--json-logs`, `--adapter-timeout` |
+| `run` | run managers through the workspace launcher until the workspace is idle, or keep serving with `--keep-running`; `--campaign` starts a manager per campaign partition (see [Campaigns](#campaigns)) | `--workspace`, `--campaign`, `--partition`, `--workers`, `--worker-resource`, `--allocation`, `--count`, `--pool`, `--capability`, `--placement`, `--keep-running`, `--idle-timeout`, `--idle-grace`, `--time-limit`, `--deadline-margin`, `--drain-timeout`, `--join-grace-seconds`, `--gc-interval`, `--heartbeat-interval` (default 30 s), `--poll-interval` (default 1 s), `--inline`, `--launcher`, `--detach`, `--log-level`, `--log-file`, `--json-logs`, `--adapter-timeout` |
 
 It follows the binding: a local workspace uses its `manager.launch` setting
 (the built-in `process` launcher by default), and a remote workspace invokes the
@@ -1564,7 +1565,7 @@ See {doc}`monitor` for the panes, keys, and read budget.
 | --- | --- |
 | `--state`, `--step`, `--placement`, `--job JOB` (repeatable; not with `--placement`), `--raw`, `--allow-job-collector`, `--force` | a workspace only |
 | `--dry-run`, `--prefer NAME`, `--exclude PATTERN`, `--collector DIR` | a calculation tree only |
-| `--into PATH`, `--id-base BASE`, `--id-series SERIES`, `--no-id-ledger`, `--id-ledger PATH`, `--no-bare-runs`, `--upgrade`, `--records TYPE=NAME[,NAME...]`, `--degraded`, `--fail-fast`, `--batch-size N` | both |
+| `--into PATH`, `--id-base BASE`, `--id-series SERIES`, `--no-id-ledger`, `--id-ledger PATH`, `--no-bare-runs`, `--upgrade`, `--records TYPE=NAME[,NAME...]`, `--validate`, `--degraded`, `--fail-fast`, `--batch-size N` | both |
 
 An option for the other kind of target is refused. For a workspace, `collect`
 streams one `CollectedJob` summary per finished job as JSON lines; `--raw`
@@ -1575,7 +1576,9 @@ additive layout change, and `--records TYPE=NAME[,NAME...]` (repeatable, once
 per type) declares and stores that entry type only as the named registered
 records, converting other values to the first, for example
 `--records structures=atomistic-numeric-unitcell-structure` for a float-only
-structure store (see {doc}`/details/collecting`). Every form ends with one
+structure store (see {doc}`/details/collecting`). Records are stored without
+running their own checks unless `--validate` is given, which fails a job whose
+record is refused with a `storage_error`. Every form ends with one
 `httk-workflow-collect-summary` line, and the command exits nonzero when any
 job was degraded, failed to store, or had an unreadable `job.json`. A job in
 debug mode (`job unlock`) is degraded unless `--force` is given, which collects
@@ -1630,8 +1633,8 @@ httk v1 collect --workflow-dir PKG --into results.sqlite --id-base httk.v1 ROOT
 `finished`, `unfinished_by_status`, and `skipped_no_rundir`. Each collected
 report carries `identity_stable`: `false` for a task whose identity is
 path-derived because it has no `ht.manifest`. With `--into`,
-`--records TYPE=NAME[,NAME...]` selects the stored record kinds as for
-`httk collect`.
+`--records TYPE=NAME[,NAME...]` selects the stored record kinds and
+`--validate` checks the records before storing them, as for `httk collect`.
 
 ## Remotes
 
@@ -1752,7 +1755,8 @@ core-managed `identity.json` and `keys/`, global remotes and launchers);
 ### Projects
 
 The project anchor and every project verb (`init`, `show`, `import-v1`,
-`export`, `check`, `repair`, `manifest`, `verify`, `seal`, and `unseal`) belong
+`export`, `check`, `repair`, `manifest`, `verify`, `template`, `seal`, and
+`unseal`) belong
 to *httk-core*. *httk-workflow* registers the
 **workspace** as a project-*member* kind, so core's verbs delegate a
 workspace's internals to it: what to leave out of a manifest, how to seal it,

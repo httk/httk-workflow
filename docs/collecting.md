@@ -30,6 +30,14 @@ beside the store keeps stable across rebuilds (see {doc}`provenance`).
 Re-collecting is stateless and deduplicated, so running the same collect twice
 changes nothing.
 
+Records are stored as they are: their own validators run only with
+`--validate`. `--records TYPE=NAME` selects the registered record kind an
+entry type is stored as, and a store laid out before a record family that a
+collect needs refuses with an additive-layout message until rerun with
+`--upgrade`. Literature references a workflow declares are stored as
+`references` entries cited by the job's stored outputs and run. Each is
+covered in {doc}`details/collecting`.
+
 A file a job produced is collected as a `files` entry whose URL is
 `data/<workspace name>/<path relative to the workspace root>`, for example
 `data/default/jobs/succeeded/<job directory>/data/report.json`. The workspace

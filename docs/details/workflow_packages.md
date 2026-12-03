@@ -299,6 +299,7 @@ Without `format`, the table describes an executable runner.
 | `command` | absent | Argument vector the manager runs instead of the entry; excludes `entry`. |
 | `initial_step` | `"start"` when present; otherwise sole step | First scaffolded step. |
 | `steps` | required | Nonempty runner step list. |
+| `seal_succeeded` | absent | Boolean recorded in each job's `job.json`: whether a succeeded job is sealed. Absent defers to the workspace setting `seal.succeeded`; spawned children inherit their parent's value. |
 
 `initial_step` is required when `steps` has several names and no `start`.
 Every job can commit data with transactions, and its workdir is always the
@@ -364,6 +365,7 @@ package it reports the manifest alone.
 | `taskset` | forbidden | forbidden | label, default `"default"` | v1 claim pool. |
 | `attempts` | forbidden | forbidden | integer, default `10` | v1 retry budget. |
 | `entry`, `steps`, `initial_step` | forbidden | forbidden | forbidden | Built-in realization steps. |
+| `seal_succeeded` | optional boolean | optional boolean | optional boolean | As in the executable form. |
 
 `port` defaults to the manifest name. For a document format, each effective
 input and output port must exist in the document and occur only once. Jobflow
