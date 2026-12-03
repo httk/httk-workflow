@@ -99,7 +99,7 @@ and output relationships are all validated before a provider is returned.
 | `steps` | no | Per-step resource overrides. Valid only with an executable runner, and only for names in its declared `steps` list. |
 | `calls` | no | The sub-workflows this one calls: a `[workflow.calls]` table mapping an alias to a workflow name or commit-pinned git URI. |
 | `settings` | no | The workspace settings the workflow reads, as a list of unique dotted names outside *httk-workflow*'s namespaces; see [`settings`](#settings). |
-| `requires` | no | Minimum distribution versions as a list of `NAME>=VERSION` strings (only `>=`, a plain `N(.N)*` release, each distribution once), for example `["httk-workflow>=2.2.0", "httk-atomistic>=2.1.2"]`. |
+| `requires` | no | Minimum distribution versions as a list of `NAME>=VERSION` strings (only `>=`, a plain `N(.N)*` release, each distribution once), for example `["httk-workflow>=2.1.5", "httk-atomistic>=2.1.2"]`. |
 
 ```toml
 [workflow]
@@ -108,7 +108,7 @@ alias = "relax"
 description = "Relax one structure."
 declaration_uri = "https://example.org/workflows/relax"
 # declaration_file = "declaration.json"
-requires = ["httk-workflow>=2.2.0"]
+requires = ["httk-workflow>=2.1.5"]
 
 [workflow.resources]
 procs = 4

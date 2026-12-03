@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "httk-workflow"
-version = "2.1.1"
+version = "2.1.5"
 description = "Filesystem-native workflow execution for httk₂."
 readme = "README.md"
 license = "AGPL-3.0-or-later"
@@ -13,7 +13,7 @@ requires-python = ">=3.12"
 authors = [{ name = "Rickard Armiento", email = "gitcommits@armiento.net" }]
 dependencies = [
   # Collection attaches the DataRecord.product_of provenance edges added in 2.1.2.
-  "httk-core>=2.1.2,<3",
+  "httk-core>=2.1.5,<3",
   # Zstandard (.zst) compression; stdlib compression.zstd from Python 3.14.
   "backports.zstd>=1.0; python_version < '3.14'",
 ]
