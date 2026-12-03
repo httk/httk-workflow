@@ -1432,7 +1432,8 @@ def test_a_worker_failing_while_the_reader_waits_on_a_full_queue_wakes_it(
 ) -> None:
     # Two workers, so at most 8 tasks handed out: f0 (failing) and f1 run parked, f2..f7 queued, the reader waits
     # for room at f8 when f0 fails.
-    blocked, fail, release = threading.Event(), threading.Event(), threading.Event()
+    blocked, parked = threading.Event(), threading.Event()
+    fail, release = threading.Event(), threading.Event()
     real_room = _pool.Feed.room
 
     def room(feed: Any, weight: int) -> bool:
@@ -1445,13 +1446,19 @@ def test_a_worker_failing_while_the_reader_waits_on_a_full_queue_wakes_it(
         fail.wait(PATIENCE)
         full_disk()
 
+    def park() -> None:
+        parked.set()
+        release.wait(PATIENCE)
+
     monkeypatch.setattr(_pool.Feed, "room", room)
-    gated_writes(monkeypatch, {b"fail": failing, b"park": lambda: release.wait(PATIENCE)})
+    gated_writes(monkeypatch, {b"fail": failing, b"park": park})
     members = [F(f"f{index}", b"fail" if index == 0 else b"park") for index in range(20)]
     seen: list[bool] = []
 
     def orchestrate() -> None:
-        seen.append(blocked.wait(PATIENCE))  # the reader is waiting for room now
+        # The reader is waiting for room, and the second worker holds f1: room counts unfinished tasks, so taking f1
+        # leaves the reader waiting, and f0 failing first would rightly leave f1 unstarted.
+        seen.append(blocked.wait(PATIENCE) and parked.wait(PATIENCE))
         fail.set()
         time.sleep(0.3)
         release.set()
