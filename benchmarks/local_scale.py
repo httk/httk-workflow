@@ -1051,8 +1051,6 @@ def run(arguments: argparse.Namespace) -> int:
     if not arguments.workflow.startswith("git+file://"):
         raise SystemExit("local_scale: --workflow must be a local git+file:// URI (no network)")
     out = Path(arguments.out).expanduser().resolve()
-    if out == Path("/tmp") or Path("/tmp") in out.parents:
-        raise SystemExit("local_scale: --out must not be below /tmp")
     p = {
         "jobs": arguments.jobs,
         "selector": arguments.selector,
@@ -1071,8 +1069,10 @@ def run(arguments: argparse.Namespace) -> int:
     )
     state = _Run(arguments, out, run_id)
     results = out / "results"
-    # Before anything is written: never inside the real configuration or data directories.
-    if refusal := protected_problems((out, state.work, state.logs, results), os.environ):
+    # Before anything is written: never below /tmp, nor inside the real configuration or data
+    # directories. Every reason is named, so a /tmp location does not hide a protected one.
+    refusal = [f"{out} is below /tmp"] if out == Path("/tmp") or Path("/tmp") in out.parents else []
+    if refusal := refusal + protected_problems((out, state.work, state.logs, results), os.environ):
         raise SystemExit(f"local_scale: refusing --out: {'; '.join(refusal)}")
     for directory in (state.work / "config", state.work / "data", state.work / "tmp", state.logs, results):
         directory.mkdir(parents=True, exist_ok=True)
