@@ -1,10 +1,8 @@
 """Remote error output and the ssh adapter's opt-in interactive authentication and connection reuse."""
 
 import json
-import os
 import subprocess
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -294,29 +292,16 @@ def test_remote_add_with_settings_runs_the_configure_step(
 _DENIED = "someone@fake.example.test: Permission denied (keyboard-interactive)."
 
 
-@contextmanager
-def _no_terminal() -> Iterator[None]:
-    """Put /dev/null on fd 0 so the adapter never sees a terminal, even under ``pytest -s``."""
-
-    saved = os.dup(0)
-    null = os.open(os.devnull, os.O_RDONLY)
-    try:
-        os.dup2(null, 0)
-        yield
-    finally:
-        os.dup2(saved, 0)
-        os.close(saved)
-        os.close(null)
-
-
 def _denied_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **settings: str) -> str:
     project = tmp_path / "project"
     initialize_project(project, name="denied")
     bundle = fake_remote(project, **settings)
     monkeypatch.setenv("HTTK_FAKE_SSH_REFUSE", _DENIED)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
-    with _no_terminal(), pytest.raises(RuntimeError) as raised:
-        run_adapter(bundle, "install", {"remote_settings": {}})
+    # Not interactive: the adapter starts in a new session, without the controlling terminal a run
+    # from a foreground shell would otherwise pass on.
+    with pytest.raises(RuntimeError) as raised:
+        run_adapter(bundle, "install", {"remote_settings": {}}, interactive=False)
     return str(raised.value)
 
 

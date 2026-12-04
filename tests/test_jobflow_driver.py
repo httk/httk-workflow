@@ -28,6 +28,10 @@ from httk.workflow.compat.jobflow._driver import (
     spool_job,
 )
 
+# jobflow's own run_locally, the reference these tests compare the driver with, enters each job
+# directory through monty.os.cd, which newer monty deprecates; the driver itself does not use it.
+pytestmark = pytest.mark.filterwarnings(r"ignore:cd is deprecated:FutureWarning:jobflow\.managers\.local")
+
 
 @job
 def number(value: int | None) -> int | None:
