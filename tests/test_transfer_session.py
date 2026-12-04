@@ -5,13 +5,14 @@ import contextlib
 import io
 import json
 import os
+import select
 import shlex
 import subprocess
 import sys
 import textwrap
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import IO, Any, BinaryIO
 
@@ -1103,8 +1104,22 @@ class _Peer:
         self.thread.start()
         self.hello = json.loads(self.responses.readline())
         self.frames = FrameReader(self.responses)
-        writer = _AgreeingWriter if agree else FrameWriter
-        self.writer = writer(self.requests.write, self.requests.flush)
+        self._writer = _AgreeingWriter if agree else FrameWriter
+        self.writer = self._writer(self.requests.write, self.requests.flush)
+
+    @contextlib.contextmanager
+    def together(self) -> Iterator[FrameWriter]:
+        """Yield a writer whose frames reach :func:`serve` in one pipe write, below the pipe's atomic size.
+
+        All of them are then in the pipe before serve reads any: serve closes its end once it ends (on a refusal or
+        ``bye``), and a frame written separately after that would meet a broken pipe.
+        """
+
+        frames = io.BytesIO()
+        yield self._writer(frames.write)
+        assert len(frames.getvalue()) <= select.PIPE_BUF
+        self.requests.write(frames.getvalue())
+        self.requests.flush()
 
     def end(self) -> int:
         self.requests.close()
@@ -1154,10 +1169,11 @@ def test_serve_refuses_another_protocol_before_any_op_and_ends(asked: object) ->
     header: dict[str, Any] = {"op": "echo", "upload": True}
     if asked is not None:
         header["protocol"] = asked
-    peer.writer.send_json(REQUEST, 1, header)
-    peer.writer.send(DATA, 1, b"x" * 1000)  # read to its terminal and dropped: nothing of it is used
-    peer.writer.send_json(END, 1, {"ok": True})
-    peer.writer.send_json(REQUEST, 2, {"op": "record", "protocol": TRANSFER_PROTOCOL})
+    with peer.together() as writer:
+        writer.send_json(REQUEST, 1, header)
+        writer.send(DATA, 1, b"x" * 1000)  # read to its terminal and dropped: nothing of it is used
+        writer.send_json(END, 1, {"ok": True})
+        writer.send_json(REQUEST, 2, {"op": "record", "protocol": TRANSFER_PROTOCOL})
     seen = peer.until_response()
     assert [frame.kind for frame in seen if frame.kind != PROGRESS] == [RESPONSE]
     response = seen[-1].document
@@ -1182,8 +1198,9 @@ def test_serve_honours_bye_and_refuses_one_with_an_upload() -> None:
     peer.writer.send(DATA, 1, b"x")
     peer.writer.send_json(END, 1, {"ok": True})
     assert peer.answer() == {"ok": False, "error": "bye takes no upload"}
-    peer.writer.send_json(REQUEST, 2, {"op": "bye"})
-    peer.writer.send_json(REQUEST, 3, {"op": "nope"})
+    with peer.together() as writer:
+        writer.send_json(REQUEST, 2, {"op": "bye"})
+        writer.send_json(REQUEST, 3, {"op": "nope"})
     assert peer.answer() == {"ok": True}
     assert peer.join() == 0
     assert peer.frames.read_frame() is None  # request 3 was never answered
