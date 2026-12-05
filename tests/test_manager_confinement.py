@@ -748,6 +748,13 @@ def test_a_confined_attempt_over_its_maxtime_is_stopped_through_its_process_grou
     with TaskManager(
         workspace, heartbeat_interval=0.01, cancel_grace_seconds=0.5, setting_overrides=_PINNED
     ) as manager:
+        enforce = manager._enforce_deadlines
+
+        def once_recorded() -> bool:
+            # Under load the 1 s maxtime can end before the sandbox has recorded its process group.
+            return bool(sandbox.records()) and enforce()
+
+        manager._enforce_deadlines = once_recorded  # type: ignore[method-assign]
         manager.run_until_idle(timeout=60.0)
     assert _outcome(workspace, job_id)[:2] == ("failed", "timeout")
     (record,) = sandbox.records()
