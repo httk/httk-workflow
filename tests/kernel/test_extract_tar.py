@@ -1665,7 +1665,18 @@ def _receiving(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, members: Sequenc
 def test_receive_tar_discards_the_landing_only_after_every_write_finished(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writes: Writes
 ) -> None:
-    gated_writes(monkeypatch, {b"slow": slow(0.2), b"fail": full_disk})
+    # job/c fails only once a slow write runs: failing first would rightly leave the others unstarted.
+    running = threading.Event()
+
+    def slowly() -> None:
+        running.set()
+        time.sleep(0.2)
+
+    def failing() -> None:
+        running.wait(PATIENCE)
+        full_disk()
+
+    gated_writes(monkeypatch, {b"slow": slowly, b"fail": failing})
     members = [D("job"), F("job/a", b"slow"), F("job/b", b"slow"), F("job/c", b"fail"), F("job/d", b"slow")]
     workspace, landing = _receiving(tmp_path, monkeypatch, members)
     assert workspace.io_workers == 4
