@@ -187,7 +187,7 @@ def _only(items: Any) -> Any:
 
 
 def _imports(path: str) -> list[Any]:
-    from httk.atomistic import UnitcellStructureImportRecord
+    from httk.atomistic import UnitcellStructureImportRecord  # pyright: ignore[reportMissingImports]
     from httk.store import Backend, SqlStore  # pyright: ignore[reportMissingImports]
 
     with Backend.sqlite(path) as database:
@@ -288,7 +288,7 @@ def test_a_job_without_an_original_stores_no_import(tmp_path: Path) -> None:
 
 def test_an_original_in_job_json_becomes_the_inputs_import(tmp_path: Path) -> None:
     pytest.importorskip("httk.atomistic")
-    from httk.atomistic import UnitcellStructureImportRecord
+    from httk.atomistic import UnitcellStructureImportRecord  # pyright: ignore[reportMissingImports]
 
     staged = {"path": "files/POSCAR", "size": len(_STAGED), "sha256": hashlib.sha256(_STAGED.encode()).hexdigest()}
     original = {"name": "given.vasp", "size": 7, "sha256": "c" * 64}

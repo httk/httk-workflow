@@ -232,7 +232,7 @@ def _copy_regular(source: str, destination: str) -> None:
 def _is_httk_structure(value: object) -> bool:
     """Report whether *value* is a live httk structure (only when httk-atomistic is installed)."""
     try:
-        from httk.atomistic.models.structure.backend import StructureBackend
+        from httk.atomistic.models.structure.backend import StructureBackend  # pyright: ignore[reportMissingImports]
     except ImportError:
         return False
     return isinstance(value, StructureBackend)

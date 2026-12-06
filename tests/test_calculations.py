@@ -890,7 +890,7 @@ def test_a_persisted_record_registered_to_another_family_is_refused(
 def test_storage_layout_keeps_persisted_families_for_narrow_and_empty_sweeps(tmp_path: Path) -> None:
     pytest.importorskip("httk.atomistic")
     pytest.importorskip("httk.store")
-    from httk.atomistic import StructureEntry
+    from httk.atomistic import StructureEntry  # pyright: ignore[reportMissingImports]
     from httk.store import Backend, SqlStore  # pyright: ignore[reportMissingImports]
 
     package = _collector(tmp_path / "pkg")

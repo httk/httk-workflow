@@ -500,7 +500,7 @@ def test_a_staged_structure_records_its_exact_file_as_an_alternative(tmp_path: P
     pytest.importorskip("httk.atomistic")
     from fractions import Fraction
 
-    from httk.atomistic import UnitcellStructureRecord, UnitcellStructureView
+    from httk.atomistic import UnitcellStructureRecord, UnitcellStructureView  # pyright: ignore[reportMissingImports]
     from httk.core.storage import content_id
 
     item = next(collect(_finished(tmp_path, members={"files/POSCAR": _DIAMOND}), allow_job_collector=True))
@@ -561,7 +561,7 @@ def test_a_staged_cif_records_its_coordinates_as_written(tmp_path: Path) -> None
     pytest.importorskip("httk.atomistic")
     from fractions import Fraction
 
-    from httk.atomistic import UnitcellStructureView
+    from httk.atomistic import UnitcellStructureView  # pyright: ignore[reportMissingImports]
 
     # A general position, its orbit three sites, each coordinate as written in the main and the alternative.
     cif = _TRIGONAL_CIF.format(xy="0.1234 0.5678")
@@ -630,7 +630,7 @@ def test_a_changed_reading_of_the_same_file_records_a_new_main_and_alternative(
 def _rows(store: Any, main_id: str) -> dict[str, Any]:
     """Map the main id and each ``<main id>~<kind>`` of a structure group to its stored record."""
 
-    from httk.atomistic import UnitcellStructureRecord
+    from httk.atomistic import UnitcellStructureRecord  # pyright: ignore[reportMissingImports]
 
     searcher = store.searcher(only_main_alt=False)
     variable = searcher.variable(UnitcellStructureRecord)
@@ -660,7 +660,7 @@ def _input_edge(store: Any, report: Mapping[str, Any]) -> str:
 
 def test_into_stores_the_main_and_the_file_alternative_the_run_names(tmp_path: Path) -> None:
     pytest.importorskip("httk.store")
-    from httk.atomistic import UnitcellStructureRecord
+    from httk.atomistic import UnitcellStructureRecord  # pyright: ignore[reportMissingImports]
     from httk.store import Backend, SqlStore  # pyright: ignore[reportMissingImports]
 
     from httk.workflow import store_collected

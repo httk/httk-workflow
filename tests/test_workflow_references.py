@@ -165,7 +165,7 @@ def test_collect_into_stores_and_links_references(
             record = _by_id(store, DataRecord, record_id)
             for source in (run, record):
                 assert [linked.id for linked in store.linked(source, "references")] == [reference_id]
-    from httk.atomistic.storage.records import UnitcellStructureRecord
+    from httk.atomistic.storage.records import UnitcellStructureRecord  # pyright: ignore[reportMissingImports]
     from httk.store.backend.schema import resolve_schema  # pyright: ignore[reportMissingImports]
 
     link_tables = [

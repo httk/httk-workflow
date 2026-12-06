@@ -277,7 +277,7 @@ Cl1 Cl 0.5 0.5 0.5
 
 def test_job_new_input_converts_a_structure_to_its_destination_format(tmp_path: Path, capsys) -> None:
     pytest.importorskip("httk.atomistic")
-    from httk.atomistic import UnitcellStructureView
+    from httk.atomistic import UnitcellStructureView  # pyright: ignore[reportMissingImports]
     from httk.core import load
 
     context = _context(tmp_path)
@@ -335,7 +335,13 @@ def test_job_new_input_recompresses_bytes_and_refuses_what_the_destination_canno
     import gzip
 
     import httk.core
-    from httk.atomistic import Cell, Sites, Species, Trajectory, UnitcellStructure
+    from httk.atomistic import (  # pyright: ignore[reportMissingImports]
+        Cell,
+        Sites,
+        Species,
+        Trajectory,
+        UnitcellStructure,
+    )
 
     from httk.workflow.scaffold import _structure_format
 

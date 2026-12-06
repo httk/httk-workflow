@@ -243,7 +243,7 @@ def check_staged_sites(supplied: object, staged: Path, where: str) -> None:
     import httk.core
 
     try:
-        from httk.atomistic import UnitcellStructureView
+        from httk.atomistic import UnitcellStructureView  # pyright: ignore[reportMissingImports]
     except ImportError:  # pragma: no cover - only structures are guarded, and they need httk-atomistic
         return
     try:

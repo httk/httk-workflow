@@ -834,7 +834,7 @@ def _served_silicon(tmp_path: Path) -> tuple[dict[str, object], object]:
 
     atomistic = pytest.importorskip("httk.atomistic")
     import httk.core
-    from httk.atomistic.entries.structures import StructureEntryProvider
+    from httk.atomistic.entries.structures import StructureEntryProvider  # pyright: ignore[reportMissingImports]
 
     (tmp_path / "POSCAR").write_text(_SILICON, encoding="utf-8")
     with warnings.catch_warnings():

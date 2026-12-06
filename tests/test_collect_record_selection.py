@@ -42,7 +42,7 @@ from test_collect_inputs import _finished as _finished_inputs
 
 pytest.importorskip("httk.store")
 pytest.importorskip("httk.atomistic")
-from httk.atomistic import UnitcellStructure
+from httk.atomistic import UnitcellStructure  # pyright: ignore[reportMissingImports]
 
 _NUMERIC = {"structures": ["atomistic-numeric-unitcell-structure"]}
 _SITES = "test-collect-selection-sites-structure"
@@ -143,7 +143,12 @@ def record(tmp_path_factory: pytest.TempPathFactory) -> JobRecord:
 
 
 def _view(**options: Any) -> Any:
-    from httk.atomistic import Cell, Species, UnitcellStructure, UnitcellStructureView
+    from httk.atomistic import (  # pyright: ignore[reportMissingImports]
+        Cell,
+        Species,
+        UnitcellStructure,
+        UnitcellStructureView,
+    )
 
     return UnitcellStructureView(
         UnitcellStructure(
@@ -186,7 +191,10 @@ def _output_edges(path: Path, report: dict[str, Any]) -> dict[str, str]:
 
 
 def test_a_selection_declares_only_its_records_after_the_persisted_ones(record: JobRecord) -> None:
-    from httk.atomistic import NumericUnitcellStructureRecord, UnitcellStructureRecord
+    from httk.atomistic import (  # pyright: ignore[reportMissingImports]
+        NumericUnitcellStructureRecord,
+        UnitcellStructureRecord,
+    )
 
     items = [_item(record, "a", _view())]
     selected = _record_selection(_NUMERIC)
@@ -205,7 +213,7 @@ def test_a_selection_declares_only_its_records_after_the_persisted_ones(record: 
 
 
 def test_a_selection_is_validated() -> None:
-    from httk.atomistic import NumericUnitcellStructureRecord
+    from httk.atomistic import NumericUnitcellStructureRecord  # pyright: ignore[reportMissingImports]
 
     assert _record_selection(
         {"structures": ["atomistic-numeric-unitcell-structure", "atomistic-unitcell-structure"]}
@@ -225,7 +233,7 @@ def test_a_selection_is_validated() -> None:
 
 
 def test_a_numeric_selection_stores_a_structure_view_as_a_numeric_record(tmp_path: Path, record: JobRecord) -> None:
-    from httk.atomistic import NumericUnitcellStructureRecord
+    from httk.atomistic import NumericUnitcellStructureRecord  # pyright: ignore[reportMissingImports]
     from httk.store import Backend, SqlStore  # pyright: ignore[reportMissingImports]
 
     path = tmp_path / "numeric.sqlite"
@@ -246,7 +254,7 @@ def test_a_numeric_selection_stores_a_structure_view_as_a_numeric_record(tmp_pat
 
 
 def test_a_structure_the_numeric_record_cannot_carry_fails_only_its_job(tmp_path: Path, record: JobRecord) -> None:
-    from httk.atomistic import Assembly
+    from httk.atomistic import Assembly  # pyright: ignore[reportMissingImports]
 
     path = tmp_path / "numeric.sqlite"
     assembled = _view(assemblies=(Assembly(((0,),), (Fraction(1),)),))
@@ -263,7 +271,11 @@ def test_a_structure_the_numeric_record_cannot_carry_fails_only_its_job(tmp_path
 
 
 def test_an_exact_selection_converts_a_numeric_value(tmp_path: Path, record: JobRecord) -> None:
-    from httk.atomistic import NumericUnitcellStructure, NumericUnitcellStructureRecord, UnitcellStructureRecord
+    from httk.atomistic import (  # pyright: ignore[reportMissingImports]
+        NumericUnitcellStructure,
+        NumericUnitcellStructureRecord,
+        UnitcellStructureRecord,
+    )
     from httk.store import Backend, SqlStore  # pyright: ignore[reportMissingImports]
 
     path = tmp_path / "exact.sqlite"
@@ -293,7 +305,10 @@ def test_a_selection_without_a_conversion_fails_the_job(tmp_path: Path, record: 
 
 
 def test_selecting_a_record_an_existing_store_lacks_needs_an_upgrade(tmp_path: Path, record: JobRecord) -> None:
-    from httk.atomistic import NumericUnitcellStructureRecord, UnitcellStructureRecord
+    from httk.atomistic import (  # pyright: ignore[reportMissingImports]
+        NumericUnitcellStructureRecord,
+        UnitcellStructureRecord,
+    )
 
     path = tmp_path / "store.sqlite"
     exact = {"structures": ["atomistic-unitcell-structure"]}
@@ -311,7 +326,7 @@ def test_selecting_a_record_an_existing_store_lacks_needs_an_upgrade(tmp_path: P
 def test_collect_records_stores_a_staged_structure_input_as_numeric(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from httk.atomistic import NumericUnitcellStructureRecord
+    from httk.atomistic import NumericUnitcellStructureRecord  # pyright: ignore[reportMissingImports]
     from httk.store import Backend, SqlStore  # pyright: ignore[reportMissingImports]
 
     ws = _finished_inputs(tmp_path, members={"files/POSCAR": _DIAMOND})
@@ -371,7 +386,7 @@ def test_campaign_and_v1_collect_take_records(tmp_path: Path, capsys: pytest.Cap
 
 
 def test_a_selected_type_is_declared_even_when_the_sweep_stores_none(tmp_path: Path, record: JobRecord) -> None:
-    from httk.atomistic import NumericUnitcellStructureRecord
+    from httk.atomistic import NumericUnitcellStructureRecord  # pyright: ignore[reportMissingImports]
 
     path = tmp_path / "empty.sqlite"
     energy = DataRecord.from_value("https://example.test/energy", "total", 1.5)
@@ -403,7 +418,7 @@ def test_a_selected_value_without_a_storage_record_fails_only_its_job(tmp_path: 
 
 @pytest.mark.usefixtures("sites_record")
 def test_a_user_record_is_built_through_its_canonical_projection(tmp_path: Path, record: JobRecord) -> None:
-    from httk.atomistic import Cell, Species, UnitcellStructureView
+    from httk.atomistic import Cell, Species, UnitcellStructureView  # pyright: ignore[reportMissingImports]
     from httk.store import Backend, SqlStore  # pyright: ignore[reportMissingImports]
 
     path = tmp_path / "sites.sqlite"
@@ -432,7 +447,10 @@ def test_a_user_record_is_built_through_its_canonical_projection(tmp_path: Path,
 
 @pytest.mark.usefixtures("sites_record")
 def test_a_user_record_does_not_convert_a_value_outside_its_canonical_source(tmp_path: Path, record: JobRecord) -> None:
-    from httk.atomistic import NumericUnitcellStructure, NumericUnitcellStructureRecord
+    from httk.atomistic import (  # pyright: ignore[reportMissingImports]
+        NumericUnitcellStructure,
+        NumericUnitcellStructureRecord,
+    )
 
     numeric = NumericUnitcellStructureRecord.from_structure(NumericUnitcellStructure(_view()))
     (report,) = store_collected(
@@ -446,7 +464,7 @@ def test_a_user_record_does_not_convert_a_value_outside_its_canonical_source(tmp
 
 @pytest.mark.usefixtures("sites_record")
 def test_a_refused_user_projection_fails_only_its_job(tmp_path: Path, record: JobRecord) -> None:
-    from httk.atomistic import Cell, Species, UnitcellStructureView
+    from httk.atomistic import Cell, Species, UnitcellStructureView  # pyright: ignore[reportMissingImports]
 
     alloy = UnitcellStructureView(
         UnitcellStructure(
