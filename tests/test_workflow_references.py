@@ -191,7 +191,7 @@ def test_stored_references_are_served_as_relationships(tmp_path: Path, capsys: p
     pytest.importorskip("starlette")
     serve = pytest.importorskip("httk.serve.optimade")
     from httk.store import Backend, SqlStore  # pyright: ignore[reportMissingImports]
-    from starlette.testclient import TestClient
+    from starlette.testclient import TestClient  # pyright: ignore[reportMissingImports]
 
     _package_dir, _provider, ws = _setup(tmp_path, manifest=_manifest_with_references())
     store_path = tmp_path / "store.sqlite"

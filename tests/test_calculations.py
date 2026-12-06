@@ -926,7 +926,7 @@ def test_the_collected_store_serves_the_total_energy(tmp_path: Path) -> None:
     pytest.importorskip("starlette")
     serve = pytest.importorskip("httk.serve.optimade")
     from httk.store import Backend, SqlStore  # pyright: ignore[reportMissingImports]
-    from starlette.testclient import TestClient
+    from starlette.testclient import TestClient  # pyright: ignore[reportMissingImports]
 
     path, (report,) = _energy_store(tmp_path, MOMENT="2.5")
     assert "storage_error" not in report
@@ -1098,7 +1098,7 @@ def test_an_average_total_energy_is_stored_typed_and_served(tmp_path: Path) -> N
     serve = pytest.importorskip("httk.serve.optimade")
     from httk.core import AverageTotalEnergyRecord, DataRecord, TotalEnergyRecord
     from httk.store import Backend, SqlStore  # pyright: ignore[reportMissingImports]
-    from starlette.testclient import TestClient
+    from starlette.testclient import TestClient  # pyright: ignore[reportMissingImports]
 
     package = _collector(tmp_path / "pkg", extra=_AVERAGE)
     _calculation(tmp_path / "tree" / "md", AVERAGE="-12.25")
@@ -1254,7 +1254,7 @@ def test_a_collected_temperature_is_stored_typed_and_filterable(tmp_path: Path) 
     from httk.core.definition_ids import TEMPERATURE
     from httk.core.property_records import TemperatureRecord
     from httk.store import SqliteStore  # pyright: ignore[reportMissingImports]
-    from starlette.testclient import TestClient
+    from starlette.testclient import TestClient  # pyright: ignore[reportMissingImports]
 
     (report,) = _store_value(tmp_path, DataRecord.from_value(TEMPERATURE, "_httk_temperature", 300.0))
     assert "storage_error" not in report

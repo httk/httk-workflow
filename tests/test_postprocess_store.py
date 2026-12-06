@@ -274,7 +274,7 @@ def test_stored_postprocess_runs_are_served_with_their_relationships(
     pytest.importorskip("starlette")
     serve = pytest.importorskip("httk.serve.optimade")
     from httk.store import Backend, SqlStore  # pyright: ignore[reportMissingImports]
-    from starlette.testclient import TestClient
+    from starlette.testclient import TestClient  # pyright: ignore[reportMissingImports]
 
     _package_dir, provider, ws = _setup(tmp_path)
     store_path = tmp_path / "store.sqlite"
