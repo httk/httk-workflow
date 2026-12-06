@@ -21,6 +21,8 @@ from httk.workflow._state import read_state_unowned
 from httk.workflow.scaffold import new_job
 from httk.workflow.sdk import Attempt, ChildResult
 
+pytest.importorskip("httk.atomistic")  # the callee reads its POSCAR through the optional httk-atomistic
+
 _SRC = str(Path(__file__).parents[1] / "src")
 STRUCTURE = "https://schemas.optimade.org/defs/v1.3/entrytypes/optimade/structures"
 FORCES = "https://schemas.httk.org/defs/v0.1/properties/core/cartesian_site_forces"

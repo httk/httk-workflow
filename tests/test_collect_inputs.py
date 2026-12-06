@@ -497,6 +497,7 @@ def test_a_files_input_is_recorded_as_its_file_not_loaded(tmp_path: Path) -> Non
 
 
 def test_a_staged_structure_records_its_exact_file_as_an_alternative(tmp_path: Path) -> None:
+    pytest.importorskip("httk.atomistic")
     from fractions import Fraction
 
     from httk.atomistic import UnitcellStructureRecord, UnitcellStructureView
@@ -557,6 +558,7 @@ def _cif_job(tmp_path: Path, cif: str) -> Any:
 
 
 def test_a_staged_cif_records_its_coordinates_as_written(tmp_path: Path) -> None:
+    pytest.importorskip("httk.atomistic")
     from fractions import Fraction
 
     from httk.atomistic import UnitcellStructureView
