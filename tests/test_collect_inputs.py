@@ -8,6 +8,7 @@ read instead (a :class:`~httk.workflow.hookapi.Collected` in process, or the
 """
 
 import hashlib
+import importlib.util
 import io
 import json
 import logging
@@ -769,7 +770,9 @@ def test_files_staged_with_job_new_are_the_runs_file_inputs(tmp_path: Path) -> N
     incar = _file_edge(item, "files/INCAR")
     assert (incar.name, incar.sha256) == ("INCAR", hashlib.sha256(b"ENCUT = 520\n").hexdigest())
     assert incar.url == f"data/staged/{item.record.payload_path.as_posix()}/files/INCAR"
-    assert _file_edge(item, "files/POTCAR").format == "vasp-potcar"
+    # The POTCAR format is registered by the optional httk-atomistic; without it the file has no format.
+    potcar_format = "vasp-potcar" if importlib.util.find_spec("httk.atomistic") else None
+    assert _file_edge(item, "files/POTCAR").format == potcar_format
 
 
 def test_a_staged_file_deleted_during_the_job_is_recorded_as_lost(
