@@ -57,6 +57,13 @@ def _write_runner(tmp_path: Path, workflow: str, steps: dict[str, str], name: st
     return classes
 
 
+def _runner(classes: Path) -> tuple[str, ...]:
+    """Return the command that runs the compiled ``RunnerMain`` in *classes* on the JVM."""
+
+    assert _JAVA is not None
+    return (_JAVA, "-cp", str(classes), "RunnerMain")
+
+
 _Attempt = FabricatedAttempt
 
 
@@ -165,7 +172,7 @@ def test_invalid_workflow_ids_refuse_before_describing(tmp_path: Path) -> None:
 def test_unknown_step_is_published_and_exits_zero(tmp_path: Path) -> None:
     classes = _write_runner(tmp_path, "tests.java", {"relax": "return 0;", "collect": "return 0;"})
     attempt = _attempt(tmp_path, step="realx")
-    completed = attempt.run(classes)
+    completed = attempt.run(*_runner(classes))
     assert completed.returncode == 0, completed.stderr
     outcome = attempt.outcome()
     assert outcome["action"] == "fail"
@@ -188,11 +195,11 @@ def test_dispatch_log_and_present_empty_are_native_java_paths(tmp_path: Path) ->
         },
     )
     logged = _attempt(tmp_path / "logged", step="log")
-    completed = logged.run(classes)
+    completed = logged.run(*_runner(classes))
     assert completed.returncode == 0, completed.stderr
     assert "[info] hello from Java" in completed.stderr
     read = _attempt(tmp_path / "read", step="read", parameters={"empty": ""})
-    completed = read.run(classes)
+    completed = read.run(*_runner(classes))
     assert completed.returncode == 0, completed.stderr
     assert read.outcome()["action"] == "succeed"
 
@@ -206,7 +213,7 @@ def test_absent_read_refused_read_and_java_error_abort(tmp_path: Path) -> None:
         },
     )
     absent = _attempt(tmp_path / "absent", step="read")
-    completed = absent.run(absent_classes)
+    completed = absent.run(*_runner(absent_classes))
     assert completed.returncode == 0, completed.stderr
     assert absent.outcome()["action"] == "succeed"
 
@@ -214,7 +221,7 @@ def test_absent_read_refused_read_and_java_error_abort(tmp_path: Path) -> None:
         tmp_path / "refused", "tests.java", {"read": 'attempt.children("--bogus"); return 0;'}
     )
     refused = _attempt(tmp_path / "refused", step="read")
-    completed = refused.run(refused_classes)
+    completed = refused.run(*_runner(refused_classes))
     assert completed.returncode == 2
     assert not (refused.control / "outcome.ready").exists()
     assert refused.breadcrumb()["exception"] == "JavaError"
@@ -223,14 +230,14 @@ def test_absent_read_refused_read_and_java_error_abort(tmp_path: Path) -> None:
         tmp_path / "spawned", "tests.java", {"read": 'attempt.spawned("--bogus"); return 0;'}
     )
     spawned = _attempt(tmp_path / "spawned", step="read")
-    completed = spawned.run(spawned_classes)
+    completed = spawned.run(*_runner(spawned_classes))
     assert completed.returncode == 2
     assert not (spawned.control / "outcome.ready").exists()
     assert spawned.breadcrumb()["exception"] == "JavaError"
 
     error_classes = _write_runner(tmp_path / "error", "tests.java", {"explode": 'throw new RuntimeException("boom");'})
     error = _attempt(tmp_path / "error", step="explode")
-    completed = error.run(error_classes)
+    completed = error.run(*_runner(error_classes))
     assert completed.returncode == 2
     assert not (error.control / "outcome.ready").exists()
     breadcrumb = error.breadcrumb()
@@ -248,7 +255,7 @@ def test_handler_endings_map_to_no_outcome_and_structured_failure(tmp_path: Path
         },
     )
     silent = _attempt(tmp_path / "silent", step="silent")
-    completed = silent.run(classes)
+    completed = silent.run(*_runner(classes))
     assert completed.returncode == 0, completed.stderr
     assert silent.outcome()["failure"] == {
         "code": "no_outcome",
@@ -256,7 +263,7 @@ def test_handler_endings_map_to_no_outcome_and_structured_failure(tmp_path: Path
     }
 
     failed = _attempt(tmp_path / "failed", step="fail")
-    completed = failed.run(classes)
+    completed = failed.run(*_runner(classes))
     assert completed.returncode == 0, completed.stderr
     assert failed.outcome()["failure"] == {"code": "tests.broken", "message": "it broke"}
 
@@ -274,7 +281,7 @@ def test_stage_input_copies_a_payload_file_or_answers_false(tmp_path: Path) -> N
     attempt = _attempt(tmp_path, step="start", parameters={"encut": 520})
     (attempt.payload / "files" / "POSCAR").write_bytes(b"Si\n1.0\n")
 
-    completed = attempt.run(classes)
+    completed = attempt.run(*_runner(classes))
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.splitlines() == ["true", "false", "false", "Refused"]
     assert (attempt.workdir / "POSCAR").read_bytes() == b"Si\n1.0\n"
@@ -291,7 +298,7 @@ def test_parent_reads_the_parent_location_or_answers_empty(tmp_path: Path) -> No
     )
     classes = _write_runner(tmp_path, "tests.java", {"start": body})
     child = _attempt(tmp_path, step="start", parent=True)
-    completed = child.run(classes)
+    completed = child.run(*_runner(classes))
     assert completed.returncode == 0, completed.stderr
     payload, job_id, spawn_id = _parent_of(child)
     lines = completed.stdout.splitlines()
@@ -301,7 +308,7 @@ def test_parent_reads_the_parent_location_or_answers_empty(tmp_path: Path) -> No
     orphan = _write_runner(
         tmp_path, "tests.java", {"start": "System.out.println(attempt.parent().isPresent()); return 0;"}, "orphan"
     )
-    completed = _attempt(tmp_path / "orphan", step="start").run(orphan)
+    completed = _attempt(tmp_path / "orphan", step="start").run(*_runner(orphan))
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout == "false\n"
 
@@ -316,6 +323,6 @@ def test_call_spawns_an_installed_workflow_as_a_child(tmp_path: Path) -> None:
     )
     classes = _write_runner(tmp_path, "tests.java", {"start": body, "finish": "return 0;"})
     attempt = _attempt(tmp_path, step="start", calls=True)
-    completed = attempt.run(classes)
+    completed = attempt.run(*_runner(classes))
     assert completed.returncode == 0, completed.stderr
     _assert_called(attempt, completed.stdout.strip())
