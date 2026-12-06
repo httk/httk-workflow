@@ -17,6 +17,7 @@ import pytest
 from httk.core import DataRecord, FileRecord
 from httk.core.storage import content_id
 
+from conftest import time_limit
 from httk.workflow import Workspace
 from httk.workflow import collecting as collecting_module
 from httk.workflow import scaffold as scaffold_module
@@ -385,7 +386,7 @@ def test_descendant_holding_pipes_does_not_hang_collection(monkeypatch: pytest.M
     provider = SimpleNamespace(collector_exec=hook.name, directory=tmp_path, outputs={"answer": {"role": "answer"}})
     started = time.monotonic()
     resolved, failures, _ = _run_executable_collector([_record(tmp_path)], provider, tmp_path)
-    assert time.monotonic() - started < 2
+    assert time.monotonic() - started < time_limit(2, ceiling=20)
     assert resolved == {} and "timed out" in failures[0]
 
 

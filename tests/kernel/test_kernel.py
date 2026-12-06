@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 import pytest
 
 from conftest import TestProfile as _TestProfile
+from conftest import time_limit
 from httk.workflow import _fs, _kernel
 from httk.workflow._fs import Loc
 from httk.workflow._job import MAX_JOB_BYTES
@@ -1161,7 +1162,7 @@ def test_locate_many_settles_once(ws: FakeWorkspace) -> None:
     found = locate_many(ws, [ref.job_id for ref in present] + missing, placements=placements, settle=True)
     elapsed = time.monotonic() - started
     assert found == {ref.job_id: ref for ref in present}
-    assert DEADLINE <= elapsed < 2 * DEADLINE
+    assert DEADLINE <= elapsed < time_limit(2 * DEADLINE, ceiling=10 * DEADLINE)
     started = time.monotonic()
     assert locate_many(ws, missing, placements=placements, settle=False) == {}
     assert time.monotonic() - started < DEADLINE

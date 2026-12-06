@@ -24,6 +24,7 @@ from typing import Any, Self
 import pytest
 
 import v3_helpers as h
+from conftest import time_limit
 from httk.workflow import TaskManager, Workspace, _kernel, _manager_commit, _store
 from httk.workflow._logging import reset_logging
 from test_commit_ownership import _gone
@@ -267,7 +268,7 @@ def _failure_code(ws: Workspace, job_id: str) -> tuple[str, str | None]:
 
 #: How long a scenario may run before the test opens every FIFO in the workspace for reading, unblocking a
 #: manager stuck on one (which the test then reports as a stall instead of hanging).
-_STALL_SECONDS = 20.0
+_STALL_SECONDS = time_limit(20.0)
 
 
 class _Rescuer:
@@ -359,7 +360,7 @@ while not (OUTSIDE / "pid").exists():
 
     assert _failure_code(ws, lingering.job_id) == ("succeeded", None)
     assert _gone(int((outside / "pid").read_text(encoding="utf-8")))
-    assert elapsed < 30.0
+    assert elapsed < time_limit(30.0, ceiling=50)
 
 
 def test_a_commit_error_is_retried_by_self_healing_and_spares_other_jobs(

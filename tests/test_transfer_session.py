@@ -19,7 +19,7 @@ from typing import IO, Any, BinaryIO
 import pytest
 from httk.core.cli import CLIContext
 
-from conftest import Remote, fake_remote
+from conftest import Remote, fake_remote, time_limit
 from httk.workflow import _frames, adapters
 from httk.workflow._frames import (
     DATA,
@@ -427,7 +427,7 @@ def test_no_hello_another_format_or_another_version_is_unsupported(tmp_path: Pat
         with pytest.raises(SessionUnsupported, match=message) as unsupported:
             TransferSession(_script_remote(tmp_path, name, source), timeout=60).open()
         assert unsupported.value.kind == "version"
-        assert time.monotonic() - started < 30  # decided at once, not by the hello timeout
+        assert time.monotonic() - started < time_limit(30, ceiling=50)  # decided at once, not by the hello timeout
 
 
 def _refusing_far_side(answer: dict[str, Any]) -> str:
@@ -623,7 +623,7 @@ def test_the_opening_echo_has_an_absolute_deadline(
     started = time.monotonic()
     with pytest.raises(SessionUnsupported, match="did not answer in time"):
         TransferSession(_far_side(tmp_path, body, tick=0.1), timeout=60).open()
-    assert time.monotonic() - started < 12
+    assert time.monotonic() - started < time_limit(12, ceiling=50)
 
 
 _HELLO = HELLO
@@ -842,7 +842,7 @@ def test_a_silent_far_side_fails_at_the_idle_bound_with_its_group(tmp_path: Path
         started = time.monotonic()
         with pytest.raises(SessionFailed, match="sent nothing and took no data for 0.5 seconds"):
             session.request("silent", {"pidfile": str(pidfile)})
-        assert time.monotonic() - started < 10
+        assert time.monotonic() - started < time_limit(10)
         assert _wait_dead(int(pidfile.read_text()))
         with pytest.raises(SessionFailed, match="sent nothing"):
             session.request("nothing")
@@ -856,7 +856,7 @@ def test_a_stalled_count_fails_outside_sync_and_build_only(tmp_path: Path, remot
         started = time.monotonic()
         with pytest.raises(SessionFailed, match="extract progress stood at 3"):
             session.request("stand", {"phase": "extract", "seconds": 60})
-        assert time.monotonic() - started < 10
+        assert time.monotonic() - started < time_limit(10, ceiling=50)
 
 
 def test_arriving_download_bytes_count_as_movement(tmp_path: Path, remote: Remote, quick: None) -> None:
@@ -871,7 +871,7 @@ def test_an_upload_the_far_side_stops_reading_stalls(tmp_path: Path, remote: Rem
         started = time.monotonic()
         with pytest.raises(SessionFailed, match="extract progress stood at 3"):
             session.request("stand", {"phase": "extract", "seconds": 60}, upload=_writer(*[bytes(MiB)] * 8))
-        assert time.monotonic() - started < 10
+        assert time.monotonic() - started < time_limit(10, ceiling=50)
 
 
 def test_a_far_side_that_stops_reading_and_reporting_fails_a_blocked_write(
@@ -881,7 +881,7 @@ def test_a_far_side_that_stops_reading_and_reporting_fails_a_blocked_write(
         started = time.monotonic()
         with pytest.raises(SessionFailed, match="sent nothing and took no data for 0.5 seconds"):
             session.request("silent", upload=_writer(*[bytes(MiB)] * 8))
-        assert time.monotonic() - started < 10
+        assert time.monotonic() - started < time_limit(10)
 
 
 def test_a_late_frame_fails_even_when_it_is_already_queued(tmp_path: Path, remote: Remote, quick: None) -> None:
@@ -947,7 +947,7 @@ def test_close_bounds_its_bye(tmp_path: Path, remote: Remote, quick: None) -> No
     session = _opened(_far_side(tmp_path, body, tick=0.1), bound=30.0)
     started = time.monotonic()
     session.close()
-    assert time.monotonic() - started < 15
+    assert time.monotonic() - started < time_limit(15, ceiling=25)
     assert session._process is None
 
 
@@ -994,7 +994,7 @@ def test_empty_download_frames_do_not_move_a_stuck_count(tmp_path: Path, remote:
         started = time.monotonic()
         with pytest.raises(SessionFailed, match="extract progress stood at 3"):
             session.request("empties", download=read)
-        assert time.monotonic() - started < 6
+        assert time.monotonic() - started < time_limit(6, ceiling=9)
 
 
 @pytest.mark.parametrize(("gap", "answered"), [(0.1, True), (1.5, False)], ids=["dribbled", "silent"])

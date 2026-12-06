@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import time_limit
 from httk.workflow import TaskManager, Workspace, _manager_scheduling, _store
 from httk.workflow.manager import NotIdleError
 from httk.workflow.scaffold import new_job
@@ -97,7 +98,7 @@ def test_deadline_drain_in_serve_returns_on_its_own(tmp_path: Path) -> None:
     started = time.monotonic()
     with _manager(workspace, ends_in=3.0) as manager:
         manager.serve(poll_interval=0.05, drain_timeout=3.0, drain_grace_seconds=0.5)
-    assert _state(workspace, job_id) == "failed" and time.monotonic() - started < 6
+    assert _state(workspace, job_id) == "failed" and time.monotonic() - started < time_limit(6, ceiling=25)
     assert _failure(workspace, job_id)["code"] == "owner_lost"
 
 
@@ -166,7 +167,7 @@ def test_sigterm_drains_run_until_idle_and_restores_the_handler(tmp_path: Path, 
         manager.run_until_idle(timeout=20.0, drain_grace_seconds=0.5)
         assert manager.drained == "signal"
     stopper.join(timeout=5.0)
-    assert _state(workspace, job_id) == "failed" and time.monotonic() - started < 6
+    assert _state(workspace, job_id) == "failed" and time.monotonic() - started < time_limit(6, ceiling=15)
     failure = _failure(workspace, job_id)
     assert failure["code"] == "owner_lost" and "signal" in str(failure["message"])
     # The ignoring runner is only stopped by the drain grace's SIGKILL.
@@ -186,7 +187,7 @@ def test_a_sigterm_during_a_deadline_drain_kills_at_once(tmp_path: Path) -> None
         started = time.monotonic()
         stopper.start()
         manager.run_until_idle(timeout=1.0, drain_timeout=30.0, drain_grace_seconds=20.0)
-        assert time.monotonic() - started < 3 and manager.drained == "deadline"
+        assert time.monotonic() - started < time_limit(3, ceiling=15) and manager.drained == "deadline"
         # Forced exits leave the killed attempt unreaped; reaping it shows the drain's classification.
         _drive_until(workspace, manager, job_id, {"failed"})
     failure = _failure(workspace, job_id)
@@ -200,7 +201,7 @@ def test_serve_past_its_drain_point_exits_without_claiming(tmp_path: Path) -> No
     with _manager(workspace, ends_in=0.5, margin=1.0) as manager:
         manager.serve(poll_interval=0.05, drain_timeout=3.0, drain_grace_seconds=0.5)
         assert manager.drained == "deadline"
-    assert _state(workspace, job_id) == "ready" and time.monotonic() - started < 3
+    assert _state(workspace, job_id) == "ready" and time.monotonic() - started < time_limit(3, ceiling=25)
 
 
 def test_with_an_end_time_the_idle_timeout_still_ends_a_stalled_manager(

@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from httk.core.cli import CLIContext
 
-from conftest import Remote, configure_identity, fake_remote, register_ws
+from conftest import Remote, configure_identity, fake_remote, register_ws, time_limit
 from httk.workflow import Workspace, _kernel
 from httk.workflow._state import read_state_unowned
 from httk.workflow.adapters import AdapterSession
@@ -198,7 +198,7 @@ def test_close_does_not_wait_for_a_round_trip_in_flight(tmp_path: Path) -> None:
     time.sleep(0.5)
     started = time.monotonic()
     session.close()
-    assert time.monotonic() - started < 10
+    assert time.monotonic() - started < time_limit(10, ceiling=50)
     reader.join(timeout=10)
     assert not reader.is_alive()
     assert len(raised) == 1 and isinstance(raised[0], RuntimeError), raised

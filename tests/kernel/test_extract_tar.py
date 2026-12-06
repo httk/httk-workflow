@@ -28,6 +28,7 @@ from typing import IO, Any, cast
 
 import pytest
 
+from conftest import time_limit
 from httk.workflow import Workspace, _fs, _landing, _pool, adapter_runtime
 
 MTIME = 1_000_000_000
@@ -1320,7 +1321,7 @@ def _no_leftover_audit() -> Iterator[None]:
 # -- pooled extraction (workers > 1) ---------------------------------------------------------------------------------
 
 #: How long a pooled test waits for something that should happen at once before calling it a failure.
-PATIENCE = 10.0
+PATIENCE = time_limit(10.0)
 
 
 @dataclass

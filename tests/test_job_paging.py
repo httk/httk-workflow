@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from conftest import time_limit
 from httk.workflow import Workspace, _fs
 from httk.workflow.introspection import JOB_STATES, _reading, count_jobs, list_jobs
 
@@ -69,8 +70,8 @@ def test_large_count_and_page_are_bounded_and_read_only_the_page(
     assert count_scans <= 60
     assert page_scans <= 4
     if test_profile.extended:
-        assert count_elapsed < 2.0
-        assert page_elapsed < 2.0
+        assert count_elapsed < time_limit(2.0)
+        assert page_elapsed < time_limit(2.0)
 
 
 def test_cursor_paging_crosses_state_boundaries_without_duplicates(

@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 import v3_helpers as h
+from conftest import time_limit
 from httk.workflow import TaskManager, Workspace, _kernel, _requests, _store
 from httk.workflow._state import StateDoc, encode_state
 from test_crash_injection import _all_jobs, _log
@@ -135,6 +136,6 @@ def test_a_claim_loser_learns_it_lost_at_once(tmp_path: Path) -> None:
         # The loser still holds the ready reference it read before the winner moved the job.
         started = time.monotonic()
         assert _kernel.claim(slow, loser, ready) is None
-        assert time.monotonic() - started < 10.0
+        assert time.monotonic() - started < time_limit(10.0, ceiling=25)
         assert not loser.owned()
         won.give_back()

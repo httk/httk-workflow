@@ -13,7 +13,7 @@ from httk.core.cli import CLIContext
 from httk.core.digests import tree_digest
 
 import v3_helpers as v3
-from conftest import configure_identity, register_ws
+from conftest import configure_identity, register_ws, time_limit
 from httk.workflow import _store, job_records
 from httk.workflow.packages import MANIFEST_NAME, load_workflow_package
 from httk.workflow.postprocessing import postprocess_root, run_postprocess_script
@@ -148,13 +148,13 @@ def test_postprocess_script_validates_selection_and_source(tmp_path: Path) -> No
 def test_postprocess_script_wraps_timeout(tmp_path: Path) -> None:
     package, provider, _workspace, _job, record = _finished(tmp_path)
     script = package / "scripts" / "report.sh"
-    script.write_text("#!/bin/sh\nsleep 1\n", encoding="utf-8")
+    script.write_text(f"#!/bin/sh\nsleep {2 * time_limit(1):g}\n", encoding="utf-8")
     script.chmod(0o755)
 
     started = time.monotonic()
     with pytest.raises(ValueError, match="report.*job"):
         run_postprocess_script(provider, "report", record, timeout=0.05)
-    assert time.monotonic() - started < 1
+    assert time.monotonic() - started < time_limit(1)
 
 
 def test_postprocess_cli_streams_results_errors_and_workflow_dir(tmp_path: Path, capsys) -> None:

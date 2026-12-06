@@ -24,6 +24,7 @@ from typing import Literal
 
 import pytest
 
+from conftest import time_limit
 from fake_bwrap import require_namespaces, write_wrapper
 from httk.workflow import Workspace, _confine_exec, _confine_keeper, _confine_rank, _fs, _kernel
 from httk.workflow._confine import ConfinementUnavailableError, confine_settings, default_readonly_paths, probe_bwrap
@@ -1253,7 +1254,7 @@ def test_run_refuses_when_the_pmi_relay_cannot_start(
     finally:
         for signum, handler in saved.items():
             signal.signal(signum, handler)
-    assert time.monotonic() - started < 30  # the rank group was killed, not waited out
+    assert time.monotonic() - started < time_limit(30, ceiling=50)  # the rank group was killed, not waited out
     assert "refused: cannot start the PMI relay: can't start new thread" in capsys.readouterr().err
     for descriptor in pmi:
         with pytest.raises(OSError):

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import time_limit
 from httk.workflow import Attempt
 from httk.workflow._state import StateDoc, encode_state
 from httk.workflow.compat.v1 import bundled_v1_root
@@ -95,7 +96,7 @@ def test_run_command_uses_argv_and_times_out_process_group(tmp_path: Path) -> No
     started = time.monotonic()
     timed = run_command([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.05, termination_grace=0.1)
     assert timed.timed_out
-    assert time.monotonic() - started < 2
+    assert time.monotonic() - started < time_limit(2, ceiling=8)
 
 
 def test_exact_v1_shell_names_redirect_and_keep_functions(tmp_path: Path) -> None:

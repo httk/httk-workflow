@@ -19,7 +19,7 @@ from typing import Any, cast
 
 import pytest
 
-from conftest import Remote, fake_remote
+from conftest import Remote, fake_remote, time_limit
 from httk.workflow import Workspace, _fs, _kernel, _moving
 from httk.workflow.adapters import SessionFailed, TransferSession
 from httk.workflow.projects import initialize_project
@@ -705,7 +705,7 @@ def test_a_local_to_local_stop_abandons_the_staged_page_and_keeps_its_original_h
 ) -> None:
     source, source_name = registered(tmp_path, "a")
     target, target_name = registered(tmp_path, "b")
-    target.set_policy({"visibility_deadline_seconds": 5.0})
+    target.set_policy({"visibility_deadline_seconds": time_limit(5.0)})
     plan = jobs(source, 3)
     paged(monkeypatch, 1)
     real_next = transfer_cli._Selection.next_page
@@ -720,7 +720,7 @@ def test_a_local_to_local_stop_abandons_the_staged_page_and_keeps_its_original_h
     monkeypatch.setattr(transfer_cli._Selection, "next_page", next_page)
     start = time.monotonic()
     assert run(tmp_path, "--json", "-q", "--state", "succeeded", source_name, target_name) == 1
-    assert time.monotonic() - start < 5.0  # abandoned, never waited out
+    assert time.monotonic() - start < time_limit(5.0)  # abandoned, never waited out
     document = outcomes(capsys)
     (outcome,) = document["transfers"]
     assert outcome["status"] == "failed" and "not adopted, since the transfer stopped" in outcome["message"]
@@ -870,14 +870,14 @@ def test_a_stop_abandons_the_staged_segments_and_never_takes_them_back(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     project, near, near_name, far, far_name = cluster
-    far.set_policy({"visibility_deadline_seconds": 30.0})  # never matured during the push
+    far.set_policy({"visibility_deadline_seconds": time_limit(30.0)})  # never matured during the push
     monkeypatch.setattr(transfer_cli, "_SEGMENT_BUNDLES", 1)
     monkeypatch.setenv("HTTK_TEST_SCRIPT", json.dumps({"3": {"refuse": {"workspace_id": far.workspace_id}}}))
     requests = recorded_requests(monkeypatch)
     plan = jobs(near, 4)
     start = time.monotonic()
     assert run(project, "--json", "-q", *selected(plan), near_name, f"cluster:{far_name}") == 1
-    assert time.monotonic() - start < 30.0
+    assert time.monotonic() - start < time_limit(30.0)
     transfers = outcomes(capsys)["transfers"]
     by_id = {outcome["transfer_id"]: outcome for outcome in transfers}
     staged = [header["transfer_ids"][0] for op, header in requests if op == "stage"]
@@ -942,13 +942,13 @@ def test_a_pull_s_source_failure_abandons_its_local_stages(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     project, near, near_name, far, far_name = cluster
-    near.set_policy({"visibility_deadline_seconds": 30.0})
+    near.set_policy({"visibility_deadline_seconds": time_limit(30.0)})
     monkeypatch.setattr(transfer_cli, "_SEGMENT_BUNDLES", 1)
     monkeypatch.setenv("HTTK_TEST_EXIT_ON_SEND", "2")  # SRC dies at the second send: the first is staged here
     plan = jobs(far, 2)
     start = time.monotonic()
     assert run(project, "--json", "-q", *selected(plan), f"cluster:{far_name}", near_name) == 1
-    assert time.monotonic() - start < 30.0
+    assert time.monotonic() - start < time_limit(30.0)
     transfers = outcomes(capsys)["transfers"]
     assert [outcome["status"] for outcome in transfers] == ["failed"] * 2
     assert sum("not adopted, since the transfer stopped" in outcome["message"] for outcome in transfers) == 1
@@ -1071,7 +1071,7 @@ def test_an_interrupt_abandons_the_staged_pages(
 ) -> None:
     source, source_name = registered(tmp_path, "a")
     target, target_name = registered(tmp_path, "b")
-    target.set_policy({"visibility_deadline_seconds": 30.0})
+    target.set_policy({"visibility_deadline_seconds": time_limit(30.0)})
     jobs(source, 3)
     paged(monkeypatch, 1)
     real_next = transfer_cli._Selection.next_page
@@ -1087,7 +1087,7 @@ def test_an_interrupt_abandons_the_staged_pages(
     start = time.monotonic()
     with pytest.raises(KeyboardInterrupt):
         run(tmp_path, "--json", "-q", "--keep", "--state", "succeeded", source_name, target_name)
-    assert time.monotonic() - start < 30.0  # nothing waited out
+    assert time.monotonic() - start < time_limit(30.0)  # nothing waited out
     assert _owners(target) == [] and _scratch(target) == [] and job_ids_below(target.jobs) == []
     held = _moving.held(source)
     assert len(held) == 2 and all(Path(hold.path).exists() for hold in held)

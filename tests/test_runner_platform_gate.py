@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from httk.core import building
 
+from conftest import time_limit
 from httk.workflow import TaskManager, _kernel, _store
 from httk.workflow.errors import RunnerResolutionError
 from httk.workflow.scaffold import new_job
@@ -65,7 +66,7 @@ def test_a_probe_that_outlives_the_timeout_leaves_the_job_waiting_instead_of_han
     started = time.monotonic()
     with TaskManager(ws) as manager:
         census = manager.run_until_idle(timeout=60)
-    assert time.monotonic() - started < 30.0
+    assert time.monotonic() - started < time_limit(30.0, ceiling=50)
     assert census.ready_claimable == 0
     (waiting,) = _kernel.list_jobs(ws, "ready")
     assert waiting.job_id == job.job_id
