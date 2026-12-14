@@ -158,6 +158,7 @@ namespaces = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["tests/module"]
 # Match the host CPU count: a fixed 16 workers starves runner subprocesses on
 # small CI hosts and causes manager deadlines to expire. Cap larger hosts at 16.
 # An extended run overrides the marker selection with `-m ""`.
@@ -201,7 +202,8 @@ quote-style = "preserve"
 [tool.pyright]
 pythonVersion = "3.12"
 include = ["src", "examples", "tests"]
-extraPaths = ["src", "../httk-core/src"]
+exclude = ["tests/integration", "**/node_modules", "**/__pycache__", "**/.*"]
+extraPaths = ["src", "../httk-core/src", "tests/module"]
 venvPath = ".."
 venv = ".venv"
 reportMissingImports = true
@@ -209,7 +211,8 @@ reportMissingImports = true
 [tool.mypy]
 python_version = "3.12"
 files = ["src", "examples", "tests"]
-mypy_path = ["src", "tests"]
+exclude = ["^tests/integration/"]
+mypy_path = ["src", "tests", "tests/module"]
 namespace_packages = true
 explicit_package_bases = true
 warn_unused_ignores = true

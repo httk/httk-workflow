@@ -6,7 +6,7 @@ Python and in Bash, with the protocol artifact it produces. The prose guides —
 {doc}`../runtime_helpers` for Python and {doc}`bash_api` for Bash — teach the
 two languages; this page is what they must both agree with.
 
-The table is enforced. `tests/test_docs_parity.py` parses it and fails the build
+The table is enforced. `tests/module/test_docs_parity.py` parses it and fails the build
 when a listed Python member does not exist, when a listed Bash function is not
 defined in the packaged library, or when a public member of `Runner` or
 `Attempt`, or a function of `languages/bash/httk-workflow.sh`, is missing a row. An
@@ -69,7 +69,7 @@ Both languages perform their work through exactly one implementation — the Bas
 functions are thin calls into {py:mod}`httk.workflow.shell_bridge`, which drives
 the same `Attempt` object the Python SDK exposes — so a Bash runner and a Python
 runner publish the same bytes for the same campaign. That is a tested property,
-not an aspiration: `tests/test_parity.py` runs one campaign twice, once in each
+not an aspiration: `tests/module/test_parity.py` runs one campaign twice, once in each
 language, and compares everything both left behind.
 
 ## How to read the table

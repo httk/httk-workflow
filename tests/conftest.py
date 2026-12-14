@@ -27,6 +27,7 @@ for _thread_limit in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREAD
 
 from httk.core.identity import ensure_identity_key, write_identity_config
 
+import httk.workflow
 from httk.workflow.adapters import (
     add_remote,
 )
@@ -36,9 +37,18 @@ from httk.workflow.registry import (
 )
 from httk.workflow.scaffold import _WORKFLOW_PROVIDERS, WorkflowProvider
 
+#: The shared test directory and the repository checkout around it.
+TESTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TESTS_DIR.parent
+#: The imported ``httk.workflow`` package and the import root that holds it (``src`` in a
+#: checkout, site-packages for a wheel install): subprocesses put ``SOURCE_ROOT`` on
+#: ``PYTHONPATH`` so they run the package under test.
+PACKAGE_DIR = Path(httk.workflow.__file__).resolve().parent
+SOURCE_ROOT = PACKAGE_DIR.parents[1]
+
 #: The packaged runner of the ``tests.relax`` workflow, a test-only stand-in for a
 #: domain's packaged runner (see ``workflow_fixtures/__init__.py``).
-RELAX_RUNNER = Path(__file__).with_name("workflow_fixtures") / "relax.py"
+RELAX_RUNNER = TESTS_DIR / "workflow_fixtures" / "relax.py"
 RELAX_DECLARATION_URI = "https://example.test/workflows/relax"
 
 #: A registered packaged workflow shaped like a relaxation: a required structure
@@ -297,9 +307,8 @@ def install_httk_toolchain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
     binaries.mkdir()
     (binaries / "httk").write_text(f'#!/bin/sh\nexec {sys.executable} -m httk.core.cli "$@"\n', encoding="utf-8")
     (binaries / "httk").chmod(0o755)
-    source_root = Path(__file__).resolve().parents[1] / "src"
     existing = os.environ.get("PYTHONPATH", "")
-    monkeypatch.setenv("PYTHONPATH", f"{source_root}{os.pathsep}{existing}" if existing else str(source_root))
+    monkeypatch.setenv("PYTHONPATH", f"{SOURCE_ROOT}{os.pathsep}{existing}" if existing else str(SOURCE_ROOT))
     monkeypatch.setenv("PATH", f"{binaries}{os.pathsep}{os.environ['PATH']}")
     return binaries
 

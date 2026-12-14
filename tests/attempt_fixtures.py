@@ -17,11 +17,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from conftest import PACKAGE_DIR
 from httk.workflow import Workspace, _kernel, _store, scaffold
 from httk.workflow._state import StateDoc, encode_state, read_state_unowned
 from httk.workflow.runtime_builders import JobSpec, prepare_job_payload
 
-BASH_API = Path(__file__).parents[1] / "src" / "httk" / "workflow" / "languages" / "bash" / "httk-workflow.sh"
+BASH_API = PACKAGE_DIR / "languages" / "bash" / "httk-workflow.sh"
 
 #: The runner of the ``tests.sub`` workflow the call tests install and call.
 CALL_SUB_RUNNER = """#!/usr/bin/env python3
