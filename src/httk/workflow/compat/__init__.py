@@ -198,7 +198,8 @@ class LanguageScaffold:
     """The files and hooks prepared for one format workflow.
 
     The runner is the realization's own ``<format>_runner.py``, which the
-    manager runs for an installed package whose ``runner.builtin`` names the format.
+    manager runs with its own interpreter (whatever the file's mode) for an
+    installed package whose ``runner.builtin`` names the format.
 
     :param documents: Text or byte documents to write into the payload.
     :param files: Files to stage into the payload.

@@ -1,6 +1,8 @@
 """Directory-package realization and execution for the PWD language."""
 
 import json
+import shutil
+import sys
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -11,6 +13,7 @@ from httk.core import DataRecord
 from attempt_fixtures import failure_of as _failure
 from attempt_fixtures import find, job_json, new_job, new_jobs
 from httk.workflow import TaskManager, Workspace, _store, collect
+from httk.workflow import manager as manager_module
 from httk.workflow import scaffold as scaffold_module
 from httk.workflow.compat import runner_path
 from httk.workflow.compat.pwd import (
@@ -221,6 +224,26 @@ def test_pwd_language_job_runs_to_success_and_carries_embedded_document(tmp_path
     assert json.loads((find(workspace, job.job_id).path / "run" / "pwd-outputs.json").read_text(encoding="utf-8")) == {
         "result": 6.25
     }
+
+
+def test_a_builtin_runner_without_its_executable_bit_runs_through_the_manager_interpreter(
+    tmp_path: Path, workspace: Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A wheel install drops the executable bit of packaged modules: the manager must not rely on it.
+    copy = tmp_path / "unexecutable" / "pwd_runner.py"
+    copy.parent.mkdir()
+    shutil.copyfile(runner_path(PACKAGE, "pwd_runner.py"), copy)
+    copy.chmod(0o644)
+    monkeypatch.setattr(manager_module, "runner_path", lambda package, name: copy)
+    job = new_job(workspace, _package(tmp_path / "package", _ARITHMETIC))
+    _drive(workspace)
+
+    ref = find(workspace, job.job_id)
+    assert ref.state == "succeeded"
+    assert json.loads((ref.path / "run" / "pwd-outputs.json").read_text(encoding="utf-8")) == {"result": 6.25}
+    lines = (ref.path / "logs" / "runlog.jsonl").read_text(encoding="utf-8").splitlines()
+    started = [event for event in map(json.loads, lines) if event["event"] == "attempt_started"]
+    assert started and all(event["detail"]["command"] == [sys.executable, str(copy)] for event in started)
 
 
 def test_bare_pwd_document_runs_with_a_module_root_parameter(tmp_path: Path, workspace: Workspace) -> None:

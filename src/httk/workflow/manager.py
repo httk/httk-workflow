@@ -1557,7 +1557,9 @@ class TaskManager:
             except ValueError as exc:
                 raise RunnerResolutionError("runner_unavailable", f"workflow {installed.id}: {exc}") from exc
         if isinstance(builtin, str) and builtin in _BUILTIN_RUNNERS:
-            return [str(runner_path(*_BUILTIN_RUNNERS[builtin]))], artifacts
+            # Through this interpreter, never the file's mode: a wheel install drops the executable bit of
+            # packaged modules, and the runner belongs to this installation.
+            return [sys.executable, str(runner_path(*_BUILTIN_RUNNERS[builtin]))], artifacts
         if isinstance(entry, str):
             return [str(installed.package / entry)], artifacts
         raise RunnerResolutionError("runner_unavailable", f"workflow {installed.id} declares no runner")
