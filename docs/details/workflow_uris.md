@@ -215,7 +215,7 @@ backend-path = ["tools"]
 name = "workflows-vasp"
 dynamic = ["version"]
 requires-python = ">=3.12"
-dependencies = ["httk-workflow>=2.1.5"]
+dependencies = ["httk-workflow>=2.1.6"]
 
 [tool.httk.workflow-repository]
 repository = "git+https://github.com/httk/workflows-vasp"
