@@ -7,8 +7,10 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -44,8 +46,21 @@ def _write_executable(path: Path, body: str = "#!/bin/sh\nexit 0\n") -> None:
     path.chmod(0o755)
 
 
+@pytest.fixture
+def host_root(tmp_path: Path) -> Iterator[Path]:
+    """Return a test directory outside ``/tmp``: the broker sandbox mounts a private ``/tmp``, hiding host paths there."""
+    if not tmp_path.resolve().is_relative_to("/tmp"):
+        yield tmp_path
+        return
+    root = Path(tempfile.mkdtemp(prefix="httk-daemon-sandbox-", dir="/var/tmp"))
+    try:
+        yield root
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 @pytest.mark.parametrize("termination", ["normal", "startup-error", "term", "kill"])
-def test_real_broker_confinement(tmp_path: Path, termination: str) -> None:
+def test_real_broker_confinement(host_root: Path, termination: str) -> None:
     bwrap_text = shutil.which("bwrap")
     if bwrap_text is None:
         if os.environ.get("HTTK_REQUIRE_DAEMON_SANDBOX") == "1":
@@ -53,17 +68,17 @@ def test_real_broker_confinement(tmp_path: Path, termination: str) -> None:
         pytest.skip("Bubblewrap executable is unavailable")
     bwrap = Path(bwrap_text).resolve()
 
-    workspace = tmp_path / "site/workspace"
+    workspace = host_root / "site/workspace"
     project_metadata = workspace.parent / "httk_project"
     project_metadata.mkdir(parents=True)
     (project_metadata / "project.json").write_text('{"format":"httk-project"}', encoding="utf-8")
-    operator_config = tmp_path / "operator-config"
+    operator_config = host_root / "operator-config"
     (operator_config / "keys").mkdir(parents=True)
     (operator_config / "keys" / "identity.marker").write_text("present", encoding="utf-8")
     exchange = workspace / "exchange"
     daemon = workspace / ".httk-workspace" / "daemon"
     daemon_broker = daemon / "broker"
-    broker = tmp_path / "broker"
+    broker = host_root / "broker"
     for root in (exchange / "requests", exchange / "responses"):
         root.mkdir(parents=True)
     daemon.mkdir(parents=True)
@@ -82,7 +97,7 @@ def test_real_broker_confinement(tmp_path: Path, termination: str) -> None:
     trusted_bwrap.chmod(0o755)
     bwrap = trusted_bwrap
 
-    outside = tmp_path / "outside"
+    outside = host_root / "outside"
     outside.mkdir()
     sentinel = outside / "sentinel"
     sentinel.write_text("host-secret", encoding="utf-8")
@@ -173,7 +188,7 @@ def test_real_broker_confinement(tmp_path: Path, termination: str) -> None:
         "authorized_keys": [AUTHORIZED_KEY],
         "launchers": {"small": {"settings": {"manager.confine": "bwrap"}, "digest": "a" * 64}},
     }
-    policy_path = tmp_path / "policy.json"
+    policy_path = host_root / "policy.json"
     policy_path.write_text(json.dumps(policy), encoding="utf-8")
     policy_path.chmod(0o600)
     here = process_identity()
