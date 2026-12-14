@@ -71,23 +71,23 @@ example `python -m pip install httk-workflow-vasp` (or `python -m pip install "h
 
 ## Running tests
 
-The everyday regression gate is the normal profile: `make test`. It runs a
-parallel pass (`PYTHONPATH=src python -m pytest -q -m "not timing"`) followed by
-a serial pass (`PYTHONPATH=src python -m pytest -q -m timing -n 0`). The default
-marker selection omits only full-depth `extended` parameter cases.
+The everyday regression gate is the normal profile: `make test`, which `make ci`
+and GitHub CI run with fast-fail. It runs a parallel pass
+(`PYTHONPATH=src python -m pytest tests/module -q -m "not extended and not timing"`)
+followed by a serial pass
+(`PYTHONPATH=src python -m pytest tests/module -q -m "timing and not extended" -n 0`).
 Parallel workers follow pytest-xdist's detected CPU count, capped at 16;
 override with `-n N` or `PYTEST_XDIST_AUTO_NUM_WORKERS=N` when needed.
 Profiled tests keep one test body and reduce their input scale in normal mode;
 they still exercise every property with representative inputs.
 
-Run `make test-extended` at phase ends and in CI to select every parameter case
-at its current full depth; it uses the same two passes with
-`HTTK_TEST_PROFILE=extended`. The underlying knob is
-`HTTK_TEST_PROFILE=normal|extended`; an explicit extended parallel invocation
-is `HTTK_TEST_PROFILE=extended PYTHONPATH=src python -m pytest -q -m "not timing"`,
-followed by the serial timing command above. `make ci` uses the same extended
-profile with fast-fail enabled. Tests whose process timing must remain
-comparable use the `timing` marker and run serially after the parallel pass.
+`make test-extended` selects every test, the `extended` parameter cases and
+tests included, at full depth (`HTTK_TEST_PROFILE=extended`, same two passes).
+`make test-all` runs it (so every release check does), as does the weekly
+`extended` workflow; `make ci` does not. Tests whose outcome depends on
+wall-clock time use the `timing` marker and run serially after the parallel
+pass. The normal profile stays within 10 minutes at `-n 4` and the extended
+profile adds at most 10 more (see `tests/README.md`).
 
 The quickstart and Python-tour example tests relax with the `vasp.relax`
 workflow of [workflows-vasp](https://github.com/httk/workflows-vasp). They are

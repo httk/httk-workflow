@@ -35,23 +35,42 @@ def _no_faults() -> Iterator[None]:
     _fs.set_fault_injector(None)
 
 
-@pytest.fixture(autouse=True, params=[1, 8], ids=["io.workers=1", "io.workers=8"])
-def io_workers(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> int:
-    """Run every test with the batch loops plain (1) and pooled (8); the transfer suites import this fixture.
-
-    The setting is stored in every workspace the test initializes, so far ends run in other processes (the
-    ``local`` and stand-in ssh remotes) use it too.
-    """
+def seed_io_workers(monkeypatch: pytest.MonkeyPatch, workers: int) -> None:
+    """Store ``io.workers`` = *workers* in every workspace the test initializes, so far ends run in other processes
+    (the ``local`` and stand-in ssh remotes) use it too."""
 
     initialize = Workspace.initialize.__func__  # type: ignore[attr-defined]
 
     def seeded(cls: type[Workspace], *arguments: Any, **options: Any) -> Workspace:
         workspace = initialize(cls, *arguments, **options)
-        workspace.configure_settings({"io.workers": request.param})
+        workspace.configure_settings({"io.workers": workers})
         return workspace
 
     monkeypatch.setattr(Workspace, "initialize", classmethod(seeded))
+
+
+# Normal runs io.workers=8 (production); the plain-loop reference cells and tests keep io.workers=1 in normal.
+@pytest.fixture(
+    autouse=True, params=[pytest.param(1, marks=pytest.mark.extended), 8], ids=["io.workers=1", "io.workers=8"]
+)
+def io_workers(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> int:
+    """Run every test with the batch loops pooled (8) and, in the extended profile, plain (1) too; the transfer
+    suites import this fixture (see :func:`seed_io_workers`). In the normal profile the plain loops run in the
+    reference cells of :data:`VISIBILITY_CELLS` and in tests that parametrize this fixture with both values."""
+
+    seed_io_workers(monkeypatch, request.param)
     return request.param
+
+
+#: The (visibility deadline, ``io.workers``) cells of the transfer suites with a visibility deadline: (D0,
+#: io.workers=1) is the plain-loop reference, (D0.05, io.workers=8) the production configuration; the cross cells
+#: check that the axes are independent (extended).
+VISIBILITY_CELLS = [
+    pytest.param((0.0, 1), id="D0-io.workers=1"),
+    pytest.param((0.0, 8), id="D0-io.workers=8", marks=pytest.mark.extended),
+    pytest.param((0.05, 1), id="D0.05-io.workers=1", marks=pytest.mark.extended),
+    pytest.param((0.05, 8), id="D0.05-io.workers=8"),
+]
 
 
 def parent_link(parent: dict[str, object], workspace_id: str) -> dict[str, object]:

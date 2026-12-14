@@ -30,11 +30,14 @@ from httk.workflow.workflow_cli import _monitor as monitor_cli
 from httk.workflow.workflow_cli import command
 
 
-def test_monitor_view_uses_marker_counts_and_one_visible_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_monitor_view_uses_marker_counts_and_one_visible_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, test_profile: Any
+) -> None:
     """A large workspace is counted and paged without state reads beyond the page."""
 
+    total = test_profile.scale(normal=20_000, extended=100_000)
     workspace = Workspace.initialize(tmp_path / "large")
-    for index in range(100_000):
+    for index in range(total):
         _marker(workspace, JOB_STATES[index % 3], f"p{index % 50:02d}")
     reads: list[str] = []
     scanned_entries = 0
@@ -74,10 +77,10 @@ def test_monitor_view_uses_marker_counts_and_one_visible_page(tmp_path: Path, mo
     counts = view.counts()
     page = view.page(limit=25)
 
-    assert sum(counts.values()) == 100_000
+    assert sum(counts.values()) == total
     assert len(page.jobs) == 25
     assert len(reads) == 25
-    assert scanned_entries <= 103_000
+    assert scanned_entries <= total + 3_000
 
 
 def test_monitor_detail_is_lazy_and_cached(tmp_path: Path) -> None:

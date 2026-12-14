@@ -38,13 +38,13 @@ from test_job_transfer import (
     starts,
     tree,
 )
-from test_moving import assert_in, find, io_workers  # noqa: F401 (io_workers: fixture)
+from test_moving import VISIBILITY_CELLS, assert_in, find, seed_io_workers
 from test_session_push import PATCHED_HTTK, local_project, ops
 from test_sync_errors_retry import Syncfs
 from test_transfer_workflows import GIT_ID, shipped, workflows
 from test_transfer_workflows import job as workflow_job
 
-from conftest import Remote, fake_remote
+from conftest import Remote, TestProfile, fake_remote
 from httk.workflow import Workspace, _frames, _fs, _kernel, _landing, _moving, _store
 from httk.workflow._state import read_state_unowned
 from httk.workflow.adapters import TRANSFER_PROTOCOL, RequestAborted, SessionFailed, TransferSession
@@ -283,20 +283,29 @@ AT_ONCE_ONLY: dict[str, str] = {}
 DEADLINE = 0.0
 
 
-@pytest.fixture(autouse=True, params=[0, 0.05], ids=["D0", "D0.05"])
-def _visibility_deadline(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> float:
-    """Every test of this module twice: with a zero visibility deadline (each staged segment is adopted before the
-    next is staged or the next page held, as before the pipelined settle of plan §7.10), and with a positive one
-    (staged segments wait while later ones are copied). A test whose assertions are a request order of the first
-    kind only is named in :data:`AT_ONCE_ONLY` and skipped with the positive deadline. Request orders are compared
-    with :func:`same_requests`, and what a stop gives up with :func:`adopted_or_abandoned`, both by :data:`DEADLINE`."""
+@pytest.fixture(autouse=True, params=VISIBILITY_CELLS)
+def _visibility_deadline(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> tuple[float, int]:
+    """Every test of this module in the cells of :data:`~test_moving.VISIBILITY_CELLS`: with a zero visibility
+    deadline (each staged segment is adopted before the next is staged or the next page held, as before the pipelined
+    settle of plan §7.10), and with a positive one (staged segments wait while later ones are copied), each with an
+    ``io.workers`` value. A test whose assertions are a request order of the first kind only is named in
+    :data:`AT_ONCE_ONLY` and skipped with the positive deadline. Request orders are compared with
+    :func:`same_requests`, and what a stop gives up with :func:`adopted_or_abandoned`, both by :data:`DEADLINE`."""
 
-    deadline = float(request.param)
+    deadline, workers = request.param
     if deadline and request.node.originalname in AT_ONCE_ONLY:
         pytest.skip(AT_ONCE_ONLY[request.node.originalname])
+    seed_io_workers(monkeypatch, workers)
     monkeypatch.setattr(sys.modules[__name__], "registered", at_once(registered, deadline))
     monkeypatch.setattr(sys.modules[__name__], "DEADLINE", deadline)
-    return deadline
+    return deadline, workers
+
+
+@pytest.fixture
+def io_workers(_visibility_deadline: tuple[float, int]) -> int:
+    """The ``io.workers`` of the running test's cell (overrides :func:`test_moving.io_workers`)."""
+
+    return _visibility_deadline[1]
 
 
 def patched_pull(tmp_path: Path, remote: Remote) -> None:
@@ -817,6 +826,7 @@ def test_a_pull_into_the_default_workspace_creates_nothing_when_src_cannot_serve
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     which: str,
+    test_profile: TestProfile,
 ) -> None:
     # `pull REMOTE:WS` outside any workspace, with no default registered: the default workspace (DST) would be
     # created and registered, but SRC's transfer session is opened and checked first (plan §7.12, correction C3).
@@ -835,7 +845,10 @@ def test_a_pull_into_the_default_workspace_creates_nothing_when_src_cannot_serve
     assert not default.exists() and DEFAULT_WORKSPACE_NAME not in {b.name for b in list_workspaces()}
     assert outgoing(far) == []
     assert_in(far, plan)
-    # Once SRC serves the session, the same pull creates the default workspace and brings the job home.
+    # Once SRC serves the session, the same pull creates the default workspace and brings the job home (the same for
+    # both variants; normal runs it once, with "newer").
+    if which == "older" and not test_profile.extended:
+        return
     monkeypatch.delenv("HTTK_TEST_OLD_FAR_SIDE", raising=False)
     monkeypatch.delenv("HTTK_TEST_PROTOCOL", raising=False)
     assert everyday("pull", project, "--json", f"cluster:{far_name}") == 0

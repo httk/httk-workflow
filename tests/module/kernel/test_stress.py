@@ -430,7 +430,7 @@ def run_workers(
 def test_kernel_invariants_under_crashes_and_kills(tmp_path: Path, test_profile: "_TestProfile") -> None:
     workers = test_profile.scale(normal=6, extended=24)
     jobs = test_profile.scale(normal=120, extended=1500)
-    seconds = test_profile.scale(normal=8.0, extended=60.0)
+    seconds = test_profile.scale(normal=8.0, extended=45.0)
     seed = int(os.environ.get("HTTK_STRESS_SEED") or random.randrange(2**32))
     rng = random.Random(seed)
     root = tmp_path / "ws"

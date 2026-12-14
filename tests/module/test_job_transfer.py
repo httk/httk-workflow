@@ -472,6 +472,7 @@ def _remote_pair(tmp_path: Path) -> tuple[Workspace, str, Workspace, str]:
     return near, near_name, far, far_name
 
 
+@pytest.mark.parametrize("io_workers", [1, 8], ids=["io.workers=1", "io.workers=8"], indirect=True)
 def test_a_far_end_process_runs_with_the_parametrized_io_workers(
     tmp_path: Path, request: pytest.FixtureRequest
 ) -> None:

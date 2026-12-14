@@ -12,8 +12,6 @@ from conftest import time_limit
 from httk.workflow import Workspace, _fs
 from httk.workflow.introspection import JOB_STATES, _reading, count_jobs, list_jobs
 
-pytestmark = [pytest.mark.timing, pytest.mark.xdist_group("concurrency-timing")]
-
 
 def _job(workspace: Workspace, state: str, placement: str, *, tag: str | None = None) -> str:
     """Create one job directory (a name is all a listing reads) and return its job id."""
@@ -35,11 +33,14 @@ def _no_state(monkeypatch: pytest.MonkeyPatch, reads: list[str] | None = None) -
     monkeypatch.setattr(_reading, "read_state", fake_state)
 
 
+@pytest.mark.timing
+@pytest.mark.xdist_group("concurrency-timing")
 def test_large_count_and_page_are_bounded_and_read_only_the_page(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, test_profile: Any
 ) -> None:
     workspace = Workspace.initialize(tmp_path / "workspace")
-    for index in range(100_000):
+    total = test_profile.scale(normal=20_000, extended=100_000)
+    for index in range(total):
         _job(workspace, JOB_STATES[index % 3], f"p{index % 50:02d}")
 
     scandir_calls: list[str] = []
@@ -64,7 +65,7 @@ def test_large_count_and_page_are_bounded_and_read_only_the_page(
     page_elapsed = time.monotonic() - started
     page_scans = len(scandir_calls)
 
-    assert counted == 33_334
+    assert counted == (total + 2) // 3
     assert len(page.jobs) == 50
     assert len(reads) == 50
     assert count_scans <= 60

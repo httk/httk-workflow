@@ -503,7 +503,6 @@ def _manager(
     )
 
 
-@pytest.mark.timing
 def test_attempts_are_placed_and_told_their_binding(tmp_path: Path) -> None:
     campaign = _Campaign(tmp_path)
     campaign.submit("small", procs=2)
@@ -551,7 +550,6 @@ def test_attempts_are_placed_and_told_their_binding(tmp_path: Path) -> None:
         campaign.finish(manager, "wide")
 
 
-@pytest.mark.timing
 def test_whole_node_job_waits_for_an_idle_node(tmp_path: Path) -> None:
     campaign = _Campaign(tmp_path)
     campaign.submit("first", procs=3)
@@ -569,7 +567,6 @@ def test_whole_node_job_waits_for_an_idle_node(tmp_path: Path) -> None:
         campaign.finish(manager, "second", "whole")
 
 
-@pytest.mark.timing
 def test_slurm_allocation_gets_an_srun_prefix(tmp_path: Path) -> None:
     campaign = _Campaign(tmp_path)
     campaign.submit("mpi", procs=8)
@@ -585,7 +582,6 @@ def test_slurm_allocation_gets_an_srun_prefix(tmp_path: Path) -> None:
         campaign.finish(manager, "mpi")
 
 
-@pytest.mark.timing
 def test_launch_mpi_setting_adds_the_srun_mpi_plugin(tmp_path: Path) -> None:
     campaign = _Campaign(tmp_path)
     campaign.workspace.set_setting("manager.launch_mpi", "pmi2")
@@ -599,7 +595,6 @@ def test_launch_mpi_setting_adds_the_srun_mpi_plugin(tmp_path: Path) -> None:
         campaign.finish(manager, "mpi")
 
 
-@pytest.mark.timing
 def test_without_an_allocation_nothing_is_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HTTK_WORKFLOW_NODELIST", "inherited")
     campaign = _Campaign(tmp_path)
@@ -705,7 +700,6 @@ def test_manager_capacity_follows_the_allocation_and_its_inventory(tmp_path: Pat
         assert manager.resources == {"procs": 8, "nodes": 1, "license": 2}
 
 
-@pytest.mark.timing
 def test_binding_json_holds_slots_and_ids_the_context_leaves_out(tmp_path: Path) -> None:
     campaign = _Campaign(tmp_path)
     campaign.submit("gpu", procs=1, gpus=1)
@@ -735,7 +729,6 @@ def test_a_binding_too_large_for_the_context_fails_the_attempt_by_name(tmp_path:
         assert manager._inventory is not None and manager._inventory.free()["nodes"] == 3000
 
 
-@pytest.mark.timing
 def test_counted_memory_on_unknown_memory_nodes(tmp_path: Path) -> None:
     campaign = _Campaign(tmp_path)
     campaign.submit("first", procs=1, mem=600)

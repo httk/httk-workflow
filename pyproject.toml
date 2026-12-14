@@ -161,7 +161,7 @@ testpaths = ["tests"]
 pythonpath = ["tests/module"]
 # Match the host CPU count: a fixed 16 workers starves runner subprocesses on
 # small CI hosts and causes manager deadlines to expire. Cap larger hosts at 16.
-# An extended run overrides the marker selection with `-m ""`.
+# A command-line -m replaces this one: the Makefile's normal targets repeat `not extended`.
 addopts = "-n auto --maxprocesses 16 --dist loadgroup -m 'not extended'"
 markers = [
   "slow: drives real processes and waits on them; deselect with -m 'not slow'",

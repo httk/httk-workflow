@@ -128,7 +128,6 @@ def test_envelope_cpus_must_ascend() -> None:
     assert allocation_from_envelope({**envelope, "nodes": [{**node, "cpus": ["3-7"]}]}).nodes[0].cpu_slots == ("3-7",)
 
 
-@pytest.mark.timing
 def test_local_gpu_shares_see_exactly_their_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "inherited")
     campaign = _Devices(tmp_path)
@@ -151,7 +150,6 @@ def test_local_gpu_shares_see_exactly_their_ids(tmp_path: Path, monkeypatch: pyt
         campaign.finish(manager, "cpu")
 
 
-@pytest.mark.timing
 def test_an_empty_level_zero_mask_is_never_exported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ZE_AFFINITY_MASK", "inherited")
     campaign = _Devices(tmp_path)
@@ -164,7 +162,6 @@ def test_an_empty_level_zero_mask_is_never_exported(tmp_path: Path, monkeypatch:
         campaign.finish(manager, "cpu")
 
 
-@pytest.mark.timing
 def test_the_slurm_batch_host_is_local_by_its_node_name(tmp_path: Path) -> None:
     campaign = _Devices(tmp_path)
     campaign.submit("gpu", gpus=1)
@@ -185,7 +182,6 @@ def test_the_slurm_batch_host_is_local_by_its_node_name(tmp_path: Path) -> None:
         campaign.finish(manager, "gpu")
 
 
-@pytest.mark.timing
 def test_a_share_on_another_host_gets_no_gpu_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "inherited")
     campaign = _Devices(tmp_path)
@@ -197,7 +193,6 @@ def test_a_share_on_another_host_gets_no_gpu_export(tmp_path: Path, monkeypatch:
 
 
 @_PINNABLE
-@pytest.mark.timing
 @pytest.mark.parametrize("bind", [True, False])
 def test_bind_cpus_pins_a_local_share_to_its_slots(tmp_path: Path, bind: bool) -> None:
     campaign = _Devices(tmp_path)
@@ -212,7 +207,6 @@ def test_bind_cpus_pins_a_local_share_to_its_slots(tmp_path: Path, bind: bool) -
 
 
 @_PINNABLE
-@pytest.mark.timing
 def test_a_failed_pin_warns_and_runs_unpinned(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

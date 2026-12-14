@@ -191,11 +191,11 @@ def test_start_managers_runs_a_manager_per_selected_local_partition(tmp_path: Pa
     for partition in ("north", "south"):
         campaign_submit(str(runner), key=partition, project=root, step="only", tag=partition)
 
-    report = campaign_managers(partitions=["north"], project=root)
+    report = campaign_managers(partitions=["north"], poll_interval=0.05, project=root)
     assert [row["partition"] for row in report] == ["north"]
     assert [ref.state for ref in every_job(workspaces["north"])] == ["succeeded"]
     # South was not selected, so its job is still waiting.
     assert [ref.state for ref in every_job(workspaces["south"])] == ["ready"]
 
-    campaign_managers(project=root)
+    campaign_managers(poll_interval=0.05, project=root)
     assert [ref.state for ref in every_job(workspaces["south"])] == ["succeeded"]

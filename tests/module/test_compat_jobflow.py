@@ -218,6 +218,7 @@ def test_prepare_document_stages_maker_and_sets_parameters(tmp_path: Path, monke
     assert prepared.parameters["jobflow_output_roles"] == {"result": "result_role"}
 
 
+@pytest.mark.xdist_group("atomate2")
 def test_prepare_maker_sets_spec_without_declared_parameters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     prepared = jobflow._prepare(
         _request(tmp_path, runner_options={"maker": "atomate2.vasp.flows.core:DoubleRelaxMaker"})
@@ -227,6 +228,7 @@ def test_prepare_maker_sets_spec_without_declared_parameters(tmp_path: Path, mon
     assert "jobflow_maker_parameters" not in prepared.parameters
 
 
+@pytest.mark.xdist_group("atomate2")
 def test_prepare_records_declared_maker_parameters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     request = _request(
         tmp_path,
@@ -239,6 +241,7 @@ def test_prepare_records_declared_maker_parameters(tmp_path: Path, monkeypatch: 
     assert prepared.parameters["jobflow_maker_parameters"] == ("relax_steps",)
 
 
+@pytest.mark.xdist_group("atomate2")
 def test_prepare_needs_no_runner_reference(tmp_path: Path) -> None:
     jobflow._prepare(_request(tmp_path, runner_options={"maker": "atomate2.vasp.flows.core:DoubleRelaxMaker"}))
 
@@ -552,7 +555,6 @@ def test_jobflow_linear_maker_runs_through_task_manager(tmp_path: Path, monkeypa
 
 
 @NEEDS_JOBFLOW
-@pytest.mark.timing
 def test_jobflow_parallel_diamond_runs_branches_concurrently(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     marker_dir = tmp_path / "parallel"
     monkeypatch.setenv("JOBFLOW_PARALLEL_MARKER", str(marker_dir))
@@ -690,6 +692,7 @@ class Maker:
 
 
 @NEEDS_JOBFLOW
+@pytest.mark.extended
 def test_jobflow_replacement_referencing_an_outside_job_runs_on_filtered_snapshots(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -731,6 +734,7 @@ class Maker:
 
 
 @NEEDS_JOBFLOW
+@pytest.mark.extended
 def test_jobflow_replaced_data_job_consumed_downstream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # jobflow copies a data=True job's config to the replacement's store_inputs job, whose
     # OutputReference output then lives in the data store as a blob.
@@ -907,6 +911,7 @@ class Maker:
 
 @NEEDS_JOBFLOW
 @pytest.mark.slow
+@pytest.mark.extended
 def test_jobflow_override_of_advance_reuses_the_published_children(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1022,6 +1027,7 @@ def _override_job(
 
 
 @NEEDS_JOBFLOW
+@pytest.mark.extended
 def test_jobflow_overrides_update_nested_makers_and_job_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     workspace, job_id = _override_job(
         tmp_path,
@@ -1055,15 +1061,22 @@ def test_jobflow_function_override_replaces_the_flow(tmp_path: Path, monkeypatch
     [
         # Nested and top-level fields that make() reads, on a Maker spec and on a staged Maker document.
         ([{"kind": "maker", "update": {"offset": 100, "step.settings.value": 3}}], 103, False),
-        ([{"kind": "maker", "update": {"offset": 100, "step.settings.value": 3}}], 103, True),
+        # Normal keeps the Maker-spec cell; the document and ordering cells run in extended.
+        pytest.param(
+            [{"kind": "maker", "update": {"offset": 100, "step.settings.value": 3}}],
+            103,
+            True,
+            marks=pytest.mark.extended,
+        ),
         # Listed after maker_kwargs, the maker override still precedes make(); both take effect.
-        (
+        pytest.param(
             [
                 {"kind": "maker_kwargs", "update": {"value": 5}, "class_filter": "toy:Settings"},
                 {"kind": "maker", "update": {"offset": 100}},
             ],
             105,
             False,
+            marks=pytest.mark.extended,
         ),
     ],
 )
@@ -1184,6 +1197,7 @@ def test_jobflow_overrides_need_no_declaration(tmp_path: Path, caplog: pytest.Lo
     assert len(warned) == 1 and "'stray'" in warned[0]
 
 
+@pytest.mark.xdist_group("atomate2")
 def test_atomate2_powerup_override_updates_the_input_set_generator() -> None:
     pytest.importorskip("atomate2")
     from atomate2.vasp.jobs.core import StaticMaker
@@ -1200,6 +1214,7 @@ def test_atomate2_powerup_override_updates_the_input_set_generator() -> None:
 
 
 @NEEDS_JOBFLOW
+@pytest.mark.extended
 def test_jobflow_dynamic_addition_runs_without_changing_flow_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1552,6 +1567,7 @@ def _flow_jobs(workspace: Workspace, root_id: str) -> tuple[Any, Any, Any]:
 
 
 @NEEDS_JOBFLOW
+@pytest.mark.extended
 def test_jobflow_directory_references_resolve_under_flat_child_placements(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1561,6 +1577,7 @@ def test_jobflow_directory_references_resolve_under_flat_child_placements(
 
 
 @NEEDS_JOBFLOW
+@pytest.mark.extended
 def test_jobflow_directory_references_survive_a_placement_setting_flip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1791,6 +1808,7 @@ class ToyMaker:
     assert _collected_value(workspace, root_job.job_id, role="output") == 5
 
 
+@pytest.mark.xdist_group("atomate2")
 def test_jobflow_atomate2_document_round_trips_without_execution(tmp_path: Path) -> None:
     pytest.importorskip("atomate2")
     from atomate2.vasp.flows.core import DoubleRelaxMaker
@@ -1808,6 +1826,7 @@ def test_jobflow_atomate2_document_round_trips_without_execution(tmp_path: Path)
     assert set(cast(list[str], description["steps"])) == {"start", "advance", "enter"}
 
 
+@pytest.mark.xdist_group("atomate2")
 def test_instantiate_stages_paths_and_preserves_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     source = tmp_path / "POSCAR"
     source.write_text("structure", encoding="utf-8")
@@ -1837,6 +1856,7 @@ def test_instantiate_stages_paths_and_preserves_values(tmp_path: Path, monkeypat
     }
 
 
+@pytest.mark.xdist_group("atomate2")
 def test_jobflow_input_path_typo_is_refused_but_plain_literal_passes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

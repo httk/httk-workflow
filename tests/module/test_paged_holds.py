@@ -31,7 +31,7 @@ from test_job_transfer import (
     selected,
     starts,
 )
-from test_moving import WORKFLOW, assert_in, find, io_workers, parent_link, place, single, tree  # noqa: F401
+from test_moving import VISIBILITY_CELLS, WORKFLOW, assert_in, find, parent_link, place, seed_io_workers, single, tree
 from test_session_pull import PATCHED_PULL, opened
 from test_session_push import adopts, local_project, ops
 from test_transfer_workflows import GIT_ID, shipped, workflows
@@ -168,20 +168,29 @@ AT_ONCE_ONLY: dict[str, str] = {
 DEADLINE = 0.0
 
 
-@pytest.fixture(autouse=True, params=[0, 0.05], ids=["D0", "D0.05"])
-def _visibility_deadline(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> float:
-    """Every test of this module twice: with a zero visibility deadline (each staged segment is adopted before the
-    next is staged or the next page held, as before the pipelined settle of plan §7.10), and with a positive one
-    (staged segments wait while later ones are copied). A test whose assertions are a request order of the first
-    kind only is named in :data:`AT_ONCE_ONLY` and skipped with the positive deadline. Request orders are compared
-    with :func:`same_requests`, and what a stop gives up with :func:`adopted_or_abandoned`, both by :data:`DEADLINE`."""
+@pytest.fixture(autouse=True, params=VISIBILITY_CELLS)
+def _visibility_deadline(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> tuple[float, int]:
+    """Every test of this module in the cells of :data:`~test_moving.VISIBILITY_CELLS`: with a zero visibility
+    deadline (each staged segment is adopted before the next is staged or the next page held, as before the pipelined
+    settle of plan §7.10), and with a positive one (staged segments wait while later ones are copied), each with an
+    ``io.workers`` value. A test whose assertions are a request order of the first kind only is named in
+    :data:`AT_ONCE_ONLY` and skipped with the positive deadline. Request orders are compared with
+    :func:`same_requests`, and what a stop gives up with :func:`adopted_or_abandoned`, both by :data:`DEADLINE`."""
 
-    deadline = float(request.param)
+    deadline, workers = request.param
     if deadline and request.node.originalname in AT_ONCE_ONLY:
         pytest.skip(AT_ONCE_ONLY[request.node.originalname])
+    seed_io_workers(monkeypatch, workers)
     monkeypatch.setattr(sys.modules[__name__], "registered", at_once(registered, deadline))
     monkeypatch.setattr(sys.modules[__name__], "DEADLINE", deadline)
-    return deadline
+    return deadline, workers
+
+
+@pytest.fixture
+def io_workers(_visibility_deadline: tuple[float, int]) -> int:
+    """The ``io.workers`` of the running test's cell (overrides :func:`test_moving.io_workers`)."""
+
+    return _visibility_deadline[1]
 
 
 def _listed(workspace: Workspace) -> list[dict[str, object]]:
@@ -199,7 +208,8 @@ def patched_paged(tmp_path: Path, remote: Remote) -> None:
 
 
 #: The page sizes the equivalence runs: a page of 1, 2 and 3 candidates, and one page for everything.
-SIZES = [1, 2, 3, None]
+#: Normal keeps the extremes (a page of 1, one page for everything); 2 and 3 are extended.
+SIZES = [1, pytest.param(2, marks=pytest.mark.extended), pytest.param(3, marks=pytest.mark.extended), None]
 
 
 def paged(monkeypatch: pytest.MonkeyPatch, size: int | None, *, members: int | None = None) -> None:
@@ -441,6 +451,12 @@ def test_every_page_size_of_a_pull_holds_what_holding_everything_first_holds(
 # -- the deliberate differences -------------------------------------------------------------------------------------
 
 
+# In AT_ONCE_ONLY: only its zero-deadline cells, both io.workers values in normal (positive deadlines would skip).
+@pytest.mark.parametrize(
+    "_visibility_deadline",
+    [pytest.param((0.0, 1), id="D0-io.workers=1"), pytest.param((0.0, 8), id="D0-io.workers=8")],
+    indirect=True,
+)
 def test_keep_between_pages_refuses_a_parent_whose_child_left_an_away_copy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

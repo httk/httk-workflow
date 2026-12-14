@@ -780,11 +780,11 @@ def test_a_lost_stage_answer_stops_with_the_holds_kept_and_resume_delivers_once(
     assert len(outgoing(near)) == 3  # all sent or not, none taken back
     # The far side died with two committed stages: never adopted; recovery discards their copies.
     assert job_ids_below(far.jobs) == []
+    far.set_policy({"visibility_deadline_seconds": 0.05})  # the far side is dead: recovery need not wait out 5 s
     for dead in _owners(far):
         _recover(far, dead)
     assert _scratch(far) == []
     monkeypatch.delenv("HTTK_TEST_EXIT_AFTER_STAGE")
-    far.set_policy({"visibility_deadline_seconds": 0.05})
     assert run(project, "--json", "-q", "--resume", near_name, f"cluster:{far_name}") == 0
     assert _statuses(capsys) == ["adopted"] * 3
     _once(far, plan)
@@ -833,11 +833,11 @@ def test_a_far_side_dying_while_it_adopts_a_stage_loses_and_duplicates_nothing(
     assert sum(find(far, mapping["id"]) is not None for mapping, _, _ in plan) == 1
     # Recovery of the dead stages: the adopting one keeps today's recovery (its unstarted copy discarded), the
     # committed one is discarded; nothing is adopted by it.
+    far.set_policy({"visibility_deadline_seconds": 0.05})  # the far side is dead: recovery need not wait out 5 s
     for dead in _owners(far):
         _recover(far, dead)
     assert _scratch(far) == [] and sum(find(far, mapping["id"]) is not None for mapping, _, _ in plan) == 1
     monkeypatch.delenv("HTTK_TEST_EXIT_IN_ADOPTION")
-    far.set_policy({"visibility_deadline_seconds": 0.05})
     assert run(project, "--json", "-q", "--resume", near_name, f"cluster:{far_name}") == 0
     assert sorted(_statuses(capsys)) == ["adopted"] * 5 + ["already_adopted"]
     _once(far, plan)

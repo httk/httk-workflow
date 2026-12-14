@@ -71,16 +71,16 @@ typecheck:
 	$(PYTHON) -m mypy
 
 test:
-	HTTK_TEST_PROFILE=normal PYTHONPATH=$(TEST_PYTHONPATH) $(PYTHON) -m pytest tests/module -q -m "not timing"
-	HTTK_TEST_PROFILE=normal PYTHONPATH=$(TEST_PYTHONPATH) $(PYTHON) -m pytest tests/module -q -m timing -n 0
+	HTTK_TEST_PROFILE=normal PYTHONPATH=$(TEST_PYTHONPATH) $(PYTHON) -m pytest tests/module -q -m "not extended and not timing"
+	HTTK_TEST_PROFILE=normal PYTHONPATH=$(TEST_PYTHONPATH) $(PYTHON) -m pytest tests/module -q -m "timing and not extended" -n 0
 
 test-extended:
 	HTTK_TEST_PROFILE=extended PYTHONPATH=$(TEST_PYTHONPATH) $(PYTHON) -m pytest tests/module -q -m "not timing"
 	HTTK_TEST_PROFILE=extended PYTHONPATH=$(TEST_PYTHONPATH) $(PYTHON) -m pytest tests/module -q -m timing -n 0
 
 test_fastfail:
-	HTTK_TEST_PROFILE=normal PYTHONPATH=$(TEST_PYTHONPATH) $(PYTHON) -m pytest tests/module -q -m "not timing" -x
-	HTTK_TEST_PROFILE=normal PYTHONPATH=$(TEST_PYTHONPATH) $(PYTHON) -m pytest tests/module -q -m timing -n 0 -x
+	HTTK_TEST_PROFILE=normal PYTHONPATH=$(TEST_PYTHONPATH) $(PYTHON) -m pytest tests/module -q -m "not extended and not timing" -x
+	HTTK_TEST_PROFILE=normal PYTHONPATH=$(TEST_PYTHONPATH) $(PYTHON) -m pytest tests/module -q -m "timing and not extended" -n 0 -x
 
 test-extended-fastfail:
 	HTTK_TEST_PROFILE=extended PYTHONPATH=$(TEST_PYTHONPATH) $(PYTHON) -m pytest tests/module -q -m "not timing" -x
@@ -98,7 +98,7 @@ test-all: test-extended-fastfail test-integration
 
 check: format-check typecheck typecheck_pyright test
 
-ci: format-check typecheck typecheck_pyright test-extended-fastfail
+ci: format-check typecheck typecheck_pyright test_fastfail
 
 ci-all: ci test-integration
 

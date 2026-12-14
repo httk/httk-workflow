@@ -207,7 +207,7 @@ def test_start_managers_reports_the_qualified_remote_workspace_name(
     capsys.readouterr()
     write_campaign({"kappa": "cluster:runs"}, assignment="explicit", project=root)
 
-    report = campaign_managers(project=root)
+    report = campaign_managers(poll_interval=0.05, project=root)
 
     assert report[0]["partition"] == "kappa"
     assert report[0]["workspace"] == "cluster:runs"

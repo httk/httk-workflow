@@ -313,6 +313,7 @@ def _method_calls(tree: ast.Module, names: frozenset[str]) -> set[str]:
     return found
 
 
+@cache
 def _raw_uses(tree: ast.Module) -> set[str]:
     return _module_uses(tree, RAW_CALLS) | _names_used(tree, RAW_FLAG) | _method_calls(tree, RAW_METHODS)
 
@@ -381,6 +382,7 @@ def _open_for_writing(tree: ast.Module) -> set[str]:
     return found
 
 
+@cache
 def _calls_by_function(tree: ast.Module, names: frozenset[str]) -> set[str]:
     """The qualified name of every function (``<module>`` at top level) calling a name of *names*, as
     ``f(``, ``x.f(`` or ``os.f(``."""

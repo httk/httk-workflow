@@ -360,8 +360,9 @@ def test_an_observed_child_that_vanished_keeps_its_kind_without_paths(tmp_path: 
     assert child.payload is None and child.workdir is None and child.data is None
 
 
-def test_a_gather_beyond_the_former_context_ceiling_sees_every_child(tmp_path: Path) -> None:
-    # 400 nested children: about three times what the attempt context could carry before.
+def test_a_gather_beyond_the_former_context_ceiling_sees_every_child(tmp_path: Path, test_profile: Any) -> None:
+    # 200 (extended 400) nested children: beyond what the attempt context could carry before (~155).
+    count = test_profile.scale(normal=200, extended=400)
     workspace = Workspace.initialize(tmp_path / "workspace", durable=False)
     source = tmp_path / "source" / "wide.py"
     source.parent.mkdir()
@@ -373,7 +374,7 @@ def test_a_gather_beyond_the_former_context_ceiling_sees_every_child(tmp_path: P
         install_step="fan",
         initial_step="fan",
         maximum_attempts_per_activation=1,
-        parameters={"children": 400},
+        parameters={"children": count},
     ).job_id
     with TaskManager(workspace, maximum_workers=8, heartbeat_interval=0.01) as manager:
         manager.run_until_idle(timeout=600)
@@ -381,7 +382,7 @@ def test_a_gather_beyond_the_former_context_ceiling_sees_every_child(tmp_path: P
     parent = find(workspace, job_id)
     assert parent.state == "succeeded", state(parent).failure
     seen = json.loads((parent.path / "run" / "seen.json").read_text(encoding="utf-8"))
-    assert seen["labels"] == [f"c-{index:03d}" for index in range(400)]
+    assert seen["labels"] == [f"c-{index:03d}" for index in range(count)]
     assert "children" not in seen["context"]
     nested = f"project/campaign/{parent.job_key}.children"
     assert {str(entry["placement"]) for entry in state(parent).observations} == {nested}

@@ -1038,7 +1038,6 @@ def assert_once_and_intact(plan: Plan, *directories: Path) -> None:
             assert path.read_text(encoding="utf-8") == f"payload of {job_id}"
 
 
-@pytest.mark.timing
 def test_a_sigkilled_pooled_adoption_is_recovered_exactly_once(tmp_path: Path) -> None:
     source, target = v3_workspace(tmp_path / "a"), v3_workspace(tmp_path / "b")
     target.configure_settings({"io.workers": 4})
@@ -1052,7 +1051,6 @@ def test_a_sigkilled_pooled_adoption_is_recovered_exactly_once(tmp_path: Path) -
     assert_quiet(target)
 
 
-@pytest.mark.timing
 def test_a_sigkilled_pooled_hold_is_recovered_exactly_once(tmp_path: Path) -> None:
     source = v3_workspace(tmp_path / "a")
     source.configure_settings({"io.workers": 4})
@@ -1065,7 +1063,6 @@ def test_a_sigkilled_pooled_hold_is_recovered_exactly_once(tmp_path: Path) -> No
     assert_quiet(source)
 
 
-@pytest.mark.timing
 def test_a_sigkilled_pooled_kept_release_is_recovered_exactly_once(tmp_path: Path) -> None:
     source = v3_workspace(tmp_path / "a")
     source.configure_settings({"io.workers": 4})
