@@ -75,7 +75,7 @@ else
     httk_cmd collect
 fi
 
-# 6. Make a plot from the workdir OUTCAR.
-httk_cmd postprocess relaxation-plot
+# 6. Make a plot from the workdir OUTCAR; prints the path of the plot.
+httk_cmd postprocess relaxation-plot silicon
 
 printf '\nthe result is in workspace/jobs/succeeded/*/run/ (no data/ copy)\n'

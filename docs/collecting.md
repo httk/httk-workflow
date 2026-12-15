@@ -52,10 +52,10 @@ registered. The prefix is fixed, and the URL is part of a file entry's
 identity, so its content id depends on the workspace's registered name: collect
 into a store under the same registered workspace name every time, because
 another name changes the URLs and therefore the file entries and the links that
-name them. When the store is served,
-`httk serve optimade serve STORE --data-path DIR` (or `NAME=DIR`) serves the
-bytes, or `--data-url URL` points at an external file server (options of
-*httk-serve*).
+name them. `httk serve STORE` (*httk-serve*) run inside the collected workspace, or
+with `-w WORKSPACE`, serves the bytes too; elsewhere `--data-path DIR` (or
+`NAME=DIR`) serves them, or `--data-url URL` points at an external file
+server.
 
 A job's declared inputs become stored entries too, each named by an input
 edge of the job's run, so a `product_of` curation links a result to the input

@@ -55,8 +55,9 @@ role. The URL is metadata, not part of a file entry's identity (its
 `format` and SHA-256), so the same workspace collected under another
 registered name yields the same file entries, and a store keeps the first
 non-null URL it was given. Where the files are served from is a serving-time choice instead:
-`httk serve optimade serve STORE --data-path DIR` (or `NAME=DIR`) serves the
-bytes, `--data-url URL` points at an external file server (*httk-serve*).
+`httk serve STORE` (*httk-serve*) run inside the collected workspace, or with
+`-w WORKSPACE`, serves the bytes; `--data-path DIR` (or `NAME=DIR`) serves
+them from elsewhere, `--data-url URL` points at an external file server.
 Recognized calculation trees keep their URLs as their collectors give them.
 
 ### Inputs
@@ -824,7 +825,7 @@ the store up first). Each script ends with one
 the `script` and counting `ran`, `not_declared`, `already_collected`, `stored`,
 `revised`, `unchanged`, `skipped` (no declared outputs or no matching files),
 `errors` and `unreadable`; the command exits 1 on any error.
-`httk serve optimade serve STORE` serves the runs and files, and the job's
+`httk serve STORE` serves the runs and files, and the job's
 run shows the postprocess run through the reverse `_httk_is_input`
 relationship.
 

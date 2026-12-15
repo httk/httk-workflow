@@ -55,7 +55,7 @@ $ httk job new 'git+https://github.com/httk/workflows-vasp#vasp-relax' --install
 $ httk workspace set -w default vasp.command="$PWD/examples/mock_vasp.py"
 $ httk run
 $ httk collect --into results.sqlite --id-base httk.quickstart
-$ httk postprocess relaxation-plot
+$ httk postprocess relaxation-plot silicon
 ```
 
 On a VASP machine, set `vasp.command` to the bare program, such as
@@ -117,14 +117,35 @@ minted entry ids.
 The stored results are readable with `httk-store`; the collection record is the
 boundary to that data layer — see {doc}`collecting`.
 
-**`postprocess`** ran the registered `relaxation-plot` script against the
-workdir OUTCAR and wrote
-`postprocess/<placement>/<job_key>/relaxation-plot/relaxation_energies.svg`
-under the workspace root. Postprocess output never lands in the payload, so a
-finished job can be sealed and still be postprocessed; change the root with the
-`postprocess.directory` setting or `--output-dir`. To postprocess one job
-instead of every succeeded job, pass its id:
-`httk postprocess relaxation-plot <job-id>`.
+**`postprocess`** ran the workflow's `relaxation-plot` script on the job
+tagged `silicon` and printed the plot it wrote, below the job's line:
+
+```console
+silicon--0c4f…	relaxation-plot	0	/…/workspace/postprocess/silicon--0c4f…/relaxation-plot
+	/…/workspace/postprocess/silicon--0c4f…/relaxation-plot/relaxation_energies.svg
+```
+
+Postprocess output never lands in the payload, so a finished job can be sealed
+and still be postprocessed. Running it again is refused rather than overwriting
+the plot; `--force` replaces it. Without a job, every succeeded job is
+postprocessed.
+
+## Browse the results
+
+With *httk-serve* installed, store the plot beside the job's results and serve
+the store:
+
+```console
+$ httk collect --postprocess relaxation-plot --into results.sqlite --id-base httk.quickstart
+$ httk serve results.sqlite --run silicon
+Files: workspace default (/…/workspace)
+Run silicon--0c4f…: http://127.0.0.1:8080/entry?type=_httk_runs&id=…
+```
+
+The job is already in the store, so `collect` only runs the script where the
+store lacks its output and stores the plot as a run of its own. `serve` serves
+the whole store, with the workspace's files; open the printed URL to start at
+the job's run.
 
 ## Looking at a job
 
