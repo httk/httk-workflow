@@ -1,0 +1,671 @@
+"""Pluggable scheduling algorithms of the workflow task manager.
+
+A manager runs one :class:`SchedulingAlgorithm`. The algorithm *decides*: once
+per non-draining tick the manager calls :meth:`SchedulingAlgorithm.schedule`
+with a :class:`SchedulingInterface`, through which the algorithm reads the
+waiting and running work and *acts* (starts attempts, requests its next pass).
+The interface re-checks every manager invariant itself, so an algorithm cannot
+overcommit workers or resources, start work while the manager drains, or touch
+a job it does not own.
+
+Views (:class:`ReadyJob`, :class:`LiveAttempt`, :class:`ManagerView`,
+:class:`NodeView`) are immutable snapshots, valid for the pass that produced
+them; every action re-validates the view it is given. The built-in algorithms
+live in :mod:`httk.workflow.scheduling_algorithms`.
+"""
+
+import logging
+from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import ClassVar, Literal
+
+from .protocol import JobDefinition, StateDoc
+
+__all__ = [
+    "AttemptEnding",
+    "AttemptPhase",
+    "Blocker",
+    "ControlResult",
+    "ControlStatus",
+    "LaunchOptions",
+    "LaunchVeto",
+    "LiveAttempt",
+    "ManagerView",
+    "NodeBinding",
+    "NodeView",
+    "PriorityResult",
+    "PriorityStatus",
+    "ReadyJob",
+    "RebindResult",
+    "RebindStatus",
+    "ResourceBinding",
+    "SchedulingAlgorithm",
+    "SchedulingError",
+    "SchedulingInterface",
+    "StartResult",
+    "StartStatus",
+    "StopCause",
+    "StopResult",
+    "StopStatus",
+]
+
+#: How :meth:`SchedulingInterface.start` ended.
+type StartStatus = Literal[
+    "started", "lost", "consumed", "stale", "ineligible", "no_room", "held", "budget_exhausted", "launch_failed"
+]
+#: How :meth:`SchedulingInterface.stop` ended.
+type StopStatus = Literal["stopping", "already_stopping", "ended", "would_fail"]
+#: How :meth:`SchedulingInterface.set_priority` ended.
+type PriorityStatus = Literal["changed", "lost", "consumed", "unchanged"]
+#: How :meth:`SchedulingInterface.suspend` or :meth:`SchedulingInterface.resume` ended.
+type ControlStatus = Literal["done", "already", "ended", "no_room", "limit", "failed", "unsupported"]
+#: How :meth:`SchedulingInterface.rebind` ended.
+type RebindStatus = Literal["applied", "ended", "unsupported"]
+#: Why a running attempt is being stopped.
+type StopCause = Literal["cancel", "timeout", "drain", "scheduling"]
+#: Whether an attempt is still being started (its runner has not run) or runs.
+type AttemptPhase = Literal["starting", "running"]
+#: Why a ready job is not this manager's work: ``(kind, name)``, as in the manager's work census.
+type Blocker = tuple[str, str]
+
+_EMPTY: Mapping[str, str] = MappingProxyType({})
+
+
+class SchedulingError(Exception):
+    """An action was used where it is not legal, such as a mutating action outside a scheduling pass."""
+
+
+class LaunchVeto(Exception):
+    """Raised by :meth:`SchedulingAlgorithm.attempt_starting` to refuse a launch without charging an attempt."""
+
+
+@dataclass(frozen=True)
+class NodeBinding:
+    """What one attempt is given, or would be given, on one node.
+
+    :param host: The node's host name.
+    :param procs: The processor slots.
+    :param mem: The memory in MB, or ``None`` when the attempt has no ``mem``.
+    :param gpus: The GPUs.
+    :param gpu_ids: The device ids of those GPUs, when the node knows them.
+    :param cpu_slots: The Linux cpulists of those processor slots, when the node knows them.
+    :param whole: Whether the attempt has the whole node to itself.
+    """
+
+    host: str
+    procs: int
+    mem: int | None
+    gpus: int
+    gpu_ids: tuple[str, ...] | None
+    cpu_slots: tuple[str, ...] | None
+    whole: bool
+
+
+@dataclass(frozen=True)
+class ResourceBinding:
+    """The node shares of one attempt.
+
+    :param nodes: One share per node.
+    :param gpu_variable: The environment variable the GPU ids belong in, when known.
+    """
+
+    nodes: tuple[NodeBinding, ...]
+    gpu_variable: str | None
+
+
+@dataclass(frozen=True)
+class LaunchOptions:
+    """Steering of one attempt's launch, beyond its binding.
+
+    :param environment: Extra runner environment variables (names must not start with ``HTTK_``).
+    :param cpus: The CPU affinity of the launcher, for attempts whose binding has no CPU slot identities.
+    :param wrapper: An argv the launcher executes before the attempt's command; it must exec its arguments.
+    :param launch_arguments: Arguments appended to the rendered parallel-launch prefix.
+    """
+
+    environment: Mapping[str, str] = field(default_factory=lambda: _EMPTY)
+    cpus: frozenset[int] | None = None
+    wrapper: tuple[str, ...] | None = None
+    launch_arguments: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, eq=False)
+class ManagerView:
+    """The manager an algorithm schedules for (compared by identity).
+
+    :param manager_id: The manager's owner id.
+    :param hostname: The manager's host.
+    :param scheduling: The algorithm's name.
+    :param options: The algorithm's options.
+    :param pools: The pools the manager accepts.
+    :param accept_any_pool: Whether it accepts every pool.
+    :param capabilities: Its capabilities.
+    :param placement_prefixes: The placement subtrees it is restricted to (empty: none).
+    :param maximum_workers: Its worker slots.
+    :param capacity: Its resource capacity.
+    :param end_time: The epoch second its allocation ends, or ``None``.
+    :param drain_start: The epoch second it stops claiming work, or ``None``.
+    :param draining: Whether it drains now.
+    :param allocation_kind: The probe kind of its allocation, or ``None`` without one.
+    :param cpus_per_proc: The CPUs of each scheduler process.
+    :param permitted_cpus: The CPUs the manager process may run on.
+    :param has_inventory: Whether it places attempts on a node inventory.
+    :param cpu_binding: Whether the setting ``manager.bind_cpus`` pins attempts to their CPU slots.
+    :param confined: Whether attempts are confined (``manager.confine=bwrap``).
+    :param cancel_grace_seconds: How long a stopped attempt has after ``SIGTERM``.
+    """
+
+    manager_id: str
+    hostname: str
+    scheduling: str
+    options: Mapping[str, str]
+    pools: frozenset[str]
+    accept_any_pool: bool
+    capabilities: frozenset[str]
+    placement_prefixes: tuple[str, ...]
+    maximum_workers: int
+    capacity: Mapping[str, int]
+    end_time: float | None
+    drain_start: float | None
+    draining: bool
+    allocation_kind: str | None
+    cpus_per_proc: int
+    permitted_cpus: frozenset[int]
+    has_inventory: bool
+    cpu_binding: bool
+    confined: bool
+    cancel_grace_seconds: float
+
+
+@dataclass(frozen=True)
+class NodeView:
+    """One node of the manager's inventory.
+
+    :param host: The host name.
+    :param local: Whether it is the manager's own host.
+    :param gpu_variable: The environment variable its GPU ids belong in, when known.
+    :param procs: Its processor slots.
+    :param mem: Its memory in MB, or ``None`` when unknown.
+    :param gpus: Its GPUs.
+    :param free_procs: The free processor slots.
+    :param free_mem: The free memory in MB, or ``None`` when unknown.
+    :param free_gpus: The free GPUs.
+    :param free_gpu_ids: The ids of the free GPUs, when known.
+    :param free_cpu_slots: The cpulists of the free processor slots, when known.
+    :param holders: How many attempts hold part of it.
+    :param whole: Whether one attempt holds it whole.
+    """
+
+    host: str
+    local: bool
+    gpu_variable: str | None
+    procs: int
+    mem: int | None
+    gpus: int
+    free_procs: int
+    free_mem: int | None
+    free_gpus: int
+    free_gpu_ids: tuple[str, ...] | None
+    free_cpu_slots: tuple[str, ...] | None
+    holders: int
+    whole: bool
+
+
+@dataclass(frozen=True, eq=False)
+class ReadyJob:
+    """One eligible ready job of the manager's current discovery window.
+
+    Views are compared by identity: an algorithm that remembers jobs across passes keys them by ``job_id``.
+
+    :param job_id: The job UUID.
+    :param job_key: The job key.
+    :param priority: The current priority (lower runs first).
+    :param order_key: The sort key within one priority (the job directory's listing cursor); stable within one
+        pass only, since every claim or release renames the directory.
+    :param placement: The job's placement path.
+    :param pool: The job's claim pool.
+    :param workflow_id: The effective workflow id.
+    :param workflow_name: The effective workflow name.
+    :param step: The step the next attempt runs.
+    :param requirement: The effective resource requirement, this manager's fair share included.
+    :param maxtime: The ``maxtime`` in seconds, or ``None``.
+    :param mintime: The ``mintime`` in seconds, or ``None``.
+    :param warntime: The ``warntime`` in seconds, or ``None``.
+    :param waiting_since: This manager's estimate of when the job started waiting (epoch seconds).
+    :param definition: The job's ``job.json``.
+    :param state: The job's ``state.json``, or ``None`` before its first claim.
+    """
+
+    job_id: str
+    job_key: str
+    priority: int
+    order_key: str
+    placement: str
+    pool: str
+    workflow_id: str
+    workflow_name: str
+    step: str
+    requirement: Mapping[str, int]
+    maxtime: int | None
+    mintime: int | None
+    warntime: int | None
+    waiting_since: float
+    definition: JobDefinition
+    state: StateDoc | None
+
+
+@dataclass(frozen=True, eq=False)
+class LiveAttempt:
+    """One attempt this manager runs.
+
+    Views are compared by identity: an algorithm that remembers attempts across passes keys them by
+    ``attempt_id``.
+
+    :param attempt_id: The attempt id.
+    :param job_id: The job UUID.
+    :param job_key: The job key.
+    :param priority: The priority the job was claimed with.
+    :param workflow_id: The workflow id the attempt runs.
+    :param step: The step it runs.
+    :param definition: The job's ``job.json``.
+    :param state: The job's ``state.json`` as written at launch.
+    :param reservation: The resources charged against the manager now.
+    :param requirement: The requirement at launch.
+    :param binding: Its node shares, or ``None`` without an inventory.
+    :param started_at: When it was launched (epoch seconds).
+    :param elapsed: Seconds since its launch.
+    :param maxtime: Its ``maxtime`` in seconds, or ``None``.
+    :param deadline: The epoch second the runner was told to end by, or ``None``.
+    :param stop_warning: The epoch second the runner was told to start stopping, or ``None``.
+    :param pid: The launcher's pid (its session and process group).
+    :param launch: The rendered parallel-launch prefix, or ``None``.
+    :param confined: Whether the attempt is confined.
+    :param suspended: Whether it is suspended.
+    :param stopping: Why the manager stops it, or ``None``.
+    :param requeues_if_stopped: Whether a stop would retry the job (``owner_lost`` in its ``retry_on`` and the
+        budgets allowing another attempt).
+    :param phase: Whether it is still starting or runs.
+    """
+
+    attempt_id: str
+    job_id: str
+    job_key: str
+    priority: int
+    workflow_id: str
+    step: str
+    definition: JobDefinition
+    state: StateDoc | None
+    reservation: Mapping[str, int]
+    requirement: Mapping[str, int]
+    binding: ResourceBinding | None
+    started_at: float
+    elapsed: float
+    maxtime: int | None
+    deadline: int | None
+    stop_warning: int | None
+    pid: int
+    launch: tuple[str, ...] | None
+    confined: bool
+    suspended: bool
+    stopping: StopCause | None
+    requeues_if_stopped: bool
+    phase: AttemptPhase
+
+
+@dataclass(frozen=True)
+class AttemptEnding:
+    """How an attempt :meth:`SchedulingAlgorithm.attempt_starting` saw ended.
+
+    :param launched: Whether its runner was let run (the launch gate opened).
+    :param exit_status: The launcher's exit status, when reaped.
+    :param classification: The failure code, ``"outcome"`` or ``"cancelled"``, when known.
+    :param manager_stopping: Whether it was still running when the manager stopped.
+    """
+
+    launched: bool
+    exit_status: int | None
+    classification: str | None
+    manager_stopping: bool
+
+
+@dataclass(frozen=True)
+class StartResult:
+    """The result of :meth:`SchedulingInterface.start`.
+
+    :param status: How the start ended; ``started`` confirms admission, not runner success. ``stale`` arises
+        only for a start with an explicit binding or launch options, when the owned job's requirement or
+        ``job.json`` digest no longer matches the view.
+    :param attempt: The started attempt, with ``started``.
+    :param detail: An explanation, when there is one.
+    """
+
+    status: StartStatus
+    attempt: LiveAttempt | None = None
+    detail: str | None = None
+
+
+@dataclass(frozen=True)
+class StopResult:
+    """The result of :meth:`SchedulingInterface.stop`.
+
+    :param status: How the stop ended.
+    :param detail: An explanation, when there is one.
+    """
+
+    status: StopStatus
+    detail: str | None = None
+
+
+@dataclass(frozen=True)
+class PriorityResult:
+    """The result of :meth:`SchedulingInterface.set_priority`.
+
+    :param status: How the change ended.
+    :param job: The job's new view, with ``changed``.
+    :param detail: An explanation, when there is one.
+    """
+
+    status: PriorityStatus
+    job: ReadyJob | None = None
+    detail: str | None = None
+
+
+@dataclass(frozen=True)
+class ControlResult:
+    """The result of :meth:`SchedulingInterface.suspend` or :meth:`SchedulingInterface.resume`.
+
+    :param status: How the action ended.
+    :param detail: An explanation, when there is one.
+    """
+
+    status: ControlStatus
+    detail: str | None = None
+
+
+@dataclass(frozen=True)
+class RebindResult:
+    """The result of :meth:`SchedulingInterface.rebind`.
+
+    :param status: How the rebind ended.
+    :param applied: The threads whose affinity was set.
+    :param failed: ``(tid, errno)`` of the threads whose affinity could not be set.
+    :param complete: Whether a final rescan found no thread left unseen.
+    :param detail: An explanation, when there is one.
+    """
+
+    status: RebindStatus
+    applied: int = 0
+    failed: tuple[tuple[int, int], ...] = ()
+    complete: bool = False
+    detail: str | None = None
+
+
+class SchedulingInterface(ABC):
+    """What a scheduling algorithm reads and does through its manager.
+
+    Queries may be used at any time. Mutating actions (:meth:`start` and the
+    other actions, except :meth:`rebind`) are legal only inside
+    :meth:`SchedulingAlgorithm.schedule`, on the manager thread; elsewhere they
+    raise :class:`SchedulingError`. Once an action observed that the manager
+    lost its ownership, every later action raises that again and the manager
+    stops after the pass, whatever the algorithm caught.
+    """
+
+    #: The logger algorithms report through (a child of ``httk.workflow``).
+    logger: logging.Logger
+
+    @property
+    @abstractmethod
+    def manager(self) -> ManagerView:
+        """The manager, as it is now."""
+
+    @abstractmethod
+    def now(self) -> float:
+        """Return the current epoch time in seconds.
+
+        :return: The time.
+        """
+
+    @abstractmethod
+    def monotonic(self) -> float:
+        """Return a monotonic clock reading in seconds.
+
+        :return: The reading.
+        """
+
+    @abstractmethod
+    def free(self) -> Mapping[str, int]:
+        """Return the manager's free capacity per resource.
+
+        :return: The free capacity.
+        """
+
+    @abstractmethod
+    def workers_free(self) -> int:
+        """Return the free worker slots.
+
+        :return: The count.
+        """
+
+    @abstractmethod
+    def has_room(self) -> bool:
+        """Return whether a start could succeed now.
+
+        That needs a free worker slot, ``procs`` and ``mem`` not exhausted, a
+        manager that is not draining, and confinement available.
+
+        :return: Whether there is room to start anything.
+        """
+
+    @abstractmethod
+    def suspended_count(self) -> int:
+        """Return how many of the manager's attempts are suspended.
+
+        :return: The count.
+        """
+
+    @abstractmethod
+    def nodes(self) -> tuple[NodeView, ...]:
+        """Return the nodes of the manager's inventory (empty without one).
+
+        :return: The nodes.
+        """
+
+    @abstractmethod
+    def ready_jobs(self) -> tuple[ReadyJob, ...]:
+        """Return the eligible jobs of the current discovery window, in ``(priority, order_key)`` order.
+
+        Listing is a pass operation (it advances the manager's discovery cursor): the window is listed at most
+        once per pass, later calls return the same views, and outside a pass it raises.
+
+        :return: The jobs.
+        :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.
+        """
+
+    @abstractmethod
+    def blocked_jobs(self) -> tuple[tuple[ReadyJob, Blocker], ...]:
+        """Return the jobs of the current window this manager may not run, with why (a pass operation).
+
+        :return: The jobs and their blockers.
+        :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.
+        """
+
+    @abstractmethod
+    def refresh(self, job: ReadyJob) -> ReadyJob | Blocker | None:
+        """Re-read one ready job without claiming it.
+
+        :param job: The job's earlier view.
+        :return: Its current view, its blocker, or ``None`` when it is no longer ready.
+        """
+
+    @abstractmethod
+    def fits(self, job: ReadyJob, *, released: Sequence[LiveAttempt] = ()) -> bool:
+        """Return whether the job's requirement fits the free resources.
+
+        :param job: The job.
+        :param released: Answer as if these running attempts had ended.
+        :return: Whether it fits.
+        """
+
+    @abstractmethod
+    def admissible(self, job: ReadyJob) -> bool:
+        """Return whether :meth:`start` could start the job now: :meth:`has_room` and it fits.
+
+        :param job: The job.
+        :return: Whether it is admissible.
+        """
+
+    @abstractmethod
+    def default_binding(self, job: ReadyJob, *, released: Sequence[LiveAttempt] = ()) -> ResourceBinding | None:
+        """Return the binding the built-in placement would give the job now.
+
+        :param job: The job.
+        :param released: Answer as if these running attempts had ended.
+        :return: The binding, or ``None`` when it does not fit or there is no inventory.
+        """
+
+    @abstractmethod
+    def running(self) -> tuple[LiveAttempt, ...]:
+        """Return the attempts this manager runs.
+
+        :return: The attempts.
+        """
+
+    @abstractmethod
+    def pids(self, attempt: LiveAttempt) -> tuple[int, ...]:
+        """Return the processes of the attempt's execution scope on this host.
+
+        :param attempt: The attempt.
+        :return: The pids.
+        """
+
+    @abstractmethod
+    def hold(self, reason: str) -> None:
+        """Declare that this pass deliberately withholds the eligible jobs it did not start.
+
+        While a hold is declared and nothing runs, the work census reports those
+        jobs under ``ready_blocked["scheduling"]``. It expires with the pass.
+
+        :param reason: Why, for the census.
+        """
+
+    @abstractmethod
+    def request_wakeup(self, seconds: float) -> None:
+        """Ask for the next pass no later than *seconds* from now (at least 0.1 s; the next sleep only).
+
+        :param seconds: The delay.
+        """
+
+    @abstractmethod
+    def start(
+        self, job: ReadyJob, *, binding: ResourceBinding | None = None, options: LaunchOptions | None = None
+    ) -> StartResult:
+        """Claim the job and launch its next attempt.
+
+        Once owned, the job is assessed again and launched if it is still
+        eligible and fits. With an explicit *binding* or *options*, which were
+        decided for the view, a job whose requirement or ``job.json`` digest
+        changed meanwhile is released untouched instead (``stale``).
+
+        :param job: The job.
+        :param binding: The exact binding to reserve, or ``None`` for the built-in placement.
+        :param options: Launch steering, or ``None``.
+        :return: How it ended.
+        """
+
+    @abstractmethod
+    def stop(self, attempt: LiveAttempt, reason: str, *, allow_failure: bool = False) -> StopResult:
+        """Stop a running attempt (it ends ``owner_lost``, unclean).
+
+        :param attempt: The attempt.
+        :param reason: Why, for the job's failure message.
+        :param allow_failure: Stop it even when that fails the job.
+        :return: How it ended.
+        """
+
+    @abstractmethod
+    def set_priority(self, job: ReadyJob, priority: int) -> PriorityResult:
+        """Change a ready job's priority durably.
+
+        :param job: The job.
+        :param priority: The new priority.
+        :return: How it ended.
+        """
+
+    @abstractmethod
+    def suspend(self, attempt: LiveAttempt) -> ControlResult:
+        """Suspend a running attempt, freeing its worker slot and processors.
+
+        :param attempt: The attempt.
+        :return: How it ended.
+        """
+
+    @abstractmethod
+    def resume(self, attempt: LiveAttempt, binding: ResourceBinding | None = None) -> ControlResult:
+        """Resume a suspended attempt.
+
+        :param attempt: The attempt.
+        :param binding: Other free CPU slots to resume it on, or ``None`` for its own.
+        :return: How it ended.
+        """
+
+    @abstractmethod
+    def rebind(self, attempt: LiveAttempt, cpus: frozenset[int]) -> RebindResult:
+        """Move a running attempt to other CPUs.
+
+        :param attempt: The attempt.
+        :param cpus: The CPUs.
+        :return: How it ended.
+        """
+
+
+class SchedulingAlgorithm(ABC):
+    """A scheduling algorithm: decides which ready jobs a manager starts, and when.
+
+    One instance serves one manager for its lifetime. Every callback runs
+    synchronously on the manager thread and delays supervision while it runs.
+
+    :param options: The algorithm's options; kept as a read-only copy in :attr:`options`.
+    """
+
+    #: The algorithm's identity (its registry name when registered).
+    name: ClassVar[str]
+
+    def __init__(self, options: Mapping[str, str]) -> None:
+        self.options: Mapping[str, str] = MappingProxyType(dict(options))
+
+    def attach(self, interface: SchedulingInterface) -> None:
+        """Prepare for serving the manager, once it is registered; raising refuses the manager's start.
+
+        :param interface: The manager's interface.
+        """
+
+    @abstractmethod
+    def schedule(self, interface: SchedulingInterface) -> None:
+        """Make one scheduling pass.
+
+        :param interface: The manager's interface.
+        """
+
+    def attempt_starting(self, interface: SchedulingInterface, attempt: LiveAttempt) -> None:
+        """Observe an attempt about to run, before its runner starts; raising vetoes the launch.
+
+        :param interface: The manager's interface.
+        :param attempt: The attempt.
+        """
+
+    def attempt_ended(self, interface: SchedulingInterface, attempt: LiveAttempt, ending: AttemptEnding) -> None:
+        """Observe the end of an attempt :meth:`attempt_starting` saw.
+
+        :param interface: The manager's interface.
+        :param attempt: The attempt.
+        :param ending: How it ended.
+        """
+
+    def detach(self, interface: SchedulingInterface) -> None:
+        """Release what :meth:`attach` acquired; the manager is closing.
+
+        :param interface: The manager's interface.
+        """

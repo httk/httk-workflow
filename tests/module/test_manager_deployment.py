@@ -74,6 +74,7 @@ def test_run_passes_cli_resources_over_slurm(tmp_path: Path, monkeypatch: pytest
         manager_id = "manager"
         pools = frozenset({"default"})
         capabilities: frozenset[str] = frozenset()
+        scheduling_name = "greedy"
         manager_directory = workspace.root / ".httk-workspace" / "owners" / "manager"
         drained: str | None = None
 

@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -63,7 +64,16 @@ _ALLOCATION_HELP = (
 _WORKER_RESOURCE_HELP = "advertise COUNT units of resource NAME to the scheduler (repeatable; procs and mem are shared fairly among --workers)"
 _SETTING_KEYS = (
     "manager.confine, manager.confine.block_mpi_spawn, manager.launch_template, manager.launch_mpi, "
-    "manager.bind_cpus or confine.*"
+    "manager.bind_cpus or confine.*, or manager.scheduling and its manager.scheduling.NAME.OPTION options"
+)
+_SCHEDULING_NAME = re.compile(r"[a-z][a-z0-9_]*")
+_SCHEDULING_HELP = (
+    "the scheduling algorithm deciding which ready jobs start (default: the setting manager.scheduling, or "
+    "greedy); a pinned manager.scheduling setting, as a launcher passes it, overrides it"
+)
+_SCHEDULING_OPTION_HELP = (
+    "an option of the --scheduling algorithm, given after it (repeatable): pins "
+    "manager.scheduling.NAME.OPTION, which a launcher's pin of the same key wins over"
 )
 
 
@@ -85,6 +95,64 @@ class _LauncherOption(argparse.Action):
             if getattr(namespace, "launcher", None) is not None:
                 parser.error("argument --inline: not allowed with argument --launcher")
             setattr(namespace, self.dest, True)
+
+
+def _scheduling_name(text: str) -> str:
+    """Validate one ``--scheduling NAME`` and return it unchanged."""
+
+    if _SCHEDULING_NAME.fullmatch(text) is None:
+        raise argparse.ArgumentTypeError(f"NAME must match [a-z][a-z0-9_]*: {text!r}")
+    return text
+
+
+class _SchedulingName(argparse.Action):
+    """Take one ``--scheduling NAME``; a second one would leave its options' algorithm ambiguous."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error("argument --scheduling: given more than once")
+        setattr(namespace, self.dest, values)
+
+
+class _SchedulingOption(argparse.Action):
+    """Collect ``--scheduling-option OPTION=VALUE``, which needs an earlier ``--scheduling NAME``."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        # ponytail: argparse has no post-parse hook, so --scheduling must come first; a parse_args wrapper on
+        # the run parser would lift the ordering rule if it ever bothers anyone.
+        if getattr(namespace, "scheduling", None) is None:
+            parser.error("argument --scheduling-option: needs --scheduling NAME before it")
+        option, separator, value = str(values).partition("=")
+        if not separator or _SCHEDULING_NAME.fullmatch(option) is None:
+            parser.error(
+                f"argument --scheduling-option: OPTION=VALUE needs OPTION matching [a-z][a-z0-9_]*: {values!r}"
+            )
+        try:
+            _validate_setting_value(option, value)
+        except ValueError as exc:
+            parser.error(f"argument --scheduling-option: {exc}")
+        setattr(namespace, self.dest, [*getattr(namespace, self.dest, []), f"{option}={value}"])
+
+
+def _add_scheduling_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--scheduling", action=_SchedulingName, type=_scheduling_name, metavar="NAME", help=_SCHEDULING_HELP
+    )
+    parser.add_argument(
+        "--scheduling-option", action=_SchedulingOption, metavar="OPTION=VALUE", help=_SCHEDULING_OPTION_HELP
+    )
 
 
 def _add_launcher_argument(parser: argparse.ArgumentParser) -> None:
@@ -228,18 +296,42 @@ def _add_setting_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--setting", type=_setting_override, action="append", help=argparse.SUPPRESS)
 
 
-def _pinned_settings(arguments: argparse.Namespace) -> dict[str, str]:
-    """Return the manager's pinned ``--setting`` overrides; the last occurrence of a key wins.
-
-    :param arguments: The parsed manager arguments.
-    :return: The pinned settings, which override workspace settings for the manager's lifetime.
-    """
+def _setting_pins(arguments: argparse.Namespace) -> dict[str, str]:
+    """Return the manager's ``--setting`` pins; the last occurrence of a key wins."""
 
     pinned: dict[str, str] = {}
     for item in getattr(arguments, "setting", []):
         key, _separator, value = item.partition("=")
         pinned[key] = value
     return pinned
+
+
+def _scheduling_pins(arguments: argparse.Namespace) -> dict[str, str]:
+    """Return the pins ``--scheduling`` and ``--scheduling-option`` stand for."""
+
+    name = getattr(arguments, "scheduling", None)
+    options = getattr(arguments, "scheduling_option", [])
+    if name is None:
+        if options:
+            raise ValueError("--scheduling-option needs --scheduling NAME")
+        return {}
+    pinned = {"manager.scheduling": name}
+    for item in options:
+        option, _separator, value = item.partition("=")
+        pinned[f"manager.scheduling.{name}.{option}"] = value
+    return pinned
+
+
+def _pinned_settings(arguments: argparse.Namespace) -> dict[str, str]:
+    """Return the manager's pinned overrides: ``--scheduling`` and its options, then ``--setting``.
+
+    The ``--setting`` pins come last and win, as a launcher appends its pins there.
+
+    :param arguments: The parsed manager arguments.
+    :return: The pinned settings, which override workspace settings for the manager's lifetime.
+    """
+
+    return {**_scheduling_pins(arguments), **_setting_pins(arguments)}
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +357,8 @@ def manager_option_defaults() -> dict[str, object]:
         "workers": None,
         "worker_resource": [],
         "setting": [],
+        "scheduling": None,
+        "scheduling_option": [],
         "allocation": "auto",
         "count": None,
         "launcher": None,
@@ -335,6 +429,7 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
     )
     _add_worker_resource_argument(parser)
     _add_setting_argument(parser)
+    _add_scheduling_arguments(parser)
     parser.add_argument(
         "--heartbeat-interval",
         type=float,
@@ -493,7 +588,12 @@ def manager_argv_tail(arguments: argparse.Namespace) -> list[str]:
         argv += ["--deadline-margin", str(arguments.deadline_margin)]
     if getattr(arguments, "gc_interval", None) is not None:
         argv += ["--gc-interval", str(arguments.gc_interval)]
-    for key, value in _pinned_settings(arguments).items():
+    _scheduling_pins(arguments)  # refuses options without a name
+    if getattr(arguments, "scheduling", None) is not None:
+        argv += ["--scheduling", arguments.scheduling]
+        for item in getattr(arguments, "scheduling_option", []):
+            argv += ["--scheduling-option", item]
+    for key, value in _setting_pins(arguments).items():
         argv += ["--setting", f"{key}={value}"]
     if getattr(arguments, "log_level", None) is not None:
         argv += ["--log-level", arguments.log_level]
@@ -674,7 +774,8 @@ def _run_in_process_manager(
             f"manager {manager.manager_id} serving {workspace.root} "
             f"(pools={','.join(sorted(manager.pools)) or '-'}, "
             f"capabilities={','.join(sorted(manager.capabilities)) or '-'}, "
-            f"resources={','.join(f'{name}={value}' for name, value in manager.resources.items()) or '-'}{ends}); "
+            f"resources={','.join(f'{name}={value}' for name, value in manager.resources.items()) or '-'}, "
+            f"scheduling={manager.scheduling_name}{ends}); "
             f"log {log_file}"
         )
         print(serving_line, file=sys.stderr)

@@ -1,7 +1,6 @@
 """Private scheduling decisions used by :mod:`httk.workflow.manager`: eligibility, resources and the census."""
 
 import functools
-import logging
 import os
 import time
 from collections import Counter
@@ -14,14 +13,13 @@ from httk.core.requirements import parse_requirements, unmet_requirements
 from . import _kernel
 from ._durations import TIME_RESOURCES
 from ._job import JobDefinition
-from ._manager_binding import INVENTORY_LABELS, can_assign, fits
+from ._manager_binding import INVENTORY_LABELS, Inventory, can_assign, fits
 from ._state import StateDoc, read_state_unowned
 from .errors import FormatError
 
 if TYPE_CHECKING:
     from .manager import TaskManager, WorkCensus
 
-_LOGGER = logging.getLogger("httk.workflow.manager")
 
 #: Why a job is not this manager's work: ``(kind, name)``, the :class:`~httk.workflow.manager.WorkCensus` keys.
 type Blocker = tuple[str, str]
@@ -309,15 +307,26 @@ def read_ready(manager: "TaskManager", ref: _kernel.JobRef) -> tuple[JobDefiniti
     return job, doc
 
 
-def _read_ready_memoized(
+def read_ready_memoized(
     manager: "TaskManager", ref: _kernel.JobRef, memo: ReadyMemo
-) -> tuple[JobDefinition, StateDoc | None] | None:
-    # read_ready, reusing the previous pass's reading while the job directory, job.json and state.json are the same
-    # files (inode, size, mtime, ctime). A job is rewritten only once claimed, which renames it (names are never
-    # reused). An edit in place shows in the timestamps only across a timestamp tick (1 ms locally, 1 s on coarse
-    # NFS), so a reading whose files changed within _RACY_NS of now is not kept (git's racy-index rule; it assumes
-    # the file server's clock agrees with ours). The identity is taken before reading, so a file replaced meanwhile
-    # differs next pass. Only the reading is reused: assess() and fits_now() run on every pass.
+) -> tuple[tuple[JobDefinition, StateDoc | None] | None, float | None]:
+    """Read a ready job like :func:`read_ready`, reusing the previous pass's reading of unchanged files.
+
+    The previous pass's reading is reused while the job directory, ``job.json`` and ``state.json`` are the same
+    files (owner, inode, size, mtime, ctime); a reading kept for the next pass goes to *memo*.
+
+    :param manager: The manager; its ``_ready_memo`` holds the previous pass's readings.
+    :param ref: The job reference.
+    :param memo: This pass's readings.
+    :return: The job and its state (``None`` as :func:`read_ready`), and the job directory's ctime (epoch
+        seconds, ``None`` when it could not be read).
+    """
+
+    # A job is rewritten only once claimed, which renames it (names are never reused). An edit in place shows in
+    # the timestamps only across a timestamp tick (1 ms locally, 1 s on coarse NFS), so a reading whose files
+    # changed within _RACY_NS of now is not kept (git's racy-index rule; it assumes the file server's clock agrees
+    # with ours). The identity is taken before reading, so a file replaced meanwhile differs next pass. Only the
+    # reading is reused: assess() and the fit checks run on every pass.
     identity: list[tuple[int, ...] | None] = []
     newest = 0
     directory = os.fspath(ref.path)
@@ -338,59 +347,34 @@ def _read_ready_memoized(
         loaded = read_ready(manager, ref)
     if loaded is not None and time.time_ns() - newest >= _RACY_NS:
         memo[ref.path] = (key, *loaded)
-    return loaded
+    return loaded, None if key[0] is None else key[0][4] / 1e9
 
 
 def claim_pass(manager: "TaskManager") -> bool:
-    """Claim and launch eligible ready jobs within the manager's workers and capacity (plan §7.7 step 8).
+    """Run one pass of the manager's scheduling algorithm unless it drains (plan §7.7 step 8).
 
-    One bounded window of ``ready`` (``discovery_budget`` jobs, resumed from a
-    cursor on the next pass) is read and assessed before any claim; the
-    eligible jobs are claimed in priority order.
+    The algorithm decides which ready jobs to start through the manager's
+    scheduling interface; with the default greedy algorithm, one bounded window
+    of ``ready`` (``discovery_budget`` jobs, resumed from a cursor on the next
+    pass) is read and assessed before any claim, and the fitting jobs are
+    claimed in priority order.
 
     :param manager: The manager.
-    :return: Whether a job was claimed.
+    :return: Whether the pass changed workflow state.
     """
 
-    if manager._draining or not _has_room(manager):
+    if manager._draining:
         return False
-    refs = list(
-        _kernel.list_jobs(
-            manager.workspace,
-            "ready",
-            prefixes=manager.placement_prefixes,
-            limit=manager.discovery_budget,
-            start=manager._cursor,
-        )
-    )
-    # A short window reached the end: the next pass starts over.
-    manager._cursor = refs[-1].cursor if len(refs) == manager.discovery_budget else None
-    # ponytail: the memo keeps only this window, so a ready queue wider than discovery_budget re-reads every job;
-    # keep a whole rotation's entries if such queues make ticks slow.
-    memo: ReadyMemo = {}
-    candidates: list[_kernel.JobRef] = []
-    for ref in refs:
-        loaded = _read_ready_memoized(manager, ref, memo)
-        if loaded is None:
-            continue
-        job, doc = loaded
-        requirement, blocker = assess(manager, job, doc)
-        if blocker is not None:
-            _LOGGER.debug("skipping ready job %s: %s %s", ref.job_key, *blocker)
-            continue
-        assert requirement is not None
-        if fits_now(manager, requirement):
-            candidates.append(ref)
-    manager._ready_memo = memo
-    changed = False
-    for ref in sorted(candidates, key=lambda item: (item.priority, item.cursor)):
-        if not _has_room(manager):
-            break
-        changed |= manager._claim_and_launch(ref)
-    return changed
+    return manager._scheduling_interface.run_pass()
 
 
-def _has_room(manager: "TaskManager") -> bool:
+def has_room(manager: "TaskManager") -> bool:
+    """Return whether a worker slot is free and neither ``procs`` nor ``mem`` is exhausted.
+
+    :param manager: The manager.
+    :return: Whether there is room to start anything.
+    """
+
     if len(manager._running) >= manager.maximum_workers:
         return False
     available = manager._available_resources()
@@ -405,8 +389,18 @@ def fits_now(manager: "TaskManager", requirement: Mapping[str, int]) -> bool:
     :return: Whether it fits.
     """
 
-    available = manager._available_resources()
-    inventory = manager._inventory
+    return fits_free(manager._available_resources(), manager._inventory, requirement)
+
+
+def fits_free(available: Mapping[str, int], inventory: Inventory | None, requirement: Mapping[str, int]) -> bool:
+    """Return whether *requirement* fits the given free counts and node inventory.
+
+    :param available: The free counts.
+    :param inventory: The free part of the nodes, or ``None`` without an inventory.
+    :param requirement: The requirement.
+    :return: Whether it fits.
+    """
+
     if any(
         value > available.get(name, 0)
         for name, value in consumable(requirement).items()

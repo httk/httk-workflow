@@ -221,6 +221,8 @@ PUBLIC_MODULES = frozenset(
         "httk.workflow.configuration",
         "httk.workflow.projects",
         "httk.workflow.git_workflows",
+        "httk.workflow.scheduling",
+        "httk.workflow.scheduling_algorithms",
         # The code-support toolkit and the compatibility consumers.
         "httk.workflow.codes",
         "httk.workflow.compat",

@@ -14,8 +14,10 @@ in its `__all__` — rather than every source object. The three layers are:
 - **Orchestration and management** — `httk.workflow.collecting`,
   `httk.workflow.calculations`, `httk.workflow.storing`,
   `httk.workflow.supervision`, `httk.workflow.manifests`, `httk.workflow.hygiene`, `httk.workflow.adapters`,
-  `httk.workflow.adapter_protocol`, `httk.workflow.configuration`, and
-  `httk.workflow.projects`, plus the `httk.workflow.codes` toolkit for
+  `httk.workflow.adapter_protocol`, `httk.workflow.configuration`,
+  `httk.workflow.projects`, and the manager's scheduling-algorithm API
+  `httk.workflow.scheduling` with its built-in algorithms in
+  `httk.workflow.scheduling_algorithms`, plus the `httk.workflow.codes` toolkit for
   simulation-code support distributions (such as *httk-workflow-vasp*, whose
   `httk.codes.vasp` is documented there) and the `httk.workflow.compat` registry and
   consumers (`httk.workflow.compat.cwl`, `httk.workflow.compat.pwd`,

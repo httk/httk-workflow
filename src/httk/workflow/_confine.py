@@ -117,10 +117,15 @@ def is_override_key(key: str) -> bool:
     """Return whether a manager accepts *key* as a pinned ``--setting`` override.
 
     :param key: The setting key.
-    :return: Whether the key is one of :data:`CONFINE_OVERRIDE_KEYS` or a ``confine.*`` key.
+    :return: Whether the key is one of :data:`CONFINE_OVERRIDE_KEYS`, a ``confine.*`` key, or the scheduling
+        algorithm ``manager.scheduling`` or one of its ``manager.scheduling.*`` options.
     """
 
-    return key in CONFINE_OVERRIDE_KEYS or key.startswith(CONFINE_PREFIX)
+    return (
+        key in CONFINE_OVERRIDE_KEYS
+        or key.startswith((CONFINE_PREFIX, "manager.scheduling."))
+        or key == "manager.scheduling"
+    )
 
 
 def _nested_dropped(paths: set[Path]) -> tuple[Path, ...]:

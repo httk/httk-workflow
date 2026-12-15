@@ -84,6 +84,8 @@ from ._manager_commit import (
 )
 from ._manager_launches import AttemptLaunches, LaunchContext
 from ._sandbox import BWRAP_USERNS_BLOCK, PreparedSandbox
+from ._scheduling_config import resolve_scheduling
+from ._scheduling_interface import ManagerSchedulingInterface
 from ._state import StateDoc, salvage_state
 from ._util import json_bytes, utc_now
 from .codes import code_environment
@@ -105,6 +107,7 @@ from .models import (
     validate_capacity,
 )
 from .packages import read_build_spec
+from .scheduling import SchedulingAlgorithm, StartStatus
 from .workspace import Workspace
 
 _LOGGER = logging.getLogger(__name__)
@@ -163,8 +166,10 @@ class WorkCensus:
     (an unmet ``requires`` of the installed workflow, checked in this manager's
     environment), ``resources``, ``time`` (a ``mintime`` beyond the time left
     before this manager's drain start, or ``drain_point`` once it has passed),
-    or ``confinement`` — mapping each requirement to the count of jobs it turns
-    away. Every such job is attributed to exactly one requirement.
+    ``confinement``, or ``scheduling`` (the scheduling algorithm withholds them,
+    by the reason it declared, while nothing runs) — mapping each requirement to
+    the count of jobs it turns away. Every such job is attributed to exactly one
+    requirement.
 
     :param succeeded: Terminal jobs that succeeded.
     :param failed: Terminal jobs that failed.
@@ -175,6 +180,7 @@ class WorkCensus:
     :param actionable_count: Jobs this manager can still make progress on.
     :param exchange_inbox: Inbox entries this manager, serving the exchange, may still adopt.
     :param exchange_returns: Finished exchange trees of its pools whose return it can request or apply.
+    :param scheduling_failing: The consecutive scheduling passes whose algorithm raised.
     """
 
     succeeded: int
@@ -186,6 +192,7 @@ class WorkCensus:
     actionable_count: int
     exchange_inbox: int = 0
     exchange_returns: int = 0
+    scheduling_failing: int = 0
 
     @property
     def exchange_pending(self) -> bool:
@@ -207,7 +214,7 @@ class WorkCensus:
 
     def _blocked_groups(self) -> list[str]:
         groups: list[str] = []
-        for kind in ("pool", "capability", "requirements", "calls", "resources", "time", "confinement"):
+        for kind in ("pool", "capability", "requirements", "calls", "resources", "time", "confinement", "scheduling"):
             for name, count in sorted(self.ready_blocked.get(kind, {}).items()):
                 label = {
                     "resources": f"resource={name}",
@@ -215,6 +222,7 @@ class WorkCensus:
                     "calls": name,
                     "time": "past the drain point" if name == "drain_point" else f"{name} beyond the time left",
                     "confinement": "confinement unavailable",
+                    "scheduling": f"held by the scheduling algorithm ({name})",
                 }.get(kind, f"{kind}={name}")
                 groups.append(f"{label}: {count}")
         return groups
@@ -234,6 +242,8 @@ class WorkCensus:
             f"{self.succeeded} succeeded, {self.failed} failed, {blocked}, "
             f"{self.waiting} waiting on children, {self.paused} paused"
         )
+        if self.scheduling_failing:
+            line += f"; the scheduling algorithm failed in the last {self.scheduling_failing} pass(es)"
         return line
 
     def time_advice(self) -> str | None:
@@ -319,6 +329,10 @@ class WorkCensus:
         base = f"workspace is not idle after {seconds:.0f}s"
         advice = self.mismatch_advice()
         parts = [advice] if advice is not None else []
+        if self.scheduling_failing:
+            parts.append(
+                f"the scheduling algorithm is failing ({self.scheduling_failing} consecutive passes): see the log"
+            )
         if self.exchange_pending:
             parts.append(f"exchange work pending: {self.exchange_inbox} inbox entries, {self.exchange_returns} returns")
         if advice is None and (self.actionable or not self.exchange_pending):
@@ -360,6 +374,11 @@ class RunningAttempt:
     :param placement: The nodes and slots the attempt was given, or ``None`` without a node inventory.
     :param launches: The confined launches of the attempt, or ``None``.
     :param cancel: The ``cancel`` request stopping the attempt, which then commits as cancelled.
+    :param doc: The job's ``state.json`` as written at launch.
+    :param started_at: The epoch second of the launch.
+    :param deadline: The epoch second the runner was told to end by, or ``None``.
+    :param stop_warning: The epoch second the runner was told to start stopping, or ``None``.
+    :param launch: The rendered parallel-launch prefix, or ``None``.
     """
 
     owned: OwnedJob
@@ -376,6 +395,11 @@ class RunningAttempt:
     placement: Placement | None = None
     launches: AttemptLaunches | None = None
     cancel: _requests.Request | None = None
+    doc: StateDoc | None = None
+    started_at: float = 0.0
+    deadline: int | None = None
+    stop_warning: int | None = None
+    launch: tuple[str, ...] | None = None
 
     def __repr__(self) -> str:
         return f"RunningAttempt(attempt_id={self.attempt_id!r}, pid={self.process.pid})"
@@ -497,11 +521,17 @@ class TaskManager:
     :param deadline_margin: Stop claiming work this many seconds before *end_time*.
     :param allocation: The probed allocation this manager runs inside, or ``None``; recorded in ``owner.json``.
     :param setting_overrides: Pinned ``manager.confine``, ``manager.confine.block_mpi_spawn``,
-        ``manager.launch_template``, ``manager.launch_mpi``, ``manager.bind_cpus`` and ``confine.*`` settings
-        that win over the workspace settings for this manager's lifetime.
+        ``manager.launch_template``, ``manager.launch_mpi``, ``manager.bind_cpus``, ``confine.*``,
+        ``manager.scheduling`` and ``manager.scheduling.*`` settings that win over the workspace settings for this
+        manager's lifetime.
     :param launch_id: The launch id its launcher gave this manager (``HTTK_LAUNCH_ID``), recorded in
         ``owner.json``, or ``None`` when no launcher started it.
-    :raises ValueError: If a manager limit, a pinned setting or the effective confinement settings are invalid.
+    :param scheduling: The scheduling algorithm deciding which ready jobs to start: an instance, used as is; a
+        built-in or registered algorithm name; or ``None`` for the effective setting ``manager.scheduling``
+        (default ``greedy``). A named algorithm takes its options from the effective settings
+        ``manager.scheduling.<name>.<option>``. Its ``attach`` runs once the owner is registered.
+    :raises ValueError: If a manager limit, a pinned setting, the effective confinement settings or the scheduling
+        algorithm are invalid.
     :raises httk.workflow.errors.ConfinementUnavailableError: If the effective ``manager.confine`` is ``bwrap``
         and Bubblewrap cannot build the attempt sandbox here, or the workspace has the exchange extension and
         attempts are not confined.
@@ -531,6 +561,7 @@ class TaskManager:
         allocation: Allocation | None = None,
         setting_overrides: Mapping[str, str] | None = None,
         launch_id: str | None = None,
+        scheduling: SchedulingAlgorithm | str | None = None,
     ) -> None:
         if maximum_workers < 1:
             raise ValueError("maximum_workers must be positive")
@@ -557,12 +588,18 @@ class TaskManager:
             if not isinstance(key, str) or not _confine.is_override_key(key) or not isinstance(value, str):
                 raise ValueError(
                     "a pinned setting must be manager.confine, manager.confine.block_mpi_spawn, "
-                    "manager.launch_template, manager.launch_mpi, manager.bind_cpus or confine.* "
-                    f"with a string value: {key!r}"
+                    "manager.launch_template, manager.launch_mpi, manager.bind_cpus, confine.*, "
+                    f"manager.scheduling or manager.scheduling.* with a string value: {key!r}"
                 )
         self.workspace = workspace
         #: Pinned settings that win over the workspace settings for this manager's lifetime.
         self.setting_overrides: dict[str, str] = overrides
+        # Resolved once, before the owner registers: an unknown algorithm refuses the start without a trace.
+        resolved = resolve_scheduling(scheduling, self._effective_settings())
+        #: The scheduling algorithm's name and options, frozen for this manager's lifetime.
+        self.scheduling_name: str = resolved[0]
+        self.scheduling_options: Mapping[str, str] = resolved[1]
+        self._scheduling = resolved[2]
         # The functional Bubblewrap probe per probed sandbox, and the confinement settings last validated.
         self._bwrap_probes: dict[tuple[Path, bool, tuple[str, ...]], tuple[bool | str, float]] = {}
         self._confine_checked: tuple[tuple[tuple[str, str], ...], _confine.ConfineSettings | str] | None = None
@@ -644,22 +681,25 @@ class TaskManager:
                 # When the allocation ends and when this manager stops claiming, whatever the allocation says.
                 "end_time": self.end_time,
                 "drain_start": self.drain_start,
+                "scheduling": self.scheduling_name,
             },
             launch_id=launch_id,
         )
         #: This manager's owner id.
         self.manager_id = self.owner.owner_id
+        self._scheduling_interface = ManagerSchedulingInterface(self, self._scheduling)
         if on_attached is not None:
             on_attached(self.manager_id)
         _LOGGER.info(
-            "manager %s attached to workspace %s as %s pools=%s capabilities=%s workers=%d",
+            "manager %s attached to workspace %s as %s pools=%s capabilities=%s workers=%d scheduling=%s",
             self.manager_id,
             workspace.workspace_id,
             self.hostname,
             ",".join(sorted(self.pools)) or "-",
             ",".join(sorted(self.capabilities)) or "-",
             self.maximum_workers,
-            extra=self._event("manager_started", workspace=str(workspace.root)),
+            self.scheduling_name,
+            extra=self._event("manager_started", workspace=str(workspace.root), scheduling=self.scheduling_name),
         )
         if self.drain_start is not None and self.drain_start <= time.time():
             _LOGGER.warning(
@@ -677,6 +717,16 @@ class TaskManager:
             or any(pool.startswith(EXCHANGE_POOL_PREFIX) for pool in self.pools)
         ):
             self._exchange = ExchangeService(workspace, self.owner, pools=None if self.accept_any_pool else self.pools)
+        # Last, so the algorithm attaches to a complete manager (and its log handler exists); refusing closes the owner.
+        try:
+            self._scheduling.attach(self._scheduling_interface)
+        except BaseException:
+            self._closed = True
+            try:
+                self.owner.close()
+            except WorkflowError as exc:
+                _LOGGER.warning("owner %s keeps its record for recovery: %s", self.manager_id, exc)
+            raise
 
     def __repr__(self) -> str:
         return f"TaskManager(workspace={self.workspace!r}, pools={tuple(sorted(self.pools))!r})"
@@ -718,16 +768,23 @@ class TaskManager:
         self._closed = True
         if self._lost:
             return
-        if self._running:
-            self._signal_running_attempts(signal.SIGTERM)
-            self._wait_running(self.cancel_grace_seconds)
-            self._signal_running_attempts(signal.SIGKILL)
-            self._wait_running(5.0)
-            self._supervise()
         try:
-            self.owner.close()
-        except WorkflowError as exc:
-            _LOGGER.warning("owner %s keeps its record for recovery: %s", self.manager_id, exc)
+            if self._running:
+                self._signal_running_attempts(signal.SIGTERM)
+                self._wait_running(self.cancel_grace_seconds)
+                self._signal_running_attempts(signal.SIGKILL)
+                self._wait_running(5.0)
+                self._supervise()
+        finally:
+            try:
+                self._scheduling.detach(self._scheduling_interface)
+            except Exception as exc:
+                # Advisory: the manager closes either way.
+                _LOGGER.warning("scheduling algorithm %s failed to detach: %s", self.scheduling_name, exc)
+            try:
+                self.owner.close()
+            except WorkflowError as exc:
+                _LOGGER.warning("owner %s keeps its record for recovery: %s", self.manager_id, exc)
 
     def _wait_running(self, seconds: float) -> None:
         deadline = time.monotonic() + seconds
@@ -799,8 +856,12 @@ class TaskManager:
             changed |= self._requests_pass()
             changed |= self._joins_pass()
             changed |= self._supervise()
-            if serving:
+            if not self._draining:
+                # Also while confinement is unavailable: the algorithm then sees no room, and every start is held.
                 changed |= _manager_scheduling.claim_pass(self)
+            else:
+                # A hold expires with the pass that declared it: a skipped pass declares none.
+                self._scheduling_interface.last_hold = None
             if changed and self._exchange is not None:
                 # A job may just have finished: the next pass looks for finished exchange trees at once.
                 self._exchange.invalidate()
@@ -1489,32 +1550,58 @@ class TaskManager:
             release(self._inventory, placement)
 
     def _claim_and_launch(self, ref: _kernel.JobRef) -> bool:
-        """Claim one ready job, reconcile it and launch its attempt while it is still eligible."""
+        """Claim one ready job, reconcile it and launch its attempt while it is still eligible (``job debug``).
+
+        Returns whether the claim was won (and so the job changed).
+        """
+
+        return self._claim_and_start(ref) != "lost"
+
+    def _claim_and_start(
+        self, ref: _kernel.JobRef, expected: tuple[Mapping[str, int], str] | None = None
+    ) -> StartStatus:
+        """Claim one ready job, reconcile it and launch its attempt while it is still eligible, saying how it ended.
+
+        With *expected* (the requirement and ``job.json`` digest an explicit binding or launch options were decided
+        for), an owned job whose effective requirement or digest differs is released untouched (``stale``).
+        """
 
         try:
             owned = _kernel.claim(self.workspace, self.owner, ref)
             if owned is None:
-                return False
+                return "lost"
             owned.append_log("claimed", **{"from": ref.state, "to": _kernel.OWNED})
             reconciled = self._reconcile_guarded(owned)
             if reconciled is None:
-                return True
+                return "consumed"
             job, doc = reconciled
             requirement, blocker = _manager_scheduling.assess(self, job, doc)
-            if requirement is None or not _manager_scheduling.fits_now(self, requirement):
-                _LOGGER.debug("returning %s: no longer eligible here (%s)", owned.job_key, blocker)
+            status: StartStatus | None = (
+                "ineligible"
+                if requirement is None
+                else "stale"
+                if expected is not None and (requirement != dict(expected[0]) or job.digest != expected[1])
+                else "no_room"
+                if not _manager_scheduling.fits_now(self, requirement)
+                else None
+            )
+            if status is not None:
+                _LOGGER.debug("returning %s: no longer eligible here (%s)", owned.job_key, blocker or status)
                 self._release(owned, doc, Release(owned.from_state, owned.from_priority))
-                return True
-            self._launch(owned, job, doc, requirement)
+                return status
+            assert requirement is not None
+            return self._launch(owned, job, doc, requirement)
         except _kernel.OwnerLost:
             raise
         except (WorkflowError, OSError) as exc:
             self._report_anomaly(
                 f"claim:{ref.job_key}", f"cannot claim or launch {ref.job_key}: {exc}", {"event": "claim_error"}
             )
-        return True
+        return "consumed"
 
-    def _launch(self, owned: OwnedJob, job: JobDefinition, doc: StateDoc, requirement: Mapping[str, int]) -> None:
+    def _launch(
+        self, owned: OwnedJob, job: JobDefinition, doc: StateDoc, requirement: Mapping[str, int]
+    ) -> StartStatus:
         """Launch the job's next attempt, or return the job when a host condition holds it back."""
 
         self.owner.check_alive()
@@ -1524,18 +1611,20 @@ class TaskManager:
         except _ConfinementBlocked as exc:
             self._report_confinement_blocked(str(exc))
             self._release(owned, doc, Release(owned.from_state, owned.from_priority))
-            return
+            return "held"
         placement = None
         if self._inventory is not None:
             placement = assign(self._inventory, requirement)
             if placement is None:
                 self._release(owned, doc, Release(owned.from_state, owned.from_priority))
-                return
+                return "no_room"
         try:
-            if self._start_attempt(owned, job, doc, requirement, settings, checked, placement):
+            status = self._start_attempt(owned, job, doc, requirement, settings, checked, placement)
+            if status == "started":
                 placement = None
         finally:
             self._release_placement(placement)
+        return status
 
     def _runner_command(self, installed: _store.Installed) -> tuple[list[str], Path | None]:
         """Return an installed workflow's runner argv and its build artifacts directory (``None`` when unbuilt)."""
@@ -1573,9 +1662,9 @@ class TaskManager:
         settings: Mapping[str, Any],
         checked: _Confinement,
         placement: Placement | None,
-    ) -> bool:
+    ) -> Literal["started", "budget_exhausted", "launch_failed"]:
         """The launch sequence of plan §7.7: phase launching, attempt directory, launch record, gated start,
-        phase running, ``begin_attempt``, open gate. Returns whether the attempt runs."""
+        phase running, ``begin_attempt``, open gate. Returns whether the attempt runs, or why not."""
 
         attempt = doc.attempt
         if attempt is None or attempt.get("started_at") is not None:
@@ -1584,7 +1673,7 @@ class TaskManager:
         if (exhausted := attempt_budget_failure(job, doc)) is not None:
             budget = doc.with_failure(failure("budget_exhausted", exhausted))
             self._release(owned, budget, Release("failed", owned.from_priority))
-            return False
+            return "budget_exhausted"
         try:
             # The effective workflow: an operator's set_workflow override wins over job.json's.
             workflow_id, _name = _manager_scheduling.effective_workflow(job, doc)
@@ -1614,7 +1703,7 @@ class TaskManager:
             self._commit(
                 owned, job, doc, failure_intent(job, doc, attempt_id, exc.code, str(exc), priority=owned.from_priority)
             )
-            return False
+            return "launch_failed"
         present = os.path.lexists(owned.path / _store.RUNNER_COPY)
         last = doc.workflow_pin or {}
         if (
@@ -1791,7 +1880,7 @@ class TaskManager:
             self._commit(
                 owned, job, doc, failure_intent(job, doc, attempt_id, code, message, priority=owned.from_priority)
             )
-            return False
+            return "launch_failed"
         finally:
             for descriptor in (stdio_fd, gate_read):
                 if descriptor >= 0:
@@ -1823,6 +1912,11 @@ class TaskManager:
             requirement.get("maxtime"),
             placement=placement,
             launches=None if confinement is None else AttemptLaunches(f"attempts/{attempt_id}", launch_context),
+            doc=doc,
+            started_at=time.time(),
+            deadline=deadline,
+            stop_warning=stop_warning,
+            launch=None if binding is None or "launch" not in binding else tuple(binding["launch"]),
         )
         owned.append_log("launched", attempt_id=attempt_id, activation_id=context["activation_id"], step=step)
         _LOGGER.info(
@@ -1839,7 +1933,7 @@ class TaskManager:
                 **({"confined": True} if confinement is not None else {}),
             ),
         )
-        return True
+        return "started"
 
     def _with_prelude(self, control: Path, workflow_name: str, command: list[str]) -> list[str]:
         """Wrap *command* in a login shell running the workflow's prelude (under ``set -e``), when it has one.
@@ -2194,7 +2288,7 @@ class TaskManager:
                 self.tick()
                 if self._drain_after_tick():
                     return
-                time.sleep(min(poll_interval, 0.25) if self._draining else poll_interval)
+                time.sleep(min(poll_interval, 0.25) if self._draining else self._next_sleep(poll_interval))
         except KeyboardInterrupt:
             _LOGGER.info("interrupted; stopping without a drain", extra=self._event("interrupted"))
         finally:
@@ -2344,7 +2438,7 @@ class TaskManager:
                     continue
                 if changed or self._running:
                     quiet_passes = 0
-                    time.sleep(poll_interval)
+                    time.sleep(self._next_sleep(poll_interval))
                     continue
                 census = self._work_census()
                 quiet_passes = 0 if census.actionable or census.exchange_pending else quiet_passes + 1
@@ -2355,14 +2449,30 @@ class TaskManager:
                 )
                 if quiet_passes >= 2 and (not held or time.monotonic() >= grace_end):
                     return census
-                time.sleep(poll_interval)
+                time.sleep(self._next_sleep(poll_interval))
         finally:
             if previous is not None:
                 signal.signal(signal.SIGTERM, previous)
             self._draining = False
 
+    def _next_sleep(self, poll_interval: float) -> float:
+        """Return the wait before the next pass: *poll_interval*, shortened by the algorithm's wakeup request."""
+
+        wakeup, self._scheduling_interface.wakeup = self._scheduling_interface.wakeup, None
+        return poll_interval if wakeup is None else min(poll_interval, wakeup)
+
     def _work_census(self) -> WorkCensus:
         census = _manager_scheduling.work_census(self)
+        interface = self._scheduling_interface
+        census = dataclasses.replace(census, scheduling_failing=interface.failures)
+        if interface.last_hold is not None and not self._running and census.ready_claimable:
+            # Withheld by the algorithm while nothing runs: not this manager's work until it starts them.
+            census = dataclasses.replace(
+                census,
+                ready_claimable=0,
+                ready_blocked={**census.ready_blocked, "scheduling": {interface.last_hold: census.ready_claimable}},
+                actionable_count=census.actionable_count - census.ready_claimable,
+            )
         confined = self._confinement_blocked() is None
         if confined and self._exchange is not None and EXCHANGE_EXTENSION in self.workspace.extensions:
             # Exchange work this manager can progress is its work too; it is served only while attempts may start.

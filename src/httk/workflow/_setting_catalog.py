@@ -49,6 +49,7 @@ def _engine_keys(layer: SettingLayer) -> frozenset[str]:
         "manager.workers",
         "manager.allocation",
         "manager.command",
+        "manager.scheduling",
         "environment.prelude",
         *CONFINE_OVERRIDE_KEYS,
         *_KNOWN_KEYS,
@@ -106,10 +107,34 @@ class SettingStatus:
         return f"recognized by {', '.join(shown)}"
 
 
+def _scheduling_option(key: str) -> tuple[str, str, tuple[str, ...] | None] | None:
+    """Split a ``manager.scheduling.<name>.<option>`` key, with the options *name* declares (``None``: unknown)."""
+
+    # Imported here: it imports the scheduling algorithms, which only these keys need.
+    from ._scheduling_config import SCHEDULING_OPTION_PREFIX, declared_options
+
+    if not key.startswith(SCHEDULING_OPTION_PREFIX):
+        return None
+    name, _dot, option = key.removeprefix(SCHEDULING_OPTION_PREFIX).partition(".")
+    return name, option, declared_options(name)
+
+
+def _scheduling_reader(key: str) -> str | None:
+    from ._scheduling_config import BUILTIN_SCHEDULING
+
+    split = _scheduling_option(key)
+    if split is None or split[2] is None or split[1] not in split[2]:
+        return None
+    return _ENGINE if split[0] in BUILTIN_SCHEDULING else f"scheduling algorithm {split[0]}"
+
+
 def _readers(key: str, layer: SettingLayer, workflows: Mapping[str, tuple[str, ...]]) -> tuple[str, ...]:
     readers: list[str] = []
     if key in _engine_keys(layer) or key.startswith(_ENVIRONMENT_PREFIX):
         readers.append(_ENGINE)
+    if (scheduling := _scheduling_reader(key)) is not None:
+        # Read on both layers: a launcher pins it on the managers it starts.
+        readers.append(scheduling)
     if layer == "launcher":
         return tuple(readers)
     # Imported here: the runner is a workflow module, not something every CLI command needs.
@@ -159,9 +184,28 @@ def classify_setting(
     if layer == "launcher" and kind != "slurm":
         return SettingStatus("undeclared", note="this launcher's own executable may read it")
     readers = _readers(key, layer, workflows)
+    if key == "manager.scheduling" and value is not None:
+        from ._scheduling_config import declared_options
+
+        # The key is read, but a name nothing installed provides stops every manager.
+        if not isinstance(value, str) or declared_options(value) is None:
+            return SettingStatus(
+                "unrecognized",
+                note=f"no scheduling algorithm {value!r} is installed; managers refuse to start while it is set",
+            )
     if readers:
         return SettingStatus("recognized", readers)
     namespace, _dot, rest = key.partition(".")
+    if (split := _scheduling_option(key)) is not None:
+        name, option, declared = split
+        if declared is None:
+            return SettingStatus("unrecognized", note=f"no scheduling algorithm {name!r} is installed")
+        accepted = ", ".join(declared) or "none"
+        return SettingStatus(
+            "unrecognized",
+            note=f"scheduling algorithm {name} declares no option {option!r} (it declares: {accepted}); "
+            f"managers using {name} refuse to start while it is set",
+        )
     if layer == "launcher" and _readers(key, "workspace", _NO_WORKFLOWS):
         return SettingStatus("unrecognized", note="launchers do not read it; set it as a workspace setting")
     if layer == "launcher" or namespace in _ENGINE_NAMESPACES:

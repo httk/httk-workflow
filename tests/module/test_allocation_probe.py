@@ -434,6 +434,7 @@ def _fake_manager(seen: dict[str, object]) -> type:
         manager_id = "manager"
         pools = frozenset({"default"})
         capabilities: frozenset[str] = frozenset()
+        scheduling_name = "greedy"
         allowed_executors = frozenset({"path"})
         drained: str | None = None
 

@@ -115,7 +115,7 @@ _LOGGER = logging.getLogger(__name__)
 #: The state of a job directory below ``jobs/owned/<owner-id>/``.
 OWNED = "owned"
 _OWNER_KINDS = ("manager", "cli", "daemon")
-_ADVERTISED = frozenset({"pools", "capabilities", "prefixes", "resources", "end_time", "drain_start"})
+_ADVERTISED = frozenset({"pools", "capabilities", "prefixes", "resources", "end_time", "drain_start", "scheduling"})
 _OWNER_ID = re.compile(r"[0-9a-f]{32}")
 _TOKEN = re.compile(r"[a-z2-7]{16}")
 _PRIORITY = re.compile(r"p([0-9]{3})")
@@ -612,7 +612,7 @@ def register_owner(
     :param label: A human-readable label, or ``None``.
     :param allocation: The recorded allocation (``RecordedAllocation.as_json()``), or ``None``.
     :param advertised: Any of ``pools``, ``capabilities``, ``prefixes``, ``resources``, ``end_time`` and
-        ``drain_start`` (epoch seconds, or ``None``).
+        ``drain_start`` (epoch seconds, or ``None``), and ``scheduling`` (the scheduling algorithm's name).
     :param execution_scope: The identity of this owner's full execution scope, or ``None`` to identify this process.
     :param launch_id: The launch id the owner's launcher gave it (``HTTK_LAUNCH_ID``), which names its launcher
         output ``logs/launchers/<launch id>.*``, or ``None`` when no launcher started it.

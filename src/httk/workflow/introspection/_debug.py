@@ -205,6 +205,7 @@ def _drive(
     # Imported here: ``manager`` reaches ``introspection`` through ``gc`` and ``_exchange``, a cycle the
     # lazy package root no longer pre-orders.
     from ..manager import TaskManager
+    from ..scheduling_algorithms import GreedyScheduling
 
     meta = "debug" if label is None else f"debug child:{label}"
     job, job_error = read_job(ref)
@@ -226,6 +227,8 @@ def _drive(
         maximum_workers=1,
         heartbeat_interval=0.01,
         join_grace_seconds=timeout + 60.0,
+        # Never a plugin: this manager claims exactly the debugged job itself (it changes its capacity directly).
+        scheduling=GreedyScheduling({}),
     ) as manager:
         while True:
             manager.owner.check_alive()

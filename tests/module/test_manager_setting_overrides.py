@@ -270,6 +270,7 @@ def test_in_process_manager_uses_and_validates_effective_settings(
         manager_id = "manager"
         pools = frozenset({"default"})
         capabilities: frozenset[str] = frozenset()
+        scheduling_name = "greedy"
         allowed_executors = frozenset({"path"})
         drained: str | None = None
 

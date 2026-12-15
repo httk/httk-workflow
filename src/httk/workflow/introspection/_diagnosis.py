@@ -67,6 +67,7 @@ class ManagerRecord:
     :param liveness: ``alive``, ``dead`` or ``unknown``, as the side-effect-free death proof concludes here.
     :param uid: The account owning its owner directory.
     :param end_time: The epoch second its recorded allocation ends, when known.
+    :param scheduling: The scheduling algorithm it recorded, when it recorded one.
     """
 
     manager_id: str
@@ -81,6 +82,7 @@ class ManagerRecord:
     liveness: str = _death.Liveness.UNKNOWN.value
     uid: int | None = None
     end_time: float | None = None
+    scheduling: str | None = None
 
     def ends(self) -> str | None:
         """Describe when this manager's allocation ends, or ``None`` when it recorded no end.
@@ -114,9 +116,11 @@ class ManagerRecord:
             "no heartbeat" if self.heartbeat_age_seconds is None else f"heartbeat {self.heartbeat_age_seconds:.0f}s ago"
         )
         ends = self.ends()
+        scheduling = "" if self.scheduling is None else f", scheduling {self.scheduling}"
         return (
             f"{self.manager_id} on {self.hostname or 'an unrecorded host'} ({self.liveness}; pools {pools}, "
-            f"capabilities {capabilities}, placement {prefixes}, {age}{'' if ends is None else ', ' + ends})"
+            f"capabilities {capabilities}, placement {prefixes}{scheduling}, {age}"
+            f"{'' if ends is None else ', ' + ends})"
         )
 
     def as_mapping(self) -> dict[str, object]:
@@ -137,6 +141,7 @@ class ManagerRecord:
             "heartbeat_at": self.heartbeat_at,
             "heartbeat_age_seconds": self.heartbeat_age_seconds,
             "end_time": self.end_time,
+            "scheduling": self.scheduling,
             "liveness": self.liveness,
             "alive": self.alive(),
         }
@@ -178,6 +183,7 @@ def _manager_record(workspace: Workspace, owner: OwnerRecord) -> ManagerRecord:
     except OSError:
         uid = None
     hostname, pid, started = record.get("hostname"), record.get("pid"), record.get("started_at")
+    scheduling = record.get("scheduling")
     return ManagerRecord(
         manager_id=owner.owner_id,
         hostname=hostname if isinstance(hostname, str) else None,
@@ -192,6 +198,7 @@ def _manager_record(workspace: Workspace, owner: OwnerRecord) -> ManagerRecord:
         uid=uid,
         end_time=_number(record.get("end_time"))
         or (_number(allocation.get("end_time")) if isinstance(allocation, Mapping) else None),
+        scheduling=scheduling if isinstance(scheduling, str) else None,
     )
 
 
