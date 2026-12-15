@@ -63,7 +63,7 @@ class AgingScheduling(SchedulingAlgorithm):
       protected one (no backfill).
 
     Progress guarantee, while protection is permitted: an overdue job this manager sees is protected once
-    every overdue job that has waited longer has started, and a protected job starts once the running attempts
+    every overdue job that has waited longer, and any job protected before it, has started, and a protected job starts once the running attempts
     it needs end (bounded by their deadlines). Otherwise aging alone bounds a job's wait by its priority gap
     times ``interval``. Waiting ages are this manager's estimates: the guarantee does not hold across managers
     or manager restarts.

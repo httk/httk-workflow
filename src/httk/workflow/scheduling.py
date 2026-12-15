@@ -780,6 +780,9 @@ class SchedulingAlgorithm(ABC):
     def attempt_ended(self, interface: SchedulingInterface, attempt: LiveAttempt, ending: AttemptEnding) -> None:
         """Observe the end of an attempt :meth:`attempt_starting` saw, called after its result is committed.
 
+        When the manager closes with the attempt still running, or the commit fails, ``ending.classification``
+        is ``None``.
+
         :param interface: The manager's interface.
         :param attempt: The attempt.
         :param ending: How it ended.

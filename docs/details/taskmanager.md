@@ -686,6 +686,10 @@ httk workspace set -w WORKSPACE \
   manager.launch_template='mpirun -np {procs} --hostfile {nodefile}'
 ```
 
+A word that is exactly `{launch_arguments}` becomes the launch arguments a
+[scheduling algorithm](#scheduling-algorithms) chose for the attempt (zero or
+more words); without that word they are appended to the prefix, and inside a
+longer word the placeholder is refused.
 A template naming any other placeholder fails the attempt's preparation with
 `protocol_error`. Outside Slurm and without a template there is no launch
 prefix.
@@ -759,7 +763,8 @@ never opened by scheduling, so a tick grows with the work in flight, not with
 accumulated history.
 
 Within a window, eligible jobs are claimed in priority order (`p000` first) up
-to the free worker slots. Priority is therefore best-within-window, not
+to the free worker slots (with the default
+[scheduling algorithm](#scheduling-algorithms)). Priority is therefore best-within-window, not
 exact-global: the price of bounded discovery. Eligibility is checked from
 `job.json` and `state.json` before claiming, in this order: pool, capabilities,
 the workflow and its calls installed and built, the installed `requires`, the
@@ -768,6 +773,108 @@ resources, and `mintime` against the drain point. A job that fails a check stays
 
 A claim is one atomic rename of the job directory into `jobs/owned/<owner-id>/`.
 Of two managers that try, exactly one wins; the other moves on.
+
+### Scheduling algorithms
+
+Which eligible jobs of the window start is decided by the manager's
+*scheduling algorithm*. The manager runs it once per tick while it is not
+draining, after supervising its running attempts. The algorithm sees the
+window's eligible jobs, the running attempts and the free resources, and
+starts jobs; an algorithm may also stop, suspend and resume running attempts,
+change the priority of ready jobs, and steer launches (CPUs, a wrapper
+command, launch arguments). The manager itself still enforces its worker
+slots, resources, drain point and job ownership, whatever the algorithm asks.
+Two algorithms ship with *httk-workflow*; installed packages can add others
+(see {doc}`scheduling_algorithm_authoring`).
+
+`greedy`, the default, is the behaviour described above: the jobs of the
+window that fit the free resources are chosen first, then started in priority
+order while a worker slot is free and neither `procs` nor `mem` is exhausted.
+A large job can therefore wait for ever behind a stream of smaller jobs that
+keep taking the resources it needs.
+
+`aging` is greedy on aged priorities, and serves jobs that waited too long
+first come, first served:
+
+- A job's effective priority is its priority minus one per full `interval` it
+  has waited (lower runs first); jobs are ranked by effective priority, then
+  by how long they waited.
+- A job that has waited at least `reserve_after` is *overdue*. The overdue job
+  that has waited longest is protected: when it fits it starts before any
+  other job, and when it does not fit no other job starts until it fits.
+- An overdue job that does not fit is protected only when the capacity it waits
+  for is bound to return: every running attempt has a deadline (a `maxtime`,
+  or the manager's drain point) and, with a drain point, the job's `mintime`
+  fits between the last of those deadlines and the drain point. Otherwise it
+  is not protected (the manager log says so once) and the next overdue job is
+  considered.
+- It stops no attempt, changes no priority durably and starts no job around a
+  protected one (no backfill).
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `interval` | `10:00` (10 minutes) | The waiting time worth one priority step; positive. |
+| `reserve_after` | `1:00:00` (1 hour) | The waiting time after which a job is overdue; may be `0`. |
+
+Both are Slurm `--time` durations (`M`, `M:S`, `H:M:S`, `D-H`, `D-H:M` or
+`D-H:M:S`; a bare number counts minutes). While protection is
+permitted, an overdue job is protected once every overdue job that has waited
+longer, and any job protected before it, has started, and then starts once the running attempts it needs end,
+which their deadlines bound; otherwise aging alone bounds its wait by its
+priority gap times `interval`. Waiting times are the manager's own estimates:
+from when it first saw the job `ready` (the job directory's change time at that
+moment), kept across claims and releases by other managers, restarted after
+an attempt of the job ran, and forgotten when the manager has not seen the job
+for two full passes over `ready`. A restarted manager estimates afresh, and no
+guarantee holds across managers.
+
+Select the algorithm with the workspace setting `manager.scheduling` and its
+options with `manager.scheduling.<name>.<option>`, or for one invocation with
+`httk run`:
+
+```console
+httk workspace set -w WORKSPACE manager.scheduling=aging
+httk workspace set -w WORKSPACE manager.scheduling.aging.reserve_after=4:00:00
+httk run --workspace WORKSPACE --scheduling aging \
+  --scheduling-option interval=30:00 --scheduling-option reserve_after=2:00:00
+```
+
+`--scheduling NAME` is given once, and every `--scheduling-option OPTION=VALUE`
+follows it. Both become pinned settings of the managers started, which win
+over the workspace settings; a launcher that pins `manager.scheduling` or its
+options (see [pinned settings](launchers.md#pinned-settings)) wins over both.
+Only the selected algorithm's options are read; those of other algorithms are
+ignored. A manager resolves its algorithm and options once, when it starts,
+and keeps them for its lifetime. The options are application settings like any
+other, so attempts see them: never put secrets in them. Starts through a
+`mount-daemon` remote and with `--campaign` refuse both flags; their managers
+use the workspace setting or their launcher's pins. `httk job debug` always
+uses `greedy`.
+
+The startup line names the algorithm (`scheduling=aging`), as do the manager's
+`manager_started` log event, its owner record (`owner.json` member
+`scheduling`) and the manager descriptions of `httk job why`.
+
+A manager refuses to start when its algorithm is unknown, an option is not one
+the algorithm declares or its value is malformed, or the algorithm cannot be
+imported, constructed or attached. For an unknown name the error lists the
+known algorithms; for an undeclared option, the options the algorithm declares.
+`httk workspace show` and `httk launcher show` mark such settings
+*unrecognized*. An algorithm that raises during a pass does not stop the
+manager: the error is logged (event `scheduling_failed`; repeats of the same
+kind of error at most once a minute, with a count), whatever the pass already did
+stands, and the next tick tries again. The idle summary and the idle-timeout
+message say how many consecutive passes failed, and after 3 consecutive
+failures the manager resumes the attempts the algorithm suspended, where their
+resources allow. Jobs an algorithm declares it withholds while nothing runs
+are reported in the idle summary as *held by the scheduling algorithm*.
+
+An attempt an algorithm stops ends like a drained one: without a published
+outcome it fails with `owner_lost`, unclean, with the message
+`the scheduling algorithm NAME stopped the attempt: REASON`, and it is retried
+only if `retry_policy.retry_on` lists `owner_lost`. Suspensions and resumptions
+appear in the job's `logs/runlog.jsonl` as `attempt_suspended` and
+`attempt_resumed`. Neither built-in algorithm stops or suspends anything.
 
 ### Restricting a manager to placement prefixes
 

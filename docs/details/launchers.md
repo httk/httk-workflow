@@ -74,10 +74,12 @@ $ httk run --count 4 --workspace default
 | `manager.workers` | Default number of workers per manager; `--workers N` overrides it. |
 | `manager.command` | The manager interpreter/command used after `environment.prelude`; without a prelude, the launching Python interpreter is used (for a daemon submission, the daemon configuration's `python`). |
 | `manager.allocation` | The `--allocation` probe a launcher passes its managers: `auto`, `none`, `slurm`, `host` or `exec:PATH`; the Slurm launcher's default is `slurm`. |
-| `manager.launch_template` | Argv template for the attempt launch prefix; placeholders `{procs}` `{nodes}` `{hosts}` `{nodefile}` `{gpus}` `{mem}` `{cpus_per_proc}`. |
+| `manager.launch_template` | Argv template for the attempt launch prefix; placeholders `{procs}` `{nodes}` `{hosts}` `{nodefile}` `{gpus}` `{mem}` `{cpus_per_proc}`, and `{launch_arguments}` as a whole word, which expands to the launch arguments the scheduling algorithm chose (zero or more words; without it they are appended). |
 | `manager.launch_mpi` | Slurm MPI plugin appended as `--mpi=<name>` to the built-in Slurm launch step (for example `pmi2` for Intel MPI); ignored when `manager.launch_template` is set. |
 | `manager.confine.block_mpi_spawn` | Under `manager.confine=bwrap`: `on` (default) relays confined ranks' Slurm PMI-1 and refuses `MPI_Comm_spawn`, `auto` does so only when Slurm sets `PMI_FD`, `off` passes Slurm's PMI through; see [PMI-2 launches](workspace_daemon.md#pmi-2-launches-intel-mpi). |
 | `manager.bind_cpus` | `true`, `1` or `yes` pins locally executed attempts to the CPUs of their processor slots; off by default. |
+| `manager.scheduling` | The managers' scheduling algorithm: `greedy` (default), `aging`, or an installed one; see [scheduling algorithms](taskmanager.md#scheduling-algorithms). |
+| `manager.scheduling.<name>.<option>` | An option of scheduling algorithm `<name>`, such as `manager.scheduling.aging.interval`; an option the algorithm does not declare refuses its managers' start. |
 | `manager.confine`, `confine.*` | Attempt confinement; see [Confinement](#confinement). |
 | `slurm.account` | Slurm account directive. |
 | `slurm.partition` | Slurm partition directive. |
@@ -250,15 +252,19 @@ reason until it is available again.
 ### Pinned settings
 
 A `slurm` launcher pins its own values of `manager.confine`,
-`manager.launch_template`, `manager.launch_mpi`, `manager.confine.block_mpi_spawn`, `manager.bind_cpus` and every
-`confine.*` key on each manager it starts: they are passed as `--setting KEY=VALUE`, appended after any
+`manager.launch_template`, `manager.launch_mpi`, `manager.confine.block_mpi_spawn`, `manager.bind_cpus`,
+`manager.scheduling`, every `manager.scheduling.*` option and every `confine.*` key on each manager it starts: they are passed as `--setting KEY=VALUE`, appended after any
 `--setting` given on the command line, and the last occurrence of a key wins.
 Pinned values override the workspace setting of the same key and stay fixed
 for the manager's lifetime. Every other workspace setting, and any of these
-keys the launcher does not set, is read live at each claim. The process
+keys the launcher does not set, is read live at each claim, except
+`manager.scheduling` and its options, which a manager reads once when it
+starts. The process
 launcher has no bundle and pins nothing; set the keys as workspace settings,
 or pass `--setting` to `httk run` yourself (the
-option is not shown in `--help` and accepts only these keys). Job parameters
+option is not shown in `--help` and accepts only these keys); `httk run
+--scheduling` and `--scheduling-option` pin the scheduling keys too, and a
+`--setting` or launcher pin of the same key wins over them. Job parameters
 and declared job environment never reach these keys.
 
 ```console

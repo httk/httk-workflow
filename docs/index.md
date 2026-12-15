@@ -103,6 +103,7 @@ details/taskmanager
 details/workflow_cli
 details/launchers
 details/launcher_authoring
+details/scheduling_algorithm_authoring
 details/remotes
 details/adapter_authoring
 details/workspace_daemon

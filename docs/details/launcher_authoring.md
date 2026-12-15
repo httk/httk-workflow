@@ -156,9 +156,10 @@ copied into the bundle. The settings fall into four groups:
 - `manager.workers` and `manager.allocation`, which belong to the manager
   command;
 - the manager's pinned settings `manager.confine`, `manager.launch_template`,
-  `manager.launch_mpi`, `manager.confine.block_mpi_spawn`, `manager.bind_cpus`
-  and `confine.*`, which the manager itself reads (see
-  [confinement](launchers.md#confinement));
+  `manager.launch_mpi`, `manager.confine.block_mpi_spawn`, `manager.bind_cpus`,
+  `confine.*`, `manager.scheduling` and `manager.scheduling.*`, which the
+  manager itself reads (see [confinement](launchers.md#confinement) and
+  [scheduling algorithms](taskmanager.md#scheduling-algorithms));
 - `environment.prelude`, shell setup such as module loads.
 
 The manager reads its own settings from the workspace at each claim, so a

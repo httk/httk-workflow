@@ -1468,14 +1468,22 @@ through the workspace daemon's exchange.
 
 | Command | What it does | Notable options |
 | --- | --- | --- |
-| `run` | run managers through the workspace launcher until the workspace is idle, or keep serving with `--keep-running`; `--campaign` starts a manager per campaign partition (see [Campaigns](#campaigns)) | `--workspace`, `--campaign`, `--partition`, `--workers`, `--worker-resource`, `--allocation`, `--count`, `--pool`, `--capability`, `--placement`, `--keep-running`, `--idle-timeout`, `--idle-grace`, `--time-limit`, `--deadline-margin`, `--drain-timeout`, `--join-grace-seconds`, `--gc-interval`, `--heartbeat-interval` (default 30 s), `--poll-interval` (default 1 s), `--inline`, `--launcher`, `--detach`, `--log-level`, `--log-file`, `--json-logs`, `--adapter-timeout` |
+| `run` | run managers through the workspace launcher until the workspace is idle, or keep serving with `--keep-running`; `--campaign` starts a manager per campaign partition (see [Campaigns](#campaigns)) | `--workspace`, `--campaign`, `--partition`, `--workers`, `--worker-resource`, `--allocation`, `--count`, `--pool`, `--capability`, `--placement`, `--scheduling`, `--scheduling-option`, `--keep-running`, `--idle-timeout`, `--idle-grace`, `--time-limit`, `--deadline-margin`, `--drain-timeout`, `--join-grace-seconds`, `--gc-interval`, `--heartbeat-interval` (default 30 s), `--poll-interval` (default 1 s), `--inline`, `--launcher`, `--detach`, `--log-level`, `--log-file`, `--json-logs`, `--adapter-timeout` |
 
 It follows the binding: a local workspace uses its `manager.launch` setting
 (the built-in `process` launcher by default), and a remote workspace invokes the
 same command on its owner. It also takes `--setting KEY=VALUE` (repeatable, not
 shown in `--help`), which pins `manager.confine`, `manager.launch_template`,
-`manager.launch_mpi`, `manager.confine.block_mpi_spawn`, `manager.bind_cpus` or
-a `confine.*` key on the managers for their lifetime; any other key is refused.
+`manager.launch_mpi`, `manager.confine.block_mpi_spawn`, `manager.bind_cpus`,
+`manager.scheduling`, a `manager.scheduling.*` option or a `confine.*` key on
+the managers for their lifetime; any other key is refused.
+
+`--scheduling NAME` selects the managers' scheduling algorithm (`greedy`, the
+default, `aging`, or an installed one), and `--scheduling-option OPTION=VALUE`
+(repeatable, after `--scheduling`) sets one of its options; they pin
+`manager.scheduling` and `manager.scheduling.NAME.OPTION`, so a `--setting` or
+launcher pin of the same key wins. A mount-daemon remote and `--campaign`
+refuse them. See [scheduling algorithms](taskmanager.md#scheduling-algorithms).
 
 The workspace settings `manager.launch`, `manager.count`, `manager.workers`, and
 `manager.command` supply the defaults of `--launcher`, `--count` (managers at

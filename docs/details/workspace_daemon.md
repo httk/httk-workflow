@@ -290,7 +290,7 @@ Every start of the daemon (`check` and `run`) reads the listed bundles again
 and freezes their settings, with the digest of their `launcher.json`, into the
 runtime snapshot it serves. The broker submits through the installed *httk*
 and never runs a bundle's `launcher` executable. Each frozen launcher setting `manager.confine`,
-`manager.launch_template`, `manager.launch_mpi`, `manager.bind_cpus`, `manager.confine.block_mpi_spawn` and `confine.*` is pinned on the
+`manager.launch_template`, `manager.launch_mpi`, `manager.bind_cpus`, `manager.confine.block_mpi_spawn`, `confine.*`, `manager.scheduling` and `manager.scheduling.*` is pinned on the
 managers it starts and cannot be changed by workspace settings; every other
 workspace setting still applies live inside the manager, as for any manager.
 
