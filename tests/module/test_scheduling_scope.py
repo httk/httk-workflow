@@ -162,6 +162,10 @@ def test_rebind_swaps_cpu_slots_in_the_inventory(tmp_path: Path, strays: list[in
         both = frozenset({first, second})
         error = _pass(manager, algorithm, lambda interface: _raising(lambda: interface.rebind(attempt, both)))
         assert isinstance(error, ValueError) and "a union of 1 whole CPU slots" in str(error)
+        # Two usable slots for a one-slot share: refused, and the inventory is unchanged.
+        assert [view.free_cpu_slots for view in interface.nodes()] == [(str(second),)]
+        (unmoved,) = interface.running()
+        assert unmoved.binding is not None and unmoved.binding.nodes[0].cpu_slots == (str(first),)
         result = _pass(manager, algorithm, lambda interface: interface.rebind(attempt, frozenset({second})))
         assert result.status == "applied" and _affinity(attempt.pid) == {frozenset({second})}
         assert [view.free_cpu_slots for view in interface.nodes()] == [(str(first),)]

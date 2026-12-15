@@ -12,6 +12,7 @@ considered; entries that vanish or cannot be read are skipped.
 import errno
 import os
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 _PROC = Path("/proc")
@@ -155,3 +156,48 @@ def set_affinity(
         if time.monotonic() > deadline:
             break
     return applied, tuple(failed), False
+
+
+#: The ``/proc`` states of a process that runs no code: stopped, traced, zombie or dead.
+_INERT = frozenset({"T", "t", "Z", "X"})
+
+
+def signal_pids(pids: Iterable[int], signal_number: int) -> None:
+    """Send one signal to each process; one that is gone or cannot be signalled is skipped.
+
+    :param pids: The processes.
+    :param signal_number: The signal.
+    """
+
+    for pid in pids:
+        try:
+            os.kill(pid, signal_number)
+        except OSError:
+            continue
+
+
+def awake(pids: Iterable[int]) -> tuple[int, ...]:
+    """Return the processes that still exist and are not stopped (``/proc`` state other than ``T``/``t``).
+
+    :param pids: The processes.
+    :return: Those that run.
+    """
+
+    return tuple(pid for pid in pids if (stat := _stat(pid)) is not None and stat[0] not in _INERT)
+
+
+def stopped(pids: Iterable[int], seconds: float) -> bool:
+    """Wait until every process is stopped or gone.
+
+    :param pids: The processes.
+    :param seconds: How long to wait at most.
+    :return: Whether they all were within *seconds*.
+    """
+
+    pending = tuple(pids)
+    deadline = time.monotonic() + seconds
+    while pending := awake(pending):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True

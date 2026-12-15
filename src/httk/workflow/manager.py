@@ -55,6 +55,7 @@ from ._allocation import (
 )
 from ._attempt_env import attempt_context, runner_environment
 from ._attempt_process import start_gated, write_marker
+from ._attempt_scope import awake, scope_pids, set_affinity, signal_pids, stopped
 from ._bundles import EXCHANGE_POOL_PREFIX
 from ._durations import format_duration
 from ._embedded import embedded_digest, embedded_problem
@@ -71,8 +72,10 @@ from ._manager_binding import (
     nodefile_lines,
     on_host,
     release,
+    release_processors,
     render_launch,
     reserve_exact,
+    reserve_processors,
     validate_placement,
 )
 from ._manager_commit import (
@@ -89,8 +92,9 @@ from ._manager_commit import (
 from ._manager_launches import AttemptLaunches, LaunchContext
 from ._sandbox import BWRAP_USERNS_BLOCK, PreparedSandbox
 from ._scheduling_config import resolve_scheduling
-from ._scheduling_interface import ManagerSchedulingInterface, Steering, confined_environment_problem
+from ._scheduling_interface import ManagerSchedulingInterface, Steering, _marker, confined_environment_problem
 from ._state import StateDoc, salvage_state
+from ._suspension_guard import Recorded, identify, matching, record_bytes, record_path, signal_recorded
 from ._util import json_bytes, utc_now
 from .codes import code_environment
 from .compat import runner_path
@@ -120,6 +124,12 @@ _DRAIN_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 DEFAULT_DISCOVERY_BUDGET = 4096
 #: How long a stopped attempt has to exit after ``SIGTERM`` before its process group is killed.
 DEFAULT_CANCEL_GRACE_SECONDS = 10.0
+#: How long a suspension waits for every process of the attempt's scope to stop, in seconds.
+_SUSPEND_SECONDS = 1.0
+#: After this many consecutive failed scheduling passes the manager resumes the suspended attempts it can.
+SUSPENSION_WATCHDOG_FAILURES = 3
+#: A suspended attempt's whole execution scope is rescanned every this many ticks (its recorded processes on each).
+_RESCAN_EVERY = 10
 #: How long a failed Bubblewrap probe stands before the manager probes again.
 CONFINE_REPROBE_SECONDS = 60.0
 #: At most this many foreign owners are probed per tick (plan §7.7).
@@ -395,6 +405,10 @@ class RunningAttempt:
     :param preempted: Why the scheduling algorithm stopped the attempt, or ``None``.
     :param starting: Whether the attempt is still being started (its gate has not opened).
     :param announced: Whether the algorithm saw the attempt start and has not yet been told it ended.
+    :param suspended: Whether the scheduling algorithm suspended it: its scope is stopped, and it holds no worker
+        slot and, unless its share is a whole node, none of its processor slots.
+    :param stopped: The processes of its scope the suspension stopped, with their start ticks.
+    :param suspension_checks: How many ticks checked the suspended scope (it is rescanned every tenth).
     """
 
     owned: OwnedJob
@@ -419,6 +433,9 @@ class RunningAttempt:
     preempted: str | None = None
     starting: bool = False
     announced: bool = False
+    suspended: bool = False
+    stopped: Recorded = ()
+    suspension_checks: int = 0
 
     def __repr__(self) -> str:
         return f"RunningAttempt(attempt_id={self.attempt_id!r}, pid={self.process.pid})"
@@ -659,6 +676,9 @@ class TaskManager:
         self.gc_interval = gc_interval
         self._next_gc = time.monotonic()
         self._running: dict[str, RunningAttempt] = {}
+        # The suspension guard and the write end of its pipe, from the first suspension on.
+        self._guard: subprocess.Popen[bytes] | None = None
+        self._guard_fd = -1
         self._reported: dict[str, str] = {}
         # The claim pass resumes its window of ready jobs after this cursor.
         self._cursor: str | None = None
@@ -794,12 +814,15 @@ class TaskManager:
             return
         try:
             if self._running:
+                # Suspended attempts are resumed for the stop, or killed when their processors are in use.
                 self._signal_running_attempts(signal.SIGTERM)
                 self._wait_running(self.cancel_grace_seconds)
                 self._signal_running_attempts(signal.SIGKILL)
                 self._wait_running(5.0)
                 self._supervise()
         finally:
+            # Whatever is still recorded (an attempt that could not be reaped) is continued by the guard.
+            self._stop_guard()
             for local in list(self._running.values()):
                 ending = AttemptEnding(True, local.process.poll(), None, True)
                 self._scheduling_interface.attempt_ended(local, ending, quiet=True)
@@ -884,9 +907,12 @@ class TaskManager:
             changed |= self._requests_pass()
             changed |= self._joins_pass()
             changed |= self._supervise()
+            self._check_suspensions()
             if not self._draining:
                 # Also while confinement is unavailable: the algorithm then sees no room, and every start is held.
                 changed |= _manager_scheduling.claim_pass(self)
+                if self._scheduling_interface.failures >= SUSPENSION_WATCHDOG_FAILURES:
+                    self._release_suspensions()
             else:
                 # A hold expires with the pass that declared it: a skipped pass declares none.
                 self._scheduling_interface.last_hold = None
@@ -931,6 +957,8 @@ class TaskManager:
             _manager_launches.signal_all(self, local, signal.SIGKILL, "the owner was declared dead")
             _attempt_process.terminate_process(local.process.pid, signal.SIGKILL)
         self._wait_running(5.0)
+        # Suspension records stay: the guard continues what is left of the suspended scopes, as after a crash.
+        self._stop_guard()
         for local in self._running.values():
             # Best effort: the algorithm hears of every attempt it saw start; nothing it does stops the fail-stop.
             self._scheduling_interface.attempt_ended(
@@ -1455,6 +1483,7 @@ class TaskManager:
         kill_at = time.monotonic() + self.cancel_grace_seconds
         # A stop already under way (maxtime, the scheduling algorithm) keeps its earlier kill deadline.
         local.timeout_kill_at = kill_at if local.timeout_kill_at is None else min(local.timeout_kill_at, kill_at)
+        self._wake_to_stop(local)
         _attempt_process.terminate_process(local.process.pid)
         _manager_launches.stop_all(self, local, "the job is being cancelled")
         _LOGGER.info(
@@ -1471,6 +1500,7 @@ class TaskManager:
 
         local.preempted = reason
         local.timeout_kill_at = time.monotonic() + self.cancel_grace_seconds
+        self._wake_to_stop(local)
         _attempt_process.terminate_process(local.process.pid)
         _manager_launches.stop_all(self, local, "the scheduling algorithm stopped the attempt")
         _LOGGER.info(
@@ -1487,6 +1517,311 @@ class TaskManager:
                 reason=reason,
             ),
         )
+
+    # -- suspension -----------------------------------------------------------------------------------------------------
+
+    def _busy_workers(self) -> int:
+        """Return how many worker slots the local attempts hold: the suspended ones hold none."""
+
+        return sum(not local.suspended for local in self._running.values())
+
+    def _released_share(self, local: RunningAttempt) -> NodeShare | None:
+        """Return the share whose processor slots a suspension of the attempt releases in the inventory, or ``None``
+        (no inventory, or a whole node, which it keeps)."""
+
+        found = None if local.placement is None else self._local_share(local.placement)
+        return None if found is None or found[0].whole else found[0]
+
+    def _held_placement(self, local: RunningAttempt) -> Placement | None:
+        """Return what the attempt holds in the inventory now: its placement, without released processor slots."""
+
+        share = self._released_share(local) if local.suspended else None
+        if share is None or local.placement is None:
+            return local.placement
+        held = dataclasses.replace(share, procs=0, cpu_slots=None if share.cpu_slots is None else ())
+        return Placement((held,), local.placement.gpu_variable)
+
+    def _scope(self, local: RunningAttempt) -> tuple[int, ...]:
+        return scope_pids(local.process.pid, _marker(local))
+
+    def _ensure_guard(self) -> None:
+        """Make sure the suspension guard runs (see :mod:`httk.workflow._suspension_guard`); start or respawn it.
+
+        A guard that died (killed from outside) is reaped and replaced, with a warning: the records it acts on are
+        in the launch directories, so nothing is rewritten. The write end of its pipe is close-on-exec and passed
+        to no attempt: only this process holds it.
+        """
+
+        if self._guard is not None:
+            if self._guard.poll() is None:
+                return
+            _LOGGER.warning(
+                "the suspension guard pid %d exited (status %s); starting a new one",
+                self._guard.pid,
+                self._guard.returncode,
+                extra=self._event("suspension_guard_respawned"),
+            )
+            os.close(self._guard_fd)
+            self._guard, self._guard_fd = None, -1
+        read_fd, write_fd = os.pipe()
+        try:
+            self._guard = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "httk.workflow._suspension_guard",
+                    str(self.owner.path / "launches"),
+                    str(read_fd),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                pass_fds=(read_fd,),
+                start_new_session=True,
+            )
+        except BaseException:
+            os.close(write_fd)
+            raise
+        finally:
+            os.close(read_fd)
+        self._guard_fd = write_fd
+
+    def _stop_guard(self) -> None:
+        """Close the guard's pipe, which makes it continue whatever is still recorded, and reap it."""
+
+        if self._guard_fd >= 0:
+            os.close(self._guard_fd)
+            self._guard_fd = -1
+        if self._guard is not None:
+            try:
+                self._guard.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                _LOGGER.warning("the suspension guard pid %d did not exit; killing it", self._guard.pid)
+                self._guard.kill()
+                self._guard.wait()
+            self._guard = None
+
+    def _write_suspension(self, local: RunningAttempt, recorded: Recorded) -> None:
+        path = record_path(self.owner.path / "launches", local.attempt_id)
+        data = record_bytes(local.attempt_id, local.owned.job_id, recorded)
+        _fs.write_file(_fs.loc(path), data, durable=self.workspace.durable)
+
+    def _remove_suspension(self, local: RunningAttempt) -> None:
+        path = record_path(self.owner.path / "launches", local.attempt_id)
+        _fs.remove_file(_fs.loc(path), durable=self.workspace.durable)
+
+    def _run_log(self, local: RunningAttempt, event: str, **detail: object) -> None:
+        try:
+            local.owned.append_log(event, attempt_id=local.attempt_id, **detail)
+        except _kernel.OwnerLost:
+            raise
+        except (WorkflowError, OSError, ValueError) as exc:
+            _LOGGER.warning(
+                "cannot record %s of attempt %s of %s: %s", event, local.attempt_id, local.owned.job_key, exc
+            )
+
+    def _suspend_attempt(self, local: RunningAttempt) -> str | None:
+        """Stop the attempt's execution scope (verified) and release its worker slot and processors.
+
+        The scope is scanned, its unseen processes recorded and stopped, until a scan finds no process that is not
+        recorded and every recorded one is stopped, all within :data:`_SUSPEND_SECONDS`. The record is written
+        before each stop, so the guard finds every stopped process even when this manager dies in between.
+        Returns why the suspension failed (everything was continued again), or ``None``.
+        """
+
+        self._ensure_guard()
+        recorded: Recorded = ()
+        deadline = time.monotonic() + _SUSPEND_SECONDS
+        problem: str | None = None
+        try:
+            while True:
+                known = {pid for pid, _ in recorded}
+                unseen = [pid for pid in self._scope(local) if pid not in known]
+                if recorded and not unseen:
+                    break
+                if time.monotonic() >= deadline:
+                    problem = f"new processes {', '.join(map(str, unseen))} kept appearing in its scope"
+                    break
+                recorded += identify(unseen)
+                self._write_suspension(local, recorded)
+                signal_pids(unseen, signal.SIGSTOP)
+                pids = [pid for pid, _ in recorded]
+                if not stopped(pids, max(0.0, deadline - time.monotonic())):
+                    running = ", ".join(map(str, awake(pids)))
+                    problem = f"processes {running} of its scope did not stop within {_SUSPEND_SECONDS:g} s"
+                    break
+        except BaseException:
+            # Never leave a process stopped, or recorded, that no suspension accounts for.
+            signal_pids((pid for pid, _ in recorded), signal.SIGCONT)
+            try:
+                self._remove_suspension(local)
+            except (OSError, WorkflowError) as exc:
+                _LOGGER.warning("cannot remove the suspension record of attempt %s: %s", local.attempt_id, exc)
+            raise
+        if problem is not None:
+            signal_pids((pid for pid, _ in recorded), signal.SIGCONT)
+            self._remove_suspension(local)
+            return problem
+        self._ensure_guard()
+        local.suspended, local.stopped, local.suspension_checks = True, recorded, 0
+        if (share := self._released_share(local)) is not None:
+            assert self._inventory is not None
+            release_processors(self._inventory, share)
+        _LOGGER.info(
+            "scheduling algorithm %s suspended attempt %s of %s (%d processes)",
+            self.scheduling_name,
+            local.attempt_id,
+            local.owned.job_key,
+            len(recorded),
+            extra=self._event("attempt_suspended", local.owned, attempt_id=local.attempt_id, pids=len(recorded)),
+        )
+        self._run_log(local, "attempt_suspended")
+        return None
+
+    def _resume_attempt(
+        self, local: RunningAttempt, share: NodeShare | None = None, *, worker: bool = True, stopping: bool = False
+    ) -> str | None:
+        """Reserve a suspended attempt's processor slots again (by identity; *share* names other free ones) and,
+        with *worker*, a worker slot; then continue its scope and remove its record.
+
+        With *stopping* (the attempt is resumed to be stopped, possibly outside a tick) the record's removal and
+        the run-log line are best effort: an owner loss they observe is logged, and found again by the next tick's
+        ownership check or the attempt's commit. Returns why it cannot resume now (nothing changed), or ``None``.
+        """
+
+        if worker and self._busy_workers() >= self.maximum_workers:
+            return "no worker slot is free"
+        held = self._released_share(local)
+        if held is not None:
+            assert self._inventory is not None and local.placement is not None
+            target = held if share is None else share
+            if not reserve_processors(self._inventory, target):
+                return f"its processor slots on {target.host} are taken"
+            if target != held:
+                local.placement = Placement((target,), local.placement.gpu_variable)
+                assert target.cpu_slots is not None
+                set_affinity(
+                    local.process.pid, _marker(local), frozenset().union(*map(parse_cpulist, target.cpu_slots))
+                )
+        elif local.placement is None and "procs" in self.resources:
+            procs = local.resources.get("procs", 0)
+            if procs > self._available_resources()["procs"]:
+                return f"{procs} procs are not free"
+        local.suspended = False
+        self._continue(local)
+        local.stopped = ()
+        detail = {"detail": "resumed to stop it"} if stopping else {}
+        _LOGGER.info(
+            "attempt %s of %s resumed%s",
+            local.attempt_id,
+            local.owned.job_key,
+            " to stop it" if stopping else "",
+            extra=self._event("attempt_resumed", local.owned, attempt_id=local.attempt_id, **detail),
+        )
+        if not stopping:
+            self._remove_suspension(local)
+            self._run_log(local, "attempt_resumed")
+            return None
+        try:
+            self._remove_suspension(local)
+            self._run_log(local, "attempt_resumed", **detail)
+        except (WorkflowError, OSError) as exc:
+            _LOGGER.warning("cannot record the resumption of attempt %s to stop it: %s", local.attempt_id, exc)
+        return None
+
+    def _continue(self, local: RunningAttempt) -> None:
+        """Send ``SIGCONT`` to the attempt's scope now and to the processes its suspension recorded (by identity)."""
+
+        signal_pids(self._scope(local), signal.SIGCONT)
+        signal_recorded(local.stopped)
+
+    def _wake_to_stop(self, local: RunningAttempt) -> None:
+        """Prepare a suspended attempt for a stop (cancel, maxtime, preemption, drain, close).
+
+        When its processor slots are still free it is resumed (without needing a worker slot) and the stop
+        proceeds with the normal ``SIGTERM`` grace. Otherwise they went to another attempt: its scope is killed at
+        once, so it cannot run a ``SIGTERM`` handler.
+        """
+
+        if not local.suspended or self._resume_attempt(local, worker=False, stopping=True) is None:
+            return
+        signal_pids(self._scope(local), signal.SIGKILL)
+        signal_recorded(local.stopped, signal.SIGKILL)
+        _attempt_process.terminate_process(local.process.pid, signal.SIGKILL)
+        _LOGGER.warning(
+            "attempt %s of %s is stopped while suspended and its processor slots are in use: killed without grace",
+            local.attempt_id,
+            local.owned.job_key,
+            extra=self._event("attempt_suspended_killed", local.owned, attempt_id=local.attempt_id),
+        )
+
+    def _check_suspensions(self) -> None:
+        """Keep every suspended scope stopped, once per tick.
+
+        The recorded processes still themselves (by start ticks) are checked each tick; one that ended or whose pid
+        now names another process is dropped from the record. The whole ``/proc`` scope is rescanned only every
+        :data:`_RESCAN_EVERY` checks of an attempt, or when a recorded process was found awake or gone. A recorded
+        process continued from outside (``SIGCONT``, ``scontrol resume``) resumes the attempt when its slots can be
+        reserved, and is stopped again otherwise; a new process found by the rescan is recorded and stopped.
+        """
+
+        suspended = [local for local in self._running.values() if local.suspended and local.process.poll() is None]
+        if suspended:
+            self._ensure_guard()
+        for local in suspended:
+            live = matching(local.stopped)
+            changed = live != local.stopped
+            continued = awake(pid for pid, _ in live)
+            local.suspension_checks += 1
+            new: list[int] = []
+            if changed or continued or local.suspension_checks % _RESCAN_EVERY == 0:
+                known = {pid for pid, _ in live}
+                new = [pid for pid in self._scope(local) if pid not in known]
+            local.stopped = live
+            if continued and self._resume_attempt(local) is None:
+                _LOGGER.warning(
+                    "suspended attempt %s of %s was continued from outside; it runs again",
+                    local.attempt_id,
+                    local.owned.job_key,
+                    extra=self._event("attempt_resumed_externally", local.owned, attempt_id=local.attempt_id),
+                )
+                continue
+            if new or changed:
+                # Only processes the scan just found are identified: a recorded pid is kept by its own ticks.
+                local.stopped = live + identify(new)
+                self._write_suspension(local, local.stopped)
+            new_awake = awake(new)
+            signal_pids([*continued, *new], signal.SIGSTOP)
+            if continued:
+                _LOGGER.warning(
+                    "suspended attempt %s of %s was continued from outside without room to run; stopped again",
+                    local.attempt_id,
+                    local.owned.job_key,
+                    extra=self._event("attempt_suspended_again", local.owned, attempt_id=local.attempt_id),
+                )
+            elif new_awake:
+                _LOGGER.warning(
+                    "a new process of suspended attempt %s of %s was stopped (pids %s)",
+                    local.attempt_id,
+                    local.owned.job_key,
+                    ", ".join(map(str, new_awake)),
+                    extra=self._event("attempt_suspended_new_process", local.owned, attempt_id=local.attempt_id),
+                )
+
+    def _release_suspensions(self) -> None:
+        """Resume every suspended attempt that can be reserved again: the scheduling algorithm keeps failing."""
+
+        for local in list(self._running.values()):
+            if not local.suspended or local.process.poll() is not None or self._resume_attempt(local) is not None:
+                continue
+            _LOGGER.warning(
+                "scheduling algorithm %s failed %d passes in a row: resumed suspended attempt %s of %s",
+                self.scheduling_name,
+                self._scheduling_interface.failures,
+                local.attempt_id,
+                local.owned.job_key,
+                extra=self._event("suspension_released", local.owned, attempt_id=local.attempt_id),
+            )
 
     def _claim_and_return(self, ref: _kernel.JobRef) -> bool:
         """Claim an unowned job, reconcile it (applying its requests) and release it unless that already did."""
@@ -2228,7 +2563,11 @@ class TaskManager:
 
         owned, attempt_id, job = local.owned, local.attempt_id, local.job
         self._running.pop(attempt_id, None)
-        self._release_placement(local.placement)
+        self._release_placement(self._held_placement(local))
+        if local.suspended:
+            # Ended while suspended (killed from outside): what is left of its scope runs on, as after any attempt;
+            # its record goes with its launch directory.
+            self._continue(local)
         _manager_launches.forget(self, local)
         owned.end_attempt(attempt_id)
         try:
@@ -2375,6 +2714,8 @@ class TaskManager:
                 continue
             local.timed_out = True
             local.timeout_kill_at = now + self.cancel_grace_seconds
+            # Wall-clock: a suspended attempt's maxtime counts the time it spent stopped.
+            self._wake_to_stop(local)
             _attempt_process.terminate_process(local.process.pid)
             _manager_launches.stop_all(self, local, "the attempt exceeded its maxtime")
             _LOGGER.warning(
@@ -2592,6 +2933,7 @@ class TaskManager:
 
         signalled = 0
         for local in self._running.values():
+            self._wake_to_stop(local)
             _manager_launches.signal_all(self, local, signal_number, "the manager is stopping")
             exited = local.process.poll() is not None
             # Also after the leader exited: the rest of its group may still be stopping.

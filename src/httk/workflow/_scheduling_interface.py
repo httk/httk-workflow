@@ -1,6 +1,7 @@
 """The :class:`~httk.workflow.scheduling.SchedulingInterface` of one :class:`~httk.workflow.manager.TaskManager`."""
 
 import copy
+import dataclasses
 import logging
 import math
 import os
@@ -12,7 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any
 
 from . import _confine, _kernel, _manager_scheduling
 from ._allocation import bind_cpus_setting, format_cpulist
@@ -65,10 +66,6 @@ _ERROR_REPORT_INTERVAL = 60.0
 
 
 _VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-
-
-def _later(name: str) -> NoReturn:
-    raise NotImplementedError(f"{name} arrives in a later version of httk-workflow")
 
 
 @dataclass(frozen=True)
@@ -527,7 +524,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
         """
 
         manager = self._manager
-        return self._guarded(lambda: max(0, manager.maximum_workers - len(manager._running)))
+        return self._guarded(lambda: max(0, manager.maximum_workers - manager._busy_workers()))
 
     def has_room(self) -> bool:
         """Return whether a start could succeed now: a worker slot is free, neither ``procs`` nor ``mem`` is
@@ -549,12 +546,12 @@ class ManagerSchedulingInterface(SchedulingInterface):
         return self._confinement_held
 
     def suspended_count(self) -> int:
-        """Return how many of the manager's attempts are suspended (none before suspension exists).
+        """Return how many of the manager's attempts are suspended.
 
         :return: The count.
         """
 
-        return 0
+        return self._guarded(lambda: sum(local.suspended for local in self._manager._running.values()))
 
     def nodes(self) -> tuple[NodeView, ...]:
         """Return the nodes of the manager's inventory (empty without one).
@@ -737,8 +734,8 @@ class ManagerSchedulingInterface(SchedulingInterface):
         for local in manager._running.values():
             if local.attempt_id not in released:
                 kept.append(local)
-            elif inventory is not None and local.placement is not None:
-                release(inventory, local.placement)
+            elif inventory is not None and (held := manager._held_placement(local)) is not None:
+                release(inventory, held)
         available = _manager_scheduling.available_resources(manager.resources, kept)
         if inventory is not None:
             available.update({name: value for name, value in inventory.free().items() if name in available})
@@ -779,6 +776,10 @@ class ManagerSchedulingInterface(SchedulingInterface):
 
     def _live(self, local: "RunningAttempt") -> LiveAttempt:
         job, doc = local.job, local.doc
+        reservation = consumable(local.resources)
+        if local.suspended and (local.placement is None or self._manager._released_share(local) is not None):
+            # Released by the suspension; a whole node stays the attempt's.
+            reservation.pop("procs", None)
         return LiveAttempt(
             attempt_id=local.attempt_id,
             job_id=job.id,
@@ -788,7 +789,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
             step=current_step(job, doc),
             definition=job,
             state=doc,
-            reservation=MappingProxyType(consumable(local.resources)),
+            reservation=MappingProxyType(reservation),
             requirement=MappingProxyType(dict(local.resources)),
             binding=None if local.placement is None else resource_binding(local.placement),
             started_at=local.started_at,
@@ -799,7 +800,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
             pid=local.process.pid,
             launch=local.launch,
             confined=local.launches is not None,
-            suspended=False,
+            suspended=local.suspended,
             stopping=_stop_cause(local),
             requeues_if_stopped=_requeues(local),
             phase="starting" if local.starting else "running",
@@ -1007,23 +1008,90 @@ class ManagerSchedulingInterface(SchedulingInterface):
         return PriorityResult("changed", detail=None if view is None else "no longer eligible here: " + " ".join(view))
 
     def suspend(self, attempt: LiveAttempt) -> ControlResult:
-        """Not available yet.
+        """Stop a running attempt's execution scope and release its worker slot and processors.
 
         :param attempt: The attempt.
-        :return: Never.
+        :return: How it ended.
+        :raises httk.workflow.scheduling.SchedulingError: Outside the algorithm's ``schedule``.
         """
 
-        _later("suspend")
+        self._mutating("suspend")
+        attempt_id = attempt.attempt_id
+        return self._guarded(lambda: self._suspend(attempt_id))
+
+    def _suspend(self, attempt_id: str) -> ControlResult:
+        manager = self._manager
+        local = manager._running.get(attempt_id)
+        if local is None or local.process.poll() is not None:
+            return ControlResult("ended")
+        if local.suspended:
+            return ControlResult("already")
+        if (problem := self._unsteerable(local)) is not None:
+            return ControlResult("unsupported", detail=problem)
+        if (cause := _stop_cause(local)) is not None:
+            return ControlResult("failed", detail=f"the attempt is stopping ({cause})")
+        if sum(other.suspended for other in manager._running.values()) >= manager.maximum_workers:
+            return ControlResult("limit", detail=f"at most {manager.maximum_workers} attempts may be suspended")
+        problem = manager._suspend_attempt(local)
+        self._fit_memo.clear()
+        self._what_ifs.clear()
+        return ControlResult("failed", detail=problem) if problem is not None else ControlResult("done")
+
+    def _unsteerable(self, local: "RunningAttempt") -> str | None:
+        # Why the attempt's processes are not all in its execution scope on this host, or None.
+        if local.starting:
+            return "the attempt is starting"
+        if (local.launches is not None and local.launches.context is not None) or local.launch is not None:
+            return "its parallel launches run outside its execution scope"
+        if local.placement is not None and self._manager._local_share(local.placement) is None:
+            return "its binding is not solely on this host"
+        return None
 
     def resume(self, attempt: LiveAttempt, binding: ResourceBinding | None = None) -> ControlResult:
-        """Not available yet.
+        """Resume a suspended attempt on its own processor slots, or on the other free ones *binding* names.
 
         :param attempt: The attempt.
-        :param binding: Other free CPU slots.
-        :return: Never.
+        :param binding: The attempt's binding with other CPU slots on its node, or ``None``.
+        :return: How it ended.
+        :raises ValueError: For a binding that differs from the attempt's in more than the CPU slots of its share,
+            or whose slots are not as many distinct slots of the node as it has processors.
+        :raises httk.workflow.scheduling.SchedulingError: Outside the algorithm's ``schedule``.
         """
 
-        _later("resume")
+        self._mutating("resume")
+        attempt_id = attempt.attempt_id
+        placement = None
+        if binding is not None:
+            # The plugin's argument is converted outside the guard: its errors are the plugin's, never latched.
+            inventory = self._manager._inventory
+            if inventory is None:
+                raise ValueError("resuming on other slots needs a node inventory")
+            placement = _placement_of(inventory, binding)
+        result = self._guarded(lambda: self._resume(attempt_id, placement))
+        if isinstance(result, str):
+            raise ValueError(result)
+        return result
+
+    def _resume(self, attempt_id: str, placement: Placement | None) -> ControlResult | str:
+        # A binding problem is returned, to be raised outside the guard: it is the plugin's argument error.
+        manager = self._manager
+        local = manager._running.get(attempt_id)
+        if local is None or local.process.poll() is not None:
+            return ControlResult("ended")
+        if not local.suspended:
+            return ControlResult("already")
+        share = None
+        if placement is not None:
+            found = _resumed_share(manager, local, placement)
+            if isinstance(found, str):
+                return found
+            share = found
+        problem = manager._resume_attempt(local, share)
+        if problem is not None:
+            return ControlResult("no_room", detail=problem)
+        self._fit_memo.clear()
+        self._what_ifs.clear()
+        return ControlResult("done")
 
     def rebind(self, attempt: LiveAttempt, cpus: frozenset[int]) -> RebindResult:
         """Move a running attempt to other CPUs (legal in a pass and in the hooks).
@@ -1052,6 +1120,8 @@ class ManagerSchedulingInterface(SchedulingInterface):
             return RebindResult("ended")
         if local.starting:
             return RebindResult("unsupported", detail="the attempt is starting: steer it through start()")
+        if local.suspended:
+            return RebindResult("unsupported", detail="the attempt is suspended: resume it on other slots instead")
         if (local.launches is not None and local.launches.context is not None) or local.launch is not None:
             return RebindResult("unsupported", detail="its parallel launches run outside its execution scope")
         if local.placement is not None:
@@ -1070,6 +1140,22 @@ class ManagerSchedulingInterface(SchedulingInterface):
                 self._what_ifs.clear()
         applied, failed, complete = set_affinity(local.process.pid, _marker(local), cpus)
         return RebindResult("applied", applied, failed, complete)
+
+
+def _resumed_share(manager: "TaskManager", local: "RunningAttempt", placement: Placement) -> NodeShare | str:
+    # The share a resume binding names: the attempt's own but for the CPU slots, which must be slots of its node.
+    held = manager._released_share(local)
+    if held is None or held.cpu_slots is None:
+        return "only an attempt whose processors on this host have CPU slot identities can resume on other slots"
+    if len(placement.nodes) != 1 or dataclasses.replace(placement.nodes[0], cpu_slots=held.cpu_slots) != held:
+        return "a resume binding may differ from the attempt's binding only in the cpu_slots of its share"
+    share = placement.nodes[0]
+    slots = share.cpu_slots or ()
+    assert manager._inventory is not None
+    known = next(free.node.cpu_slots for free in manager._inventory.nodes if free.node.host == share.host) or ()
+    if len(slots) != held.procs or len(set(slots)) != len(slots) or not set(slots) <= set(known):
+        return f"{share.host}: cpu_slots must be {held.procs} distinct ones of the node's"
+    return share
 
 
 def _stop_cause(local: "RunningAttempt") -> StopCause | None:

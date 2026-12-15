@@ -331,7 +331,7 @@ class LiveAttempt:
     :param pid: The launcher's pid (its session and process group).
     :param launch: The rendered parallel-launch prefix, or ``None``.
     :param confined: Whether the attempt is confined.
-    :param suspended: Whether it is suspended.
+    :param suspended: Whether it is suspended (see :meth:`SchedulingInterface.suspend`).
     :param stopping: Why the manager stops it, ``exiting`` when its runner already exited, or ``None``.
     :param requeues_if_stopped: Whether a stop would retry the job (``owner_lost`` in its ``retry_on`` and the
         budgets allowing another attempt).
@@ -683,17 +683,45 @@ class SchedulingInterface(ABC):
     def suspend(self, attempt: LiveAttempt) -> ControlResult:
         """Suspend a running attempt, freeing its worker slot and processors.
 
+        Every process of its execution scope (:meth:`pids`) gets ``SIGSTOP``; the suspension is ``done`` once
+        all of them are stopped within 1 s (the scope is scanned once more for processes started meanwhile),
+        otherwise everything is continued again and it is ``failed``. A suspended attempt holds no worker slot
+        and releases its ``procs`` (with a node inventory, the CPU slots of its share; a whole node stays its
+        own) while it keeps its ``mem``, ``gpus`` and other labels. At most ``maximum_workers`` attempts are
+        suspended at once (``limit``). Its ``maxtime`` keeps counting wall-clock time: suspended time counts,
+        and an attempt that reaches it while suspended is stopped. Stopping a suspended attempt (a cancel, its
+        ``maxtime``, :meth:`stop`, a drain or the manager closing) resumes it first when its processor slots
+        are still free, so it gets the normal ``SIGTERM`` grace; when they went to another attempt its scope is
+        killed with ``SIGKILL`` at once, without running a ``SIGTERM`` handler. A suspension record in the
+        manager's launch area and a guard process continue the stopped processes if the manager dies. The
+        Python :class:`~httk.workflow.supervision.ProcessSupervisor` does not count stopped time against its
+        followed files' inactivity timeouts; its total ``timeout`` and the timers of the other SDKs and of the
+        job's own programs are not rebased. A scope continued from outside resumes the attempt when its slots
+        can be reserved and is stopped again otherwise; after 3 consecutive failed :meth:`schedule
+        <SchedulingAlgorithm.schedule>` passes the manager resumes every suspended attempt it can. ``unsupported``
+        for an attempt still starting, with a rendered parallel-launch prefix or confined launches, or not
+        solely on this host; ``failed`` for one being stopped.
+
         :param attempt: The attempt.
         :return: How it ended.
+        :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.
         """
 
     @abstractmethod
     def resume(self, attempt: LiveAttempt, binding: ResourceBinding | None = None) -> ControlResult:
-        """Resume a suspended attempt.
+        """Resume a suspended attempt: reserve its processor slots again (by identity) and a worker slot, then
+        ``SIGCONT`` its scope.
+
+        ``no_room`` when the slots or a worker slot are taken (nothing changes); ``already`` when it is not
+        suspended. With *binding* (the attempt's binding with other CPU slots in the share on its node, which
+        must be free) it resumes there, and its scope's affinity moves to them as :meth:`rebind` moves it.
 
         :param attempt: The attempt.
         :param binding: Other free CPU slots to resume it on, or ``None`` for its own.
         :return: How it ended.
+        :raises ValueError: For a binding that differs from the attempt's in more than those slots, or whose slots
+            are not as many distinct slots of the node as the share has processors.
+        :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.
         """
 
     @abstractmethod

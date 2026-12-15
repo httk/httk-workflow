@@ -59,6 +59,8 @@ DEFAULT_DIAGNOSTIC_LIMIT = 512
 """Diagnostics retained in one report before the middle is dropped."""
 
 _PROCESS_POLL_INTERVAL = 0.05
+#: A follow round this much longer than its sleep means the process was stopped, in seconds.
+_STOPPED_GAP = 1.0
 _JOIN_TIMEOUT = 5.0
 _CHECKER_TIMEOUT = 2.0
 _KILL_WAIT = 5.0
@@ -146,7 +148,8 @@ class FollowSource:
 
     :param path: Locate the file to follow.
     :param name: Identify the source in emitted events.
-    :param inactivity_timeout: Stop when no data arrives for this interval.
+    :param inactivity_timeout: Stop when no data arrives for this interval. Time the supervising process spent
+        stopped (a suspended attempt) restarts the interval instead of counting against it.
     """
 
     path: Path
@@ -696,7 +699,7 @@ class ProcessSupervisor:
             name = spec.name or f"file:{spec.path.name}"
             handle: IO[bytes] | None = None
             identity: tuple[int, int] | None = None
-            last_activity = time.monotonic()
+            last_activity = previous = time.monotonic()
             try:
                 while True:
                     finishing = process_done.is_set()
@@ -723,6 +726,12 @@ class ProcessSupervisor:
                             last_activity = time.monotonic()
                     if finishing:
                         break
+                    now = time.monotonic()
+                    if now - previous >= follow_interval + _STOPPED_GAP:
+                        # A round took far longer than its sleep: this process was stopped (a suspended attempt,
+                        # SIGSTOP then SIGCONT). The time it was stopped is no inactivity of the source.
+                        last_activity = now
+                    previous = now
                     if (
                         spec.inactivity_timeout is not None
                         and time.monotonic() - last_activity >= spec.inactivity_timeout

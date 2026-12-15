@@ -57,6 +57,8 @@ def start_gated(
     :param wrapper: An argv the launcher execs after the gate and before the sandbox, outside it, in the same
         process, session and descriptors; it must exec its arguments. With one, the launcher and the wrapper run
         in ``/`` (the working directory is the job's to write) and a trusted step after the wrapper enters *cwd*.
+        A *cwd* that cannot be entered then fails after the gate (the launcher exits 125 and is reaped as a
+        process failure), not as a launch failure.
     :return: The launcher process, whose pid is also its process group.
     """
 

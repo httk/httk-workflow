@@ -209,15 +209,17 @@ def unplaceable_resource(manager: "TaskManager", requirement: Mapping[str, int])
 def available_resources(capacity: Mapping[str, int], running: Iterable[Any]) -> dict[str, int]:
     """Return capacity remaining after reservations of locally running attempts.
 
+    A suspended attempt has released its ``procs``.
+
     :param capacity: The manager's capacity.
-    :param running: The running attempts (each with ``resources``).
+    :param running: The running attempts (each with ``resources`` and ``suspended``).
     :return: The remaining capacity.
     """
 
     available = dict(capacity)
     for attempt in running:
         for name, value in attempt.resources.items():
-            if name in available:
+            if name in available and not (name == "procs" and attempt.suspended):
                 available[name] = max(0, available[name] - value)
     return available
 
@@ -371,11 +373,13 @@ def claim_pass(manager: "TaskManager") -> bool:
 def has_room(manager: "TaskManager") -> bool:
     """Return whether a worker slot is free and neither ``procs`` nor ``mem`` is exhausted.
 
+    Suspended attempts hold no worker slot.
+
     :param manager: The manager.
     :return: Whether there is room to start anything.
     """
 
-    if len(manager._running) >= manager.maximum_workers:
+    if manager._busy_workers() >= manager.maximum_workers:
         return False
     available = manager._available_resources()
     return not any(name in manager.resources and available[name] == 0 for name in ("procs", "mem"))

@@ -104,22 +104,12 @@ def test_an_algorithm_choosing_its_own_order_is_honoured(tmp_path: Path) -> None
     assert {h.find(ws, job).state for job in (first, last)} == {"succeeded"}
 
 
-def test_actions_are_legal_only_inside_schedule_and_later_ones_are_not_implemented(tmp_path: Path) -> None:
+def test_actions_are_legal_only_inside_schedule(tmp_path: Path) -> None:
     ws, installed = _workspace(tmp_path)
     h.submit(ws, installed, {"start": "succeed"})
-    raised: list[str] = []
 
     def probe(interface: SchedulingInterface) -> ReadyJob:
         (job,) = interface.ready_jobs()
-        anything = cast(Any, None)
-        calls = {
-            "suspend": lambda: interface.suspend(anything),
-            "resume": lambda: interface.resume(anything),
-        }
-        for name, call in calls.items():
-            with pytest.raises(NotImplementedError, match="later version"):
-                call()
-            raised.append(name)
         interface.hold("probing")
         return job
 
@@ -136,10 +126,13 @@ def test_actions_are_legal_only_inside_schedule_and_later_ones_are_not_implement
             interface.start(job)
         with pytest.raises(SchedulingError):
             interface.hold("outside")
+        anything = cast(Any, None)
+        for action in (interface.suspend, interface.resume):
+            with pytest.raises(SchedulingError):
+                action(anything)
         # Queries work outside a pass, without caching anything.
         assert interface.fits(job) and interface.has_room() and interface.workers_free() == 1
         assert not interface._fit_memo
-    assert len(raised) == 2
     assert h.only(ws, "ready").job_id == job.job_id
 
 

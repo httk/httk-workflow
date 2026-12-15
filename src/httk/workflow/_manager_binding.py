@@ -552,6 +552,37 @@ def release(inventory: Inventory, placement: Placement) -> None:
         free.gpu_ids = _restore(free.node.gpu_ids, free.gpu_ids, share.gpu_ids)
 
 
+def release_processors(inventory: Inventory, share: NodeShare) -> None:
+    """Return the processor slots of one reserved, non-whole share; the rest of it stays reserved.
+
+    :param inventory: The inventory the share is reserved in.
+    :param share: The share.
+    """
+
+    free = next(free for free in inventory.nodes if free.node.host == share.host)
+    free.procs += share.procs
+    free.cpu_slots = _restore(free.node.cpu_slots, free.cpu_slots, share.cpu_slots)
+
+
+def reserve_processors(inventory: Inventory, share: NodeShare) -> bool:
+    """Reserve again the processor slots of a share :func:`release_processors` returned, by the slots it names.
+
+    :param inventory: The inventory.
+    :param share: The share (its other resources are still reserved).
+    :return: Whether they were free and are reserved now.
+    """
+
+    free = next(free for free in inventory.nodes if free.node.host == share.host)
+    slots = share.cpu_slots or ()
+    if free.whole or share.procs > free.procs or (free.cpu_slots is not None and not set(slots) <= set(free.cpu_slots)):
+        return False
+    free.procs -= share.procs
+    if free.cpu_slots is not None:
+        for slot in slots:
+            free.cpu_slots.remove(slot)
+    return True
+
+
 def can_assign(inventory: Inventory, requirement: Mapping[str, int]) -> bool:
     """Return whether :func:`assign` would place *requirement* now, without reserving it."""
 
