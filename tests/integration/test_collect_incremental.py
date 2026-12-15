@@ -228,11 +228,18 @@ def test_undeclared_scripts_and_unregistered_workflows(tmp_path: Path, capsys: p
         assert "'reprot'" in summary["error"] and summary["script"] == "reprot"
         assert (summary["not_declared"], summary["errors"]) == (2, 1)
 
-    # An unregistered workflow is an error for its job; the other job is still handled.
+    # Unregistered, a workflow runs (here with --allow-job-collector) from its verified installed tree; one modified
+    # since its job ran is an error for that job, and the other job is still handled.
+    for record in job_records(ws):
+        if (producing := _producing_workflow(record)[0]).endswith(provider.workflow_id):
+            installed = _store.lookup(ws, producing)
+            assert installed is not None
+            (installed.package / "tampered.txt").write_text("x", encoding="utf-8")
     with _registered(ws, other):
         assert _collect(ws, store, "--no-id-ledger", "--postprocess", "report", "--rerun-postprocess") == 1
     error, summary = _postprocess_lines(capsys)
-    assert error["error"].endswith("is not registered") and error["script"] == "report"
+    assert "cannot run postprocess scripts: pinned runner tree was modified" in error["error"]
+    assert error["script"] == "report"
     assert (summary["ran"], summary["not_declared"], summary["errors"], _count(log)) == (0, 1, 1, 1)
 
 

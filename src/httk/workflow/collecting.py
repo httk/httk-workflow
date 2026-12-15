@@ -1729,12 +1729,12 @@ def _remove_snapshots(snapshots: list[Path]) -> None:
     snapshots.clear()
 
 
-def _job_collector(
+def _job_installed(
     workspace: Workspace, record: JobRecord, workflow_id: str, snapshots: list[Path]
-) -> tuple[Callable[[JobRecord], Mapping[str, object]] | None, WorkflowProvider | None, str | None]:
-    """Resolve a collector from the job's installed workflow package, verified against the job's pin.
+) -> tuple[_store.Installed | None, str | None]:
+    """Resolve the job's installed workflow package, verified against the job's pin, or ``None`` and the reason.
 
-    A collector from the job's own payload (an embedded ``workflow/``, or an unlocked job's runner copy) never runs
+    A tree from the job's own payload (an embedded ``workflow/``, or an unlocked job's runner copy) never runs
     there: the tree is copied into a snapshot (added to *snapshots*, which the caller removes) and the snapshot is
     verified against the job's pin, so nothing the job changes afterwards is run. A locked embedded-workflow
     job's pin must be its launch from ``workflow/`` exactly as ``job.json`` froze it. An unlocked job collects from
@@ -1748,7 +1748,7 @@ def _job_collector(
     pin = record.runner_provenance or {}
     pinned = pin.get("tree_sha256")
     if not unlocked and not isinstance(pinned, str):
-        return None, None, "the job records no pinned installed workflow"
+        return None, "the job records no pinned installed workflow"
     embedded = record.job.get("embedded")
     if isinstance(embedded, Mapping):
         source = pin.get("source")
@@ -1756,19 +1756,18 @@ def _job_collector(
         if unlocked and pinned is None and source in {"copy", "embedded"}:
             return (
                 None,
-                None,
                 (
                     "the job's workflow/ could not be digested at launch (its launch pinned no digest); "
                     "fix it and restart before collecting"
                 ),
             )
         if not isinstance(pinned, str) or source not in ({"copy", "embedded"} if unlocked else {"embedded"}):
-            return None, None, "the job's last attempt did not run from its workflow/; restart it before collecting"
+            return None, "the job's last attempt did not run from its workflow/; restart it before collecting"
         if not unlocked and pinned != embedded.get("tree_sha256"):
-            return None, None, f"{modified}: the last launch pinned {pinned}, job.json {embedded.get('tree_sha256')}"
+            return None, f"{modified}: the last launch pinned {pinned}, job.json {embedded.get('tree_sha256')}"
         snapshot, reason = _snapshot(record.payload / _store.RUNNER_COPY, embedded_digest, pinned, modified, snapshots)
         if snapshot is None:
-            return None, None, reason
+            return None, reason
         name = record.job.get("workflow_name")
         installed = _store.Installed(
             workflow_id,
@@ -1779,7 +1778,7 @@ def _job_collector(
             embedded=True,
         )
     elif (found := _store.lookup(workspace, workflow_id)) is None or found.id != workflow_id:
-        return None, None, f"job workflow {workflow_id!r} is not installed in this workspace"
+        return None, f"job workflow {workflow_id!r} is not installed in this workspace"
     else:
         installed = found
     if installed.embedded:
@@ -1788,7 +1787,6 @@ def _job_collector(
         if (copy := _store.runner_copy(installed, record.payload)) is not None:
             if pin.get("source") != "copy" or not isinstance(pinned, str):
                 return (
-                    None,
                     None,
                     "the job's last attempt did not run from its runner copy; restart it before collecting",
                 )
@@ -1804,7 +1802,7 @@ def _job_collector(
                 "('httk job restart JOB'; a succeeded job is deleted with 'httk job delete JOB' and created again)",
             )
             if snapshot is None:
-                return None, None, reason
+                return None, reason
             installed = replace(copy, package_override=snapshot)
     elif (current := installed.record.get("tree_sha256")) != pinned:
         assert isinstance(pinned, str)  # a locked job without a pin returned above
@@ -1818,7 +1816,6 @@ def _job_collector(
         )
         return (
             None,
-            None,
             (
                 f"workflow {workflow_id!r} is installed here with digest {str(current)[:12]}, but the job's last "
                 f"launch pinned {pinned[:12]}: it was reinstalled since the job ran, the job ran where another tree "
@@ -1829,10 +1826,9 @@ def _job_collector(
         try:
             actual = tree_digest(installed.package)
         except Exception as exc:
-            return None, None, f"pinned runner tree was modified: {installed.package} could not be verified: {exc}"
+            return None, f"pinned runner tree was modified: {installed.package} could not be verified: {exc}"
         if actual != pinned:
             return (
-                None,
                 None,
                 (
                     f"pinned runner tree was modified: {installed.package} digest {actual} does not match pinned "
@@ -1840,12 +1836,53 @@ def _job_collector(
                     "('httk job restart JOB') or deleted ('httk job delete JOB') and created again"
                 ),
             )
+    return installed, None
+
+
+def _installed_provider(installed: _store.Installed) -> tuple[WorkflowProvider | None, str | None]:
+    """Return the provider of a verified installed tree, or ``None`` and the reason its manifest is invalid."""
+
     try:
-        provider = installed.provider()
+        return installed.provider(), None
     except ImportError:
         raise
     except Exception as exc:
-        return None, None, f"job-pinned collector manifest is invalid: {exc}"
+        return None, f"job-pinned collector manifest is invalid: {exc}"
+
+
+def _job_provider(
+    workspace: Workspace, record: JobRecord, workflow_id: str, snapshots: list[Path]
+) -> tuple[WorkflowProvider | None, str | None]:
+    """Return the provider of the job's installed workflow, verified as :func:`_job_installed` verifies it.
+
+    A snapshot it runs from is added to *snapshots*, which the caller removes after using the provider.
+    """
+
+    installed, reason = _job_installed(workspace, record, workflow_id, snapshots)
+    return (None, reason) if installed is None else _installed_provider(installed)
+
+
+def _job_collector(
+    workspace: Workspace, record: JobRecord, workflow_id: str, snapshots: list[Path]
+) -> tuple[Callable[[JobRecord], Mapping[str, object]] | None, WorkflowProvider | None, str | None]:
+    """Resolve a collector from the job's installed workflow package, verified against the job's pin.
+
+    A collector from the job's own payload (an embedded ``workflow/``, or an unlocked job's runner copy) never runs
+    there: the tree is copied into a snapshot (added to *snapshots*, which the caller removes) and the snapshot is
+    verified against the job's pin, so nothing the job changes afterwards is run. A locked embedded-workflow
+    job's pin must be its launch from ``workflow/`` exactly as ``job.json`` froze it. An unlocked job collects from
+    its tree only when its last attempt launched from it with the digest pinned then. An unlocked job of an installed
+    workflow without a copy collects, unverified, from the installed tree (operator-controlled, never job-writable).
+    """
+
+    unlocked = record.job.get("unlocked") is not None
+    pinned = (record.runner_provenance or {}).get("tree_sha256")
+    installed, reason = _job_installed(workspace, record, workflow_id, snapshots)
+    if installed is None:
+        return None, None, reason
+    provider, reason = _installed_provider(installed)
+    if provider is None:
+        return None, None, reason
     if provider.collect_file is None:
         # The verified pinned provider is returned so a caller can tell a
         # workflow with nothing to collect from one whose collector is missing.

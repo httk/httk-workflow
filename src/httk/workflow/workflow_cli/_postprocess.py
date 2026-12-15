@@ -104,6 +104,7 @@ def handle_postprocess(arguments: argparse.Namespace, context: Any) -> int:
             wanted.discard(record.job_id)
         try:
             result = _run_for_record(
+                workspace,
                 record,
                 arguments.script,
                 workflow=resolved,

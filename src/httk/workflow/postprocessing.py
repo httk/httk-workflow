@@ -444,7 +444,36 @@ def run_postprocess_script(
     )
 
 
+def _producing_provider(
+    workspace: Workspace, record: JobRecord, snapshots: list[Path], *, allow_job_tree: bool = False
+) -> ResolvedWorkflow | WorkflowProvider:
+    """Return the provider of the workflow that produced *record*'s outputs, trusted as ``collect`` trusts it.
+
+    A registration (in-process, or an installed plugin, by the job's short name, then its id) is used; the job's
+    workspace installation or own tree (verified against its pin, snapshotted into *snapshots*, which the caller
+    removes after the run) only with *allow_job_tree*, as ``collect`` runs a collector from it only with
+    ``--allow-job-collector``. Neither is a ``ValueError``.
+    """
+
+    from .collecting import _job_provider, _producing_workflow, _registered_provider
+
+    provider = _registered_provider(record)
+    if provider is not None:
+        return provider
+    producing, _name = _producing_workflow(record)
+    if not allow_job_tree:
+        raise ValueError(
+            f"workflow {producing!r} is not registered; use --workflow-dir PACKAGE (or --allow-job-collector with "
+            "httk collect) to run the script from the job's installed workflow package"
+        )
+    provider, reason = _job_provider(workspace, record, producing, snapshots)
+    if provider is None:
+        raise ValueError(f"workflow {producing!r} cannot run postprocess scripts: {reason}")
+    return provider
+
+
 def _run_for_record(
+    workspace: Workspace,
     record: JobRecord,
     name: str,
     *,
@@ -453,22 +482,19 @@ def _run_for_record(
     timeout: float | None,
     force: bool,
 ) -> PostprocessResult:
-    """Run *name* on *record* from *workflow*, or by default from the producing workflow's registered provider.
+    """Run *name* on *record* from *workflow*, or by default from the producing workflow (:func:`_producing_provider`).
 
-    Without *workflow*, an unregistered producing workflow is a ``ValueError``.
+    Without *workflow*, an unresolvable producing workflow is a ``ValueError``.
     """
 
-    from .collecting import _producing_workflow
-    from .scaffold import registered_workflow
+    from .collecting import _remove_snapshots
 
-    selected = workflow
-    if selected is None:
-        # The workflow that produced the job's outputs (after set_workflow, not job.json's).
-        producing, _name = _producing_workflow(record)
-        selected = registered_workflow(producing) if producing else None
-        if selected is None:
-            raise ValueError(f"workflow {producing!r} is not registered")
-    return run_postprocess_script(selected, name, record, output_root=output_root, timeout=timeout, force=force)
+    snapshots: list[Path] = []
+    try:
+        selected = workflow or _producing_provider(workspace, record, snapshots)
+        return run_postprocess_script(selected, name, record, output_root=output_root, timeout=timeout, force=force)
+    finally:
+        _remove_snapshots(snapshots)
 
 
 def postprocess(
@@ -537,6 +563,7 @@ def postprocess(
     if record is None:
         raise ValueError(f"job {ref.job_key} has no readable job.json")
     return _run_for_record(
+        workspace,
         record,
         script,
         workflow=None if workflow_dir is None else load_workflow_package(Path(workflow_dir), register=False),

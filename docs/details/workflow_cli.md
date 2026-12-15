@@ -1629,7 +1629,13 @@ httk postprocess relaxation-report --workspace WS
 httk postprocess relaxation-plot <job-id>
 ```
 
-Output is written outside the job payload, so a sealed job can be
+The script comes from the job's workflow as registered (an installed plugin,
+matched by its short name, or an in-process registration), else from
+`--workflow-dir PKG`; a workflow installed only into the workspace, or embedded
+in the job, is refused. `httk collect --postprocess` with `--allow-job-collector`
+may also run it from the job's installed package, or its own embedded workflow or
+unlocked runner copy, verified against the job's pin, as collect does for
+collectors. Output is written outside the job payload, so a sealed job can be
 postprocessed. The output root is `<workspace>/postprocess` by default, the
 `postprocess.directory` workspace setting when set, or `--output-dir DIR` for
 one invocation; each job's directory below it is

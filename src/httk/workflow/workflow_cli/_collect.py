@@ -17,16 +17,21 @@ from ..collecting import (
     CollectedJob,
     JobRecord,
     _child_runs,
-    _producing_workflow,
+    _remove_snapshots,
     collect,
     job_records,
 )
 from ..errors import ResolutionMiss, SealError
 from ..introspection import selector_is_path
 from ..models import POSTPROCESS_DIRECTORY
-from ..postprocessing import DEFAULT_POSTPROCESS_TIMEOUT, _run_for_record, collect_postprocess, postprocess_root
+from ..postprocessing import (
+    DEFAULT_POSTPROCESS_TIMEOUT,
+    _producing_provider,
+    _run_for_record,
+    collect_postprocess,
+    postprocess_root,
+)
 from ..provenance import _attempt_times
-from ..scaffold import registered_workflow
 from ..seals import default_workspace_keys, job_releases_path, tree_ledger_keys
 from ..storing import _collected_mapping, _record_selection, _stored_runs, store_collected, store_postprocess
 from ..workspace import Workspace
@@ -271,37 +276,41 @@ def _postprocess_outputs(
                 already += 1
                 continue
             # Resolved here, as _run_for_record would, so an undeclared script is told apart without parsing errors.
-            producing, _name = _producing_workflow(record)
+            snapshots: list[Path] = []
             try:
-                provider = registered_workflow(producing) if producing else None
-                if provider is None:
-                    raise ValueError(f"workflow {producing!r} is not registered")
-            except ValueError as exc:
-                run_errors += 1
-                unresolved += 1
-                _emit(_error_mapping(record, script, str(exc)))
-                continue
-            if script not in provider.postprocess_scripts:
-                not_declared += 1
-                continue
-            declared += 1
-            if not arguments.force and record.job.get("unlocked") is not None:
-                run_errors += 1
-                _emit(_error_mapping(record, script, _UNLOCKED_REASON))
-                continue
-            try:
-                result = _run_for_record(
-                    record,
-                    script,
-                    workflow=provider,
-                    output_root=workspace.root / POSTPROCESS_DIRECTORY,
-                    timeout=DEFAULT_POSTPROCESS_TIMEOUT,
-                    force=True,
-                )
-            except (OSError, ValueError, RuntimeError) as exc:
-                run_errors += 1
-                _emit(_error_mapping(record, script, str(exc)))
-                continue
+                try:
+                    provider = _producing_provider(
+                        workspace, record, snapshots, allow_job_tree=arguments.allow_job_collector
+                    )
+                except ValueError as exc:
+                    run_errors += 1
+                    unresolved += 1
+                    _emit(_error_mapping(record, script, str(exc)))
+                    continue
+                if script not in provider.postprocess_scripts:
+                    not_declared += 1
+                    continue
+                declared += 1
+                if not arguments.force and record.job.get("unlocked") is not None:
+                    run_errors += 1
+                    _emit(_error_mapping(record, script, _UNLOCKED_REASON))
+                    continue
+                try:
+                    result = _run_for_record(
+                        workspace,
+                        record,
+                        script,
+                        workflow=provider,
+                        output_root=workspace.root / POSTPROCESS_DIRECTORY,
+                        timeout=DEFAULT_POSTPROCESS_TIMEOUT,
+                        force=True,
+                    )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    run_errors += 1
+                    _emit(_error_mapping(record, script, str(exc)))
+                    continue
+            finally:
+                _remove_snapshots(snapshots)
             if result.returncode != 0:
                 run_errors += 1
                 error = f"postprocess {script} failed (exit {result.returncode}); its earlier output is kept"
