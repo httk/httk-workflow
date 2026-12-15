@@ -174,7 +174,11 @@ def test_option_values_are_normalized_to_strings() -> None:
             None,
         ),
         ({"manager.scheduling.greedy.x": "1"}, "'greedy' declares no option 'x'", None),
-        ({"manager.scheduling": "fancy"}, "unknown scheduling algorithm 'fancy'; known: greedy, zz_bogus", KeyError),
+        (
+            {"manager.scheduling": "fancy"},
+            "unknown scheduling algorithm 'fancy'; known: aging, greedy, zz_bogus",
+            KeyError,
+        ),
         ({"manager.scheduling": "zz_raising"}, "cannot construct scheduling algorithm 'zz_raising'", RuntimeError),
         ({"manager.scheduling": "zz_bogus"}, "returned object, not a SchedulingAlgorithm", None),
         ({"manager.scheduling": "zz_missing"}, "cannot import scheduling algorithm 'zz_missing'", ImportError),

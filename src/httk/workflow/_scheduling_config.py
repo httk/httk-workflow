@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping
 from types import MappingProxyType
 
 from .scheduling import SchedulingAlgorithm
-from .scheduling_algorithms import GreedyScheduling
+from .scheduling_algorithms import AgingScheduling, GreedyScheduling
 
 #: The setting naming the algorithm; its options are ``manager.scheduling.<name>.<option>``.
 SCHEDULING_SETTING = "manager.scheduling"
@@ -19,7 +19,10 @@ DEFAULT_SCHEDULING = GreedyScheduling.name
 
 #: The algorithms httk-workflow ships and the options each declares.
 BUILTIN_SCHEDULING: Mapping[str, tuple[type[SchedulingAlgorithm], tuple[str, ...]]] = MappingProxyType(
-    {GreedyScheduling.name: (GreedyScheduling, ())}
+    {
+        GreedyScheduling.name: (GreedyScheduling, ()),
+        AgingScheduling.name: (AgingScheduling, ("interval", "reserve_after")),
+    }
 )
 _TOO_OLD = "the installed httk-core is too old for third-party scheduling algorithms"
 _NAME = re.compile(r"[a-z][a-z0-9_]*")
