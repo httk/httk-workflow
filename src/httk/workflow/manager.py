@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 import time
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -107,7 +108,7 @@ from .models import (
     validate_capacity,
 )
 from .packages import read_build_spec
-from .scheduling import SchedulingAlgorithm, StartStatus
+from .scheduling import AttemptEnding, SchedulingAlgorithm, StartStatus
 from .workspace import Workspace
 
 _LOGGER = logging.getLogger(__name__)
@@ -140,6 +141,15 @@ _BUILTIN_RUNNERS = {
 
 class _ConfinementBlocked(Exception):
     """A host or operator condition prevents confined attempts; the message names it."""
+
+
+class _Vetoed(Exception):
+    """The scheduling algorithm's ``attempt_starting`` raised: the launch is undone without charging an attempt."""
+
+
+#: The manager each algorithm instance serves, by the instance's id (a manager holds its instance, so the id is not
+#: reused while the entry lives): one instance serves one manager at a time.
+_SERVING: "weakref.WeakValueDictionary[int, TaskManager]" = weakref.WeakValueDictionary()
 
 
 @dataclass(frozen=True, slots=True)
@@ -379,6 +389,9 @@ class RunningAttempt:
     :param deadline: The epoch second the runner was told to end by, or ``None``.
     :param stop_warning: The epoch second the runner was told to start stopping, or ``None``.
     :param launch: The rendered parallel-launch prefix, or ``None``.
+    :param preempted: Why the scheduling algorithm stopped the attempt, or ``None``.
+    :param starting: Whether the attempt is still being started (its gate has not opened).
+    :param announced: Whether the algorithm saw the attempt start and has not yet been told it ended.
     """
 
     owned: OwnedJob
@@ -400,6 +413,9 @@ class RunningAttempt:
     deadline: int | None = None
     stop_warning: int | None = None
     launch: tuple[str, ...] | None = None
+    preempted: str | None = None
+    starting: bool = False
+    announced: bool = False
 
     def __repr__(self) -> str:
         return f"RunningAttempt(attempt_id={self.attempt_id!r}, pid={self.process.pid})"
@@ -600,6 +616,8 @@ class TaskManager:
         self.scheduling_name: str = resolved[0]
         self.scheduling_options: Mapping[str, str] = resolved[1]
         self._scheduling = resolved[2]
+        if (serving := _SERVING.get(id(self._scheduling))) is not None and serving._scheduling is self._scheduling:
+            raise ValueError(f"the scheduling algorithm instance {self._scheduling!r} already serves a manager")
         # The functional Bubblewrap probe per probed sandbox, and the confinement settings last validated.
         self._bwrap_probes: dict[tuple[Path, bool, tuple[str, ...]], tuple[bool | str, float]] = {}
         self._confine_checked: tuple[tuple[tuple[str, str], ...], _confine.ConfineSettings | str] | None = None
@@ -718,9 +736,11 @@ class TaskManager:
         ):
             self._exchange = ExchangeService(workspace, self.owner, pools=None if self.accept_any_pool else self.pools)
         # Last, so the algorithm attaches to a complete manager (and its log handler exists); refusing closes the owner.
+        _SERVING[id(self._scheduling)] = self
         try:
             self._scheduling.attach(self._scheduling_interface)
         except BaseException:
+            _SERVING.pop(id(self._scheduling), None)
             self._closed = True
             try:
                 self.owner.close()
@@ -767,6 +787,7 @@ class TaskManager:
             return
         self._closed = True
         if self._lost:
+            _SERVING.pop(id(self._scheduling), None)
             return
         try:
             if self._running:
@@ -776,11 +797,15 @@ class TaskManager:
                 self._wait_running(5.0)
                 self._supervise()
         finally:
+            for local in list(self._running.values()):
+                ending = AttemptEnding(True, local.process.poll(), None, True)
+                self._scheduling_interface.attempt_ended(local, ending, quiet=True)
             try:
                 self._scheduling.detach(self._scheduling_interface)
             except Exception as exc:
                 # Advisory: the manager closes either way.
                 _LOGGER.warning("scheduling algorithm %s failed to detach: %s", self.scheduling_name, exc)
+            _SERVING.pop(id(self._scheduling), None)
             try:
                 self.owner.close()
             except WorkflowError as exc:
@@ -903,6 +928,11 @@ class TaskManager:
             _manager_launches.signal_all(self, local, signal.SIGKILL, "the owner was declared dead")
             _attempt_process.terminate_process(local.process.pid, signal.SIGKILL)
         self._wait_running(5.0)
+        for local in self._running.values():
+            # Best effort: the algorithm hears of every attempt it saw start; nothing it does stops the fail-stop.
+            self._scheduling_interface.attempt_ended(
+                local, AttemptEnding(True, local.process.poll(), None, True), quiet=True
+            )
 
     def _self_heal(self) -> bool:
         """Reconcile every job in ``owned/<self>/`` this process does not hold, then return it (plan §5.4)."""
@@ -1419,7 +1449,9 @@ class TaskManager:
         """Stop a running attempt for a ``cancel`` request: ``SIGTERM``, then ``SIGKILL`` after the grace."""
 
         local.cancel = request
-        local.timeout_kill_at = time.monotonic() + self.cancel_grace_seconds
+        kill_at = time.monotonic() + self.cancel_grace_seconds
+        # A stop already under way (maxtime, the scheduling algorithm) keeps its earlier kill deadline.
+        local.timeout_kill_at = kill_at if local.timeout_kill_at is None else min(local.timeout_kill_at, kill_at)
         _attempt_process.terminate_process(local.process.pid)
         _manager_launches.stop_all(self, local, "the job is being cancelled")
         _LOGGER.info(
@@ -1428,6 +1460,29 @@ class TaskManager:
             local.owned.job_key,
             request.request_id,
             extra=self._event("attempt_cancel", local.owned, attempt_id=local.attempt_id),
+        )
+
+    def _preempt_attempt(self, local: RunningAttempt, reason: str) -> None:
+        """Stop a running attempt for the scheduling algorithm (the drain rule): ``SIGTERM``, then ``SIGKILL`` after
+        the cancel grace; without an outcome it commits ``owner_lost``, unclean."""
+
+        local.preempted = reason
+        local.timeout_kill_at = time.monotonic() + self.cancel_grace_seconds
+        _attempt_process.terminate_process(local.process.pid)
+        _manager_launches.stop_all(self, local, "the scheduling algorithm stopped the attempt")
+        _LOGGER.info(
+            "scheduling algorithm %s stops attempt %s of %s: %s",
+            self.scheduling_name,
+            local.attempt_id,
+            local.owned.job_key,
+            reason,
+            extra=self._event(
+                "attempt_preempt",
+                local.owned,
+                attempt_id=local.attempt_id,
+                algorithm=self.scheduling_name,
+                reason=reason,
+            ),
         )
 
     def _claim_and_return(self, ref: _kernel.JobRef) -> bool:
@@ -1594,8 +1649,37 @@ class TaskManager:
         except _kernel.OwnerLost:
             raise
         except (WorkflowError, OSError) as exc:
+            if exc is self._scheduling_interface.latched:
+                # Latched by the algorithm's hook: the manager's own error, raised again after the pass.
+                raise
             self._report_anomaly(
                 f"claim:{ref.job_key}", f"cannot claim or launch {ref.job_key}: {exc}", {"event": "claim_error"}
+            )
+        return "consumed"
+
+    def _claim_and_reprioritize(
+        self, ref: _kernel.JobRef, priority: int
+    ) -> _kernel.JobRef | Literal["lost", "consumed"]:
+        """Claim one ready job, reconcile it and release it to its state under *priority*, for the scheduling
+        algorithm (no attempt, no budget). Returns the released job's reference, or why there is none."""
+
+        try:
+            owned = _kernel.claim(self.workspace, self.owner, ref)
+            if owned is None:
+                return "lost"
+            owned.append_log("claimed", **{"from": ref.state, "to": _kernel.OWNED})
+            reconciled = self._reconcile_guarded(owned)
+            if reconciled is None:
+                return "consumed"
+            moved = {"from": owned.from_priority, "to": priority}
+            doc = reconciled[1].with_history("scheduling_priority", **moved, algorithm=self.scheduling_name)
+            owned.append_log("scheduling_priority", **moved, detail={"algorithm": self.scheduling_name})
+            return self._release(owned, doc, Release(owned.from_state, priority))
+        except _kernel.OwnerLost:
+            raise
+        except (WorkflowError, OSError) as exc:
+            self._report_anomaly(
+                f"claim:{ref.job_key}", f"cannot reprioritize {ref.job_key}: {exc}", {"event": "claim_error"}
             )
         return "consumed"
 
@@ -1619,12 +1703,11 @@ class TaskManager:
                 self._release(owned, doc, Release(owned.from_state, owned.from_priority))
                 return "no_room"
         try:
-            status = self._start_attempt(owned, job, doc, requirement, settings, checked, placement)
-            if status == "started":
-                placement = None
+            return self._start_attempt(owned, job, doc, requirement, settings, checked, placement)
         finally:
-            self._release_placement(placement)
-        return status
+            # From before its gate opens an attempt's record owns the placement, released when it is reaped.
+            if all(local.placement is not placement for local in self._running.values()):
+                self._release_placement(placement)
 
     def _runner_command(self, installed: _store.Installed) -> tuple[list[str], Path | None]:
         """Return an installed workflow's runner argv and its build artifacts directory (``None`` when unbuilt)."""
@@ -1662,9 +1745,10 @@ class TaskManager:
         settings: Mapping[str, Any],
         checked: _Confinement,
         placement: Placement | None,
-    ) -> Literal["started", "budget_exhausted", "launch_failed"]:
-        """The launch sequence of plan §7.7: phase launching, attempt directory, launch record, gated start,
-        phase running, ``begin_attempt``, open gate. Returns whether the attempt runs, or why not."""
+    ) -> Literal["started", "budget_exhausted", "launch_failed", "vetoed"]:
+        """The launch sequence of plan §7.7: phase launching, attempt directory, launch record, gated start, the
+        algorithm's ``attempt_starting``, phase running, ``begin_attempt``, open gate. Returns whether the attempt
+        runs, or why not."""
 
         attempt = doc.attempt
         if attempt is None or attempt.get("started_at") is not None:
@@ -1730,6 +1814,7 @@ class TaskManager:
         step = str(_text(activation, "step"))
         stdio_fd = gate_read = gate_write = -1
         process: subprocess.Popen[bytes] | None = None
+        local: RunningAttempt | None = None
         launch_dir: Path | None = None
         sandbox: PreparedSandbox | None = None
         try:
@@ -1850,8 +1935,32 @@ class TaskManager:
             _manager_launches.write_process_record(
                 self, launch_dir, attempt_id, "0", process.pid, ranks_local_only=True
             )
+            # Recorded while starting, so the algorithm's hook sees it among the running attempts (counted once).
+            local = RunningAttempt(
+                owned,
+                job,
+                process,
+                attempt_id,
+                control,
+                dict(requirement),
+                time.monotonic(),
+                requirement.get("maxtime"),
+                placement=placement,
+                launches=None if confinement is None else AttemptLaunches(f"attempts/{attempt_id}", launch_context),
+                doc=doc,
+                started_at=time.time(),
+                deadline=deadline,
+                stop_warning=stop_warning,
+                launch=None if binding is None or "launch" not in binding else tuple(binding["launch"]),
+                starting=True,
+            )
+            self._running[attempt_id] = local
+            if (refusal := self._scheduling_interface.attempt_starting(local)) is not None:
+                raise _Vetoed(refusal)
+            self.owner.check_alive()
             doc = self._write(owned, doc.with_phase("running", attempt_id))
-        except Exception as exc:
+        except BaseException as exc:
+            self._running.pop(attempt_id, None)
             if process is not None:
                 # The gate stays closed, so the launcher reads end-of-file and exits; reap it.
                 os.close(gate_write)
@@ -1859,8 +1968,25 @@ class TaskManager:
                 self._reap_launcher(process)
             if launch_dir is not None:
                 self.owner.remove_launch(attempt_id, "0")
-            if isinstance(exc, _kernel.OwnerLost):
+            if (
+                not isinstance(exc, Exception)
+                or isinstance(exc, _kernel.OwnerLost)
+                or exc is self._scheduling_interface.latched
+            ):
+                # Owner loss, a manager-internal error latched by the hook, or an interrupt: no state write.
+                if local is not None:
+                    self._scheduling_interface.attempt_ended(local, AttemptEnding(False, None, None, False), quiet=True)
                 raise
+            if isinstance(exc, _Vetoed):
+                # Undone as a reconcile undoes an attempt left launching: it never ran, and is launched again
+                # under its own id, uncharged.
+                assert local is not None and doc.attempt is not None
+                self._chronicle(owned, f"=== httk attempt {attempt_id} ended {utc_now()} vetoed\n")
+                self._remove_attempt(owned, attempt_id)
+                idle = doc.with_phase("idle", None).updated(attempt={**doc.attempt, "started_at": None})
+                self._release(owned, self._write(owned, idle), Release(owned.from_state, owned.from_priority))
+                self._scheduling_interface.attempt_ended(local, AttemptEnding(False, None, None, False))
+                return "vetoed"
             reason = str(exc).replace("\n", "\\n")
             self._chronicle(owned, f"=== httk attempt {attempt_id} ended {utc_now()} launch-failed {reason}\n")
             code = (
@@ -1877,9 +2003,17 @@ class TaskManager:
                 extra=self._event("launch_error", owned, attempt_id=attempt_id),
             )
             message = f"cannot launch runner: {exc}"
-            self._commit(
-                owned, job, doc, failure_intent(job, doc, attempt_id, code, message, priority=owned.from_priority)
-            )
+            ending = AttemptEnding(False, None, code, False)
+            try:
+                self._commit(
+                    owned, job, doc, failure_intent(job, doc, attempt_id, code, message, priority=owned.from_priority)
+                )
+            except BaseException:
+                if local is not None:
+                    self._scheduling_interface.attempt_ended(local, ending, quiet=True)
+                raise
+            if local is not None:
+                self._scheduling_interface.attempt_ended(local, ending)
             return "launch_failed"
         finally:
             for descriptor in (stdio_fd, gate_read):
@@ -1901,24 +2035,15 @@ class TaskManager:
             _LOGGER.warning("cannot open the gate of attempt %s: %s", attempt_id, exc)
         finally:
             os.close(gate_write)
-        self._running[attempt_id] = RunningAttempt(
-            owned,
-            job,
-            process,
-            attempt_id,
-            control,
-            dict(requirement),
-            time.monotonic(),
-            requirement.get("maxtime"),
-            placement=placement,
-            launches=None if confinement is None else AttemptLaunches(f"attempts/{attempt_id}", launch_context),
-            doc=doc,
-            started_at=time.time(),
-            deadline=deadline,
-            stop_warning=stop_warning,
-            launch=None if binding is None or "launch" not in binding else tuple(binding["launch"]),
-        )
-        owned.append_log("launched", attempt_id=attempt_id, activation_id=context["activation_id"], step=step)
+        assert local is not None
+        local.doc, local.starting, local.started, local.started_at = doc, False, time.monotonic(), time.time()
+        try:
+            owned.append_log("launched", attempt_id=attempt_id, activation_id=context["activation_id"], step=step)
+        except _kernel.OwnerLost:
+            raise
+        except (WorkflowError, OSError) as exc:
+            # The attempt runs (and its record keeps its reservation) whether or not its run log says so.
+            _LOGGER.warning("cannot record the launch of attempt %s of %s: %s", attempt_id, owned.job_key, exc)
         _LOGGER.info(
             "launched attempt %s for %s as pid %d",
             attempt_id,
@@ -2010,7 +2135,24 @@ class TaskManager:
         return changed
 
     def _finish_attempt(self, local: RunningAttempt, return_code: int) -> None:
-        """End a reaped attempt (``end_attempt``) and commit its outcome or its failure."""
+        """End a reaped attempt (``end_attempt``), commit its outcome or its failure, and tell the algorithm how it
+        ended.
+
+        The algorithm hears of it after the commit, with the classification the commit used; when an error ends the
+        commit first, it hears of it without a classification.
+        """
+
+        try:
+            classification = self._commit_reaped(local, return_code)
+        except BaseException:
+            self._scheduling_interface.attempt_ended(
+                local, AttemptEnding(True, return_code, None, self._closed), quiet=True
+            )
+            raise
+        self._scheduling_interface.attempt_ended(local, AttemptEnding(True, return_code, classification, self._closed))
+
+    def _commit_reaped(self, local: RunningAttempt, return_code: int) -> str:
+        """Commit a reaped attempt's outcome or failure; return its classification for the algorithm."""
 
         owned, attempt_id, job = local.owned, local.attempt_id, local.job
         self._running.pop(attempt_id, None)
@@ -2028,10 +2170,10 @@ class TaskManager:
             raise
         except (WorkflowError, OSError) as exc:
             self._fail_damaged(owned, f"state.json is damaged: {exc}")
-            return
+            return "protocol_error"
         if doc is None:
             self._fail_damaged(owned, "state.json is gone")
-            return
+            return "protocol_error"
         outcome: Mapping[str, Any] | None = None
         problem: str | None = None
         try:
@@ -2070,20 +2212,23 @@ class TaskManager:
         if local.cancel is not None:
             # A cancelled attempt commits as cancelled whatever it published; its committed data still applies.
             self._commit(owned, job, doc, cancel_intent(attempt_id, owned.from_priority, local.cancel))
-            return
+            return "cancelled"
         if outcome is not None:
             self._commit_outcome(owned, job, doc, outcome, local.control / "outcome.ready")
-            return
+            return "outcome"
         if (cancel := self._pending_cancel(owned)) is not None:
             # Without an outcome, a cancel posted while it ran (not yet served) decides: the job is cancelled.
             self._commit(owned, job, doc, cancel_intent(attempt_id, owned.from_priority, cancel))
-            return
+            return "cancelled"
         if tampered is not None:
             code, message, unclean = "protocol_error", tampered, False
         elif problem is not None:
             code, message, unclean = "protocol_error", f"published outcome is unusable: {problem}", False
         elif local.timed_out and local.maxtime is not None:
             code, message, unclean = "timeout", f"attempt exceeded its maxtime {format_duration(local.maxtime)}", False
+        elif local.preempted is not None:
+            code, unclean = "owner_lost", True
+            message = f"the scheduling algorithm {self.scheduling_name} stopped the attempt: {local.preempted}"
         elif local.interrupted:
             reason = self._drain_reason or "the manager stopped"
             code, message, unclean = (
@@ -2112,6 +2257,7 @@ class TaskManager:
             unclean=unclean,
         )
         self._commit(owned, job, doc, intent)
+        return code
 
     def _attempt_deadline(self, requirement: Mapping[str, int]) -> int | None:
         """Return the epoch second an attempt launched now must finish by: its ``maxtime`` or the drain start."""
@@ -2150,7 +2296,8 @@ class TaskManager:
                 continue
             if local.process.poll() is not None:
                 continue
-            if local.maxtime is None or local.timed_out or local.cancel is not None:
+            if local.maxtime is None or local.timed_out or local.cancel is not None or local.preempted is not None:
+                # A stop cause, once set, is frozen.
                 continue
             if now < local.started + local.maxtime:
                 continue
@@ -2288,7 +2435,7 @@ class TaskManager:
                 self.tick()
                 if self._drain_after_tick():
                     return
-                time.sleep(min(poll_interval, 0.25) if self._draining else self._next_sleep(poll_interval))
+                time.sleep(self._next_sleep(min(poll_interval, 0.25) if self._draining else poll_interval))
         except KeyboardInterrupt:
             _LOGGER.info("interrupted; stopping without a drain", extra=self._event("interrupted"))
         finally:
@@ -2434,7 +2581,7 @@ class TaskManager:
                 if self._draining:
                     if self._drain_after_tick():
                         return self._work_census()
-                    time.sleep(min(poll_interval, 0.25))
+                    time.sleep(self._next_sleep(min(poll_interval, 0.25)))
                     continue
                 if changed or self._running:
                     quiet_passes = 0

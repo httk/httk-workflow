@@ -26,6 +26,7 @@ from .protocol import JobDefinition, StateDoc
 __all__ = [
     "AttemptEnding",
     "AttemptPhase",
+    "BlockedJob",
     "Blocker",
     "ControlResult",
     "ControlStatus",
@@ -53,7 +54,16 @@ __all__ = [
 
 #: How :meth:`SchedulingInterface.start` ended.
 type StartStatus = Literal[
-    "started", "lost", "consumed", "stale", "ineligible", "no_room", "held", "budget_exhausted", "launch_failed"
+    "started",
+    "lost",
+    "consumed",
+    "stale",
+    "ineligible",
+    "no_room",
+    "held",
+    "budget_exhausted",
+    "launch_failed",
+    "vetoed",
 ]
 #: How :meth:`SchedulingInterface.stop` ended.
 type StopStatus = Literal["stopping", "already_stopping", "ended", "would_fail"]
@@ -63,8 +73,8 @@ type PriorityStatus = Literal["changed", "lost", "consumed", "unchanged"]
 type ControlStatus = Literal["done", "already", "ended", "no_room", "limit", "failed", "unsupported"]
 #: How :meth:`SchedulingInterface.rebind` ended.
 type RebindStatus = Literal["applied", "ended", "unsupported"]
-#: Why a running attempt is being stopped.
-type StopCause = Literal["cancel", "timeout", "drain", "scheduling"]
+#: Why a running attempt is being stopped; ``exiting`` when its runner already exited (its process group is reaped).
+type StopCause = Literal["cancel", "timeout", "drain", "scheduling", "exiting"]
 #: Whether an attempt is still being started (its runner has not run) or runs.
 type AttemptPhase = Literal["starting", "running"]
 #: Why a ready job is not this manager's work: ``(kind, name)``, as in the manager's work census.
@@ -257,6 +267,28 @@ class ReadyJob:
 
 
 @dataclass(frozen=True, eq=False)
+class BlockedJob:
+    """One ready job of the manager's current discovery window that this manager may not run.
+
+    :param job_id: The job UUID.
+    :param job_key: The job key.
+    :param priority: The current priority (lower runs first).
+    :param placement: The job's placement path.
+    :param blocker: Why this manager may not run it.
+    :param definition: The job's ``job.json``.
+    :param state: The job's ``state.json``, or ``None`` before its first claim.
+    """
+
+    job_id: str
+    job_key: str
+    priority: int
+    placement: str
+    blocker: Blocker
+    definition: JobDefinition
+    state: StateDoc | None
+
+
+@dataclass(frozen=True, eq=False)
 class LiveAttempt:
     """One attempt this manager runs.
 
@@ -283,7 +315,7 @@ class LiveAttempt:
     :param launch: The rendered parallel-launch prefix, or ``None``.
     :param confined: Whether the attempt is confined.
     :param suspended: Whether it is suspended.
-    :param stopping: Why the manager stops it, or ``None``.
+    :param stopping: Why the manager stops it, ``exiting`` when its runner already exited, or ``None``.
     :param requeues_if_stopped: Whether a stop would retry the job (``owner_lost`` in its ``retry_on`` and the
         budgets allowing another attempt).
     :param phase: Whether it is still starting or runs.
@@ -336,7 +368,9 @@ class StartResult:
 
     :param status: How the start ended; ``started`` confirms admission, not runner success. ``stale`` arises
         only for a start with an explicit binding or launch options, when the owned job's requirement or
-        ``job.json`` digest no longer matches the view.
+        ``job.json`` digest no longer matches the view. ``vetoed`` means
+        :meth:`SchedulingAlgorithm.attempt_starting` raised: the job went back to ``ready`` without charging an
+        attempt, and its next launch reuses the attempt id.
     :param attempt: The started attempt, with ``started``.
     :param detail: An explanation, when there is one.
     """
@@ -405,12 +439,19 @@ class RebindResult:
 class SchedulingInterface(ABC):
     """What a scheduling algorithm reads and does through its manager.
 
-    Queries may be used at any time. Mutating actions (:meth:`start` and the
-    other actions, except :meth:`rebind`) are legal only inside
-    :meth:`SchedulingAlgorithm.schedule`, on the manager thread; elsewhere they
-    raise :class:`SchedulingError`. Once an action observed that the manager
-    lost its ownership, every later action raises that again and the manager
-    stops after the pass, whatever the algorithm caught.
+    Queries about the manager and its running attempts may be used at any time
+    on the manager thread. Listing the window (:meth:`ready_jobs`,
+    :meth:`blocked_jobs`) is a pass operation, and :meth:`refresh` is legal in
+    a pass and in the attempt hooks. Mutating actions (:meth:`start` and the
+    other actions, except :meth:`rebind` and :meth:`request_wakeup`) are legal
+    only inside :meth:`SchedulingAlgorithm.schedule`, and not inside an attempt
+    hook even when it runs during a pass; elsewhere they raise
+    :class:`SchedulingError`. Once a call observed that the manager lost its
+    ownership, every later action raises that again and the manager stops after
+    the pass or hook, whatever the algorithm caught.
+
+    Views passed to queries and actions must be ones the interface returned: a
+    fabricated view may fail the manager.
     """
 
     #: The logger algorithms report through (a child of ``httk.workflow``).
@@ -485,19 +526,22 @@ class SchedulingInterface(ABC):
         """
 
     @abstractmethod
-    def blocked_jobs(self) -> tuple[tuple[ReadyJob, Blocker], ...]:
+    def blocked_jobs(self) -> tuple[BlockedJob, ...]:
         """Return the jobs of the current window this manager may not run, with why (a pass operation).
 
-        :return: The jobs and their blockers.
+        The window is the one :meth:`ready_jobs` lists: calling either first lists it.
+
+        :return: The jobs, in ``(priority, order_key)`` order.
         :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.
         """
 
     @abstractmethod
     def refresh(self, job: ReadyJob) -> ReadyJob | Blocker | None:
-        """Re-read one ready job without claiming it.
+        """Re-read one ready job without claiming it (one locate and one read; legal in a pass and in the hooks).
 
         :param job: The job's earlier view.
         :return: Its current view, its blocker, or ``None`` when it is no longer ready.
+        :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule` and the attempt hooks.
         """
 
     @abstractmethod
@@ -577,21 +621,30 @@ class SchedulingInterface(ABC):
 
     @abstractmethod
     def stop(self, attempt: LiveAttempt, reason: str, *, allow_failure: bool = False) -> StopResult:
-        """Stop a running attempt (it ends ``owner_lost``, unclean).
+        """Stop a running attempt: ``SIGTERM``, then ``SIGKILL`` after the manager's cancel grace.
+
+        Without a published outcome it ends ``owner_lost``, unclean, and is retried only through the job's
+        ``retry_on`` and charged to its budgets; an outcome it still publishes wins. Without *allow_failure* an
+        attempt whose :attr:`LiveAttempt.requeues_if_stopped` is false is not stopped (``would_fail``).
 
         :param attempt: The attempt.
         :param reason: Why, for the job's failure message.
         :param allow_failure: Stop it even when that fails the job.
         :return: How it ended.
+        :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.
         """
 
     @abstractmethod
     def set_priority(self, job: ReadyJob, priority: int) -> PriorityResult:
-        """Change a ready job's priority durably.
+        """Change a ready job's priority durably: claim it, reconcile it and release it under *priority*.
+
+        No attempt runs and no budget is charged; the job's history names the algorithm.
 
         :param job: The job.
-        :param priority: The new priority.
-        :return: How it ended.
+        :param priority: The new priority, from 0 to 999.
+        :return: How it ended; with ``changed``, the job's new view when it is still eligible here.
+        :raises ValueError: For a priority outside 0 to 999.
+        :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.
         """
 
     @abstractmethod
@@ -657,7 +710,7 @@ class SchedulingAlgorithm(ABC):
         """
 
     def attempt_ended(self, interface: SchedulingInterface, attempt: LiveAttempt, ending: AttemptEnding) -> None:
-        """Observe the end of an attempt :meth:`attempt_starting` saw.
+        """Observe the end of an attempt :meth:`attempt_starting` saw, called after its result is committed.
 
         :param interface: The manager's interface.
         :param attempt: The attempt.

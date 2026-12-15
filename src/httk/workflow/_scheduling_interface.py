@@ -18,9 +18,12 @@ from ._manager_commit import retry_budget_available
 from ._manager_scheduling import ReadyMemo, consumable, current_step, effective_workflow
 from .models import placement_text
 from .scheduling import (
+    AttemptEnding,
+    BlockedJob,
     Blocker,
     ControlResult,
     LaunchOptions,
+    LaunchVeto,
     LiveAttempt,
     ManagerView,
     NodeBinding,
@@ -100,6 +103,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
         # The thread running the current pass, or None between passes.
         self._pass_thread: int | None = None
         self._window: tuple[ReadyJob, ...] | None = None
+        self._blocked: tuple[BlockedJob, ...] = ()
         # The listed reference of each job of the window, by job id.
         self._refs: dict[str, _kernel.JobRef] = {}
         self._fit_memo: dict[tuple[tuple[str, int], ...], bool] = {}
@@ -110,6 +114,8 @@ class ManagerSchedulingInterface(SchedulingInterface):
         # Whether confinement blocks starts this pass (probed once per pass), or None before.
         self._confinement_held: bool | None = None
         self._latched: Exception | None = None
+        # Whether an attempt hook runs now: mutating actions are refused in it, even during a pass.
+        self._in_hook = False
         #: The hold the last pass declared, or ``None`` (also once a tick skipped the pass).
         self.last_hold: str | None = None
         #: The shortest delay requested for the next pass, or ``None``; the manager's next sleep consumes it.
@@ -133,7 +139,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
 
         assert self._pass_thread is None, "a scheduling pass is not re-entrant"
         self._pass_thread = threading.get_ident()
-        self._changed, self._hold, self._latched, self.wakeup = False, None, None, None
+        self._changed, self._hold, self._latched = False, None, None
         try:
             self._algorithm.schedule(self)
         except Exception as exc:
@@ -145,13 +151,13 @@ class ManagerSchedulingInterface(SchedulingInterface):
         finally:
             self._pass_thread = None
             self.last_hold = self._hold
-            self._window, self._refs, self._fit_memo, self._what_ifs = None, {}, {}, {}
+            self._window, self._blocked, self._refs, self._fit_memo, self._what_ifs = None, (), {}, {}, {}
             self._confinement_held = None
         if self._latched is not None:
             raise self._latched
         return self._changed
 
-    def _report_error(self, exc: Exception) -> None:
+    def _report_error(self, exc: Exception, *, hook: str | None = None) -> None:
         kind = type(exc)
         now = time.monotonic()
         last = self._errors.get(kind)
@@ -160,13 +166,15 @@ class ManagerSchedulingInterface(SchedulingInterface):
             return
         name = self._manager.scheduling_name
         repeated = "" if last is None or not last[1] else f" ({last[1]} more since the last report)"
+        fields = self._manager._event("scheduling_failed", algorithm=name)
+        fields.update({"failures": self.failures} if hook is None else {"hook": hook})
         _LOGGER.error(
             "scheduling algorithm %s failed: %s%s",
             name,
             exc,
             repeated,
             exc_info=last is None,
-            extra=self._manager._event("scheduling_failed", algorithm=name, failures=self.failures),
+            extra=fields,
         )
         self._errors[kind] = (now, 0)
 
@@ -176,14 +184,118 @@ class ManagerSchedulingInterface(SchedulingInterface):
         if self._latched is not None:
             raise self._latched
 
+    def _mutating(self, name: str) -> None:
+        if self._in_hook:
+            raise SchedulingError(f"{name} is not legal inside an attempt hook")
+        self._in_pass(name)
+
+    def _in_callback(self, name: str) -> None:
+        if not self._in_hook:
+            self._in_pass(name)
+        elif self._latched is not None:
+            raise self._latched
+
     def _guarded[T](self, call: Callable[[], T]) -> T:
-        # Manager internals: inside a pass, the first exception they raise is latched and raised again after it.
+        # Manager internals: inside a pass or hook, the first exception they raise is latched and raised again after
+        # it.
         try:
             return call()
         except Exception as exc:
-            if self._pass_thread is not None and self._latched is None:
+            if (self._pass_thread is not None or self._in_hook) and self._latched is None:
                 self._latched = exc
             raise
+
+    @property
+    def latched(self) -> Exception | None:
+        """The owner loss or manager-internal error latched by the current pass or the last hook, or ``None``."""
+
+        return self._latched
+
+    # -- the attempt hooks --------------------------------------------------------------------------------------------
+
+    def _hook(self, call: Callable[[], None]) -> Exception | None:
+        # One hook, inside a pass (attempt_starting, from start) or outside one: the owner loss or internal error its
+        # interface calls produced is raised again after it, whatever the plugin caught; its own exception is returned.
+        assert not self._in_hook, "attempt hooks are not re-entrant"
+        if self._pass_thread is None:
+            self._latched = None
+        self._in_hook = True
+        error: Exception | None = None
+        try:
+            call()
+        except Exception as exc:
+            error = exc
+        finally:
+            self._in_hook = False
+        if self._latched is not None:
+            raise self._latched
+        return error
+
+    def attempt_starting(self, local: "RunningAttempt") -> Exception | None:
+        """Run the algorithm's ``attempt_starting`` for an attempt whose runner has not run yet.
+
+        :param local: The attempt's provisional record (in the manager's running attempts, still starting).
+        :return: What the hook raised, which vetoes the launch, or ``None``.
+        :raises Exception: The owner loss or manager-internal error latched by the hook's interface calls.
+        """
+
+        local.announced = True
+        view = self._live(local)
+        error = self._hook(lambda: self._algorithm.attempt_starting(self, view))
+        if isinstance(error, LaunchVeto):
+            name = self._manager.scheduling_name
+            _LOGGER.info(
+                "scheduling algorithm %s vetoed attempt %s of %s: %s",
+                name,
+                local.attempt_id,
+                local.owned.job_key,
+                error,
+                extra=self._manager._event("attempt_vetoed", local.owned, attempt_id=local.attempt_id, algorithm=name),
+            )
+        elif error is not None:
+            self._report_error(error, hook="attempt_starting")
+        return error
+
+    def attempt_ended(self, local: "RunningAttempt", ending: AttemptEnding, *, quiet: bool = False) -> None:
+        """Run the algorithm's ``attempt_ended``, once, for an attempt ``attempt_starting`` saw (advisory).
+
+        The attempt's result is already committed: only an owner loss the hook's interface calls produced
+        propagates; a manager-internal error they produced is reported and leaves the committed result alone.
+
+        :param local: The attempt's record.
+        :param ending: How it ended.
+        :param quiet: Raise nothing, not even a latched owner loss (fail-stop, or an error already propagating).
+        :raises httk.workflow._kernel.OwnerLost: Without *quiet*, when the hook's interface calls observed the loss
+            of the manager's ownership.
+        """
+
+        if not local.announced:
+            return
+        local.announced = False
+        try:
+            view = self._live(local)
+            error = self._hook(lambda: self._algorithm.attempt_ended(self, view, ending))
+        except _kernel.OwnerLost:
+            if quiet:
+                return
+            raise
+        except Exception as exc:
+            if self._latched is exc:
+                # Not the pass's: it ends here.
+                self._latched = None
+            if not quiet:
+                name = self._manager.scheduling_name
+                _LOGGER.error(
+                    "the manager failed while scheduling algorithm %s observed the end of attempt %s: %s",
+                    name,
+                    local.attempt_id,
+                    exc,
+                    exc_info=exc,
+                    extra=self._manager._event("scheduling_failed", algorithm=name, hook="attempt_ended"),
+                )
+            return
+        if error is not None:
+            self._report_error(error, hook="attempt_ended")
 
     # -- queries ------------------------------------------------------------------------------------------------------
 
@@ -353,6 +465,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
         memo: ReadyMemo = {}
         now = self.now()
         jobs: list[ReadyJob] = []
+        blocked: list[tuple[tuple[int, str], BlockedJob]] = []
         refs_by_id: dict[str, _kernel.JobRef] = {}
         for ref in refs:
             loaded, ctime = _manager_scheduling.read_ready_memoized(manager, ref, memo)
@@ -363,11 +476,13 @@ class ManagerSchedulingInterface(SchedulingInterface):
             requirement, blocker = _manager_scheduling.assess(manager, job, doc)
             if blocker is not None:
                 _LOGGER.debug("skipping ready job %s: %s %s", ref.job_key, *blocker)
+                blocked.append(((ref.priority, ref.cursor), _blocked_view(ref, job, doc, blocker)))
                 continue
             assert requirement is not None
             refs_by_id[ref.job_id] = ref
             jobs.append(_ready_view(ref, job, doc, requirement, since))
         manager._ready_memo = memo
+        self._blocked = tuple(view for _key, view in sorted(blocked, key=lambda item: item[0]))
         if manager._cursor is None:
             # A rotation ended: forget the jobs not seen in the last two full rotations (they left ready).
             self._rotation += 1
@@ -388,22 +503,47 @@ class ManagerSchedulingInterface(SchedulingInterface):
         entry[2] = self._rotation
         return entry[0]
 
-    def blocked_jobs(self) -> tuple[tuple[ReadyJob, Blocker], ...]:
-        """Not available yet.
+    def blocked_jobs(self) -> tuple[BlockedJob, ...]:
+        """Return the jobs of the current window this manager may not run, with why (a pass operation).
 
-        :return: Never.
+        :return: The jobs, in ``(priority, order_key)`` order.
+        :raises httk.workflow.scheduling.SchedulingError: Outside the algorithm's ``schedule``.
         """
 
-        _later("blocked_jobs")
+        self._in_pass("blocked_jobs")
+        self.ready_jobs()
+        return self._blocked
 
     def refresh(self, job: ReadyJob) -> ReadyJob | Blocker | None:
-        """Not available yet.
+        """Re-read one ready job without claiming it: one locate, one read.
 
-        :param job: The job.
-        :return: Never.
+        :param job: The job's earlier view.
+        :return: Its current view, its blocker, or ``None`` when it is no longer ready.
+        :raises httk.workflow.scheduling.SchedulingError: Outside the algorithm's ``schedule`` and the attempt hooks.
         """
 
-        _later("refresh")
+        self._in_callback("refresh")
+        job_id, placement = job.job_id, PurePosixPath(job.definition.placement)
+        return self._guarded(lambda: self._refresh(job_id, placement))
+
+    def _refresh(self, job_id: str, placement: PurePosixPath) -> ReadyJob | Blocker | None:
+        ref = _kernel.locate(self._manager.workspace, job_id, placement_hint=placement, include_owned=False)
+        return None if ref is None or ref.state != "ready" else self._view(ref)
+
+    def _view(self, ref: _kernel.JobRef) -> ReadyJob | Blocker | None:
+        # One ready job read and assessed now; inside a pass its reference serves a later start of the pass.
+        manager = self._manager
+        loaded, ctime = _manager_scheduling.read_ready_memoized(manager, ref, {})
+        if loaded is None:
+            return None
+        job, doc = loaded
+        requirement, blocker = _manager_scheduling.assess(manager, job, doc)
+        if blocker is not None:
+            return blocker
+        assert requirement is not None
+        if self._pass_thread is not None:
+            self._refs[ref.job_id] = ref
+        return _ready_view(ref, job, doc, requirement, self._waiting_since(ref.job_id, doc, ctime, self.now()))
 
     def fits(self, job: ReadyJob, *, released: Sequence[LiveAttempt] = ()) -> bool:
         """Return whether the job's requirement fits the free resources.
@@ -414,8 +554,9 @@ class ManagerSchedulingInterface(SchedulingInterface):
         """
 
         # The plugin's arguments are read outside the guard: a bug there is the plugin's, never latched.
-        requirement = dict(job.requirement)
-        ids = frozenset(attempt.attempt_id for attempt in released)
+        return self._fits(dict(job.requirement), frozenset(attempt.attempt_id for attempt in released))
+
+    def _fits(self, requirement: dict[str, int], ids: frozenset[str]) -> bool:
         if ids:
             return self._guarded(lambda: _manager_scheduling.fits_free(*self._what_if(ids), requirement))
         key = tuple(sorted(requirement.items()))
@@ -468,7 +609,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
 
         requirement = dict(job.requirement)
         ids = frozenset(attempt.attempt_id for attempt in released)
-        if self._manager._inventory is None or not self.fits(job, released=released):
+        if self._manager._inventory is None or not self._fits(requirement, ids):
             return None
         return self._guarded(lambda: _planned(self._what_if(ids)[1], requirement))
 
@@ -482,16 +623,6 @@ class ManagerSchedulingInterface(SchedulingInterface):
 
     def _live(self, local: "RunningAttempt") -> LiveAttempt:
         job, doc = local.job, local.doc
-        stopping: StopCause | None = (
-            "cancel"
-            if local.cancel is not None
-            else "timeout"
-            if local.timed_out
-            else "drain"
-            if local.interrupted
-            else None
-        )
-        requeues = "owner_lost" in job.retry_policy.retry_on and doc is not None and retry_budget_available(job, doc)
         return LiveAttempt(
             attempt_id=local.attempt_id,
             job_id=job.id,
@@ -513,9 +644,9 @@ class ManagerSchedulingInterface(SchedulingInterface):
             launch=local.launch,
             confined=local.launches is not None,
             suspended=False,
-            stopping=stopping,
-            requeues_if_stopped=requeues,
-            phase="running",
+            stopping=_stop_cause(local),
+            requeues_if_stopped=_requeues(local),
+            phase="starting" if local.starting else "running",
         )
 
     def pids(self, attempt: LiveAttempt) -> tuple[int, ...]:
@@ -533,7 +664,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
         :param reason: Why, for the census.
         """
 
-        self._in_pass("hold")
+        self._mutating("hold")
         self._hold = str(reason)
 
     def request_wakeup(self, seconds: float) -> None:
@@ -564,7 +695,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
         :raises httk.workflow.scheduling.SchedulingError: Outside the algorithm's ``schedule``.
         """
 
-        self._in_pass("start")
+        self._mutating("start")
         if binding is not None or options is not None:
             # Then the owned job is compared with the view (requirement and job.json digest): stale on a change.
             _later("start with an explicit binding or launch options")
@@ -596,25 +727,67 @@ class ManagerSchedulingInterface(SchedulingInterface):
         return StartResult(status, attempt=self._live(manager._running[attempt_id]))
 
     def stop(self, attempt: LiveAttempt, reason: str, *, allow_failure: bool = False) -> StopResult:
-        """Not available yet.
+        """Stop a running attempt (the drain rule): it ends ``owner_lost``, unclean, unless it publishes an outcome.
 
         :param attempt: The attempt.
-        :param reason: Why.
+        :param reason: Why, for the job's failure message.
         :param allow_failure: Stop it even when that fails the job.
-        :return: Never.
+        :return: How it ended.
+        :raises httk.workflow.scheduling.SchedulingError: Outside the algorithm's ``schedule``.
         """
 
-        _later("stop")
+        self._mutating("stop")
+        attempt_id, reason = attempt.attempt_id, str(reason)
+        return self._guarded(lambda: self._stop(attempt_id, reason, allow_failure))
+
+    def _stop(self, attempt_id: str, reason: str, allow_failure: bool) -> StopResult:
+        manager = self._manager
+        local = manager._running.get(attempt_id)
+        if local is None:
+            return StopResult("ended")
+        if local.process.poll() is not None:
+            return StopResult("ended", detail="the runner exited; its process group is being reaped")
+        if (cause := _stop_cause(local)) is not None:
+            return StopResult("already_stopping", detail=cause)
+        if not allow_failure and not _requeues(local):
+            return StopResult("would_fail", detail="owner_lost is not retried for the job or its budgets are spent")
+        manager._preempt_attempt(local, reason)
+        self._changed = True
+        return StopResult("stopping")
 
     def set_priority(self, job: ReadyJob, priority: int) -> PriorityResult:
-        """Not available yet.
+        """Change a ready job's priority durably: claim, reconcile and release it under *priority*.
 
         :param job: The job.
-        :param priority: The new priority.
-        :return: Never.
+        :param priority: The new priority, from 0 to 999.
+        :return: How it ended.
+        :raises ValueError: For a priority outside 0 to 999.
+        :raises httk.workflow.scheduling.SchedulingError: Outside the algorithm's ``schedule``.
         """
 
-        _later("set_priority")
+        self._mutating("set_priority")
+        if isinstance(priority, bool) or not isinstance(priority, int) or not 0 <= priority <= 999:
+            raise ValueError(f"a priority must be an integer from 0 to 999: {priority!r}")
+        if job.priority == priority:
+            return PriorityResult("unchanged")
+        job_id, placement = job.job_id, PurePosixPath(job.definition.placement)
+        return self._guarded(lambda: self._set_priority(job_id, placement, priority))
+
+    def _set_priority(self, job_id: str, placement: PurePosixPath, priority: int) -> PriorityResult:
+        manager = self._manager
+        ref = self._refs.pop(job_id, None)
+        if ref is None:
+            ref = _kernel.locate(manager.workspace, job_id, placement_hint=placement, include_owned=False)
+            if ref is None or ref.state != "ready":
+                return PriorityResult("lost", detail="the job is no longer ready")
+        released = manager._claim_and_reprioritize(ref, priority)
+        self._changed |= released != "lost"
+        if isinstance(released, str):
+            return PriorityResult(released)
+        view = self._view(released)
+        if isinstance(view, ReadyJob):
+            return PriorityResult("changed", job=view)
+        return PriorityResult("changed", detail=None if view is None else "no longer eligible here: " + " ".join(view))
 
     def suspend(self, attempt: LiveAttempt) -> ControlResult:
         """Not available yet.
@@ -644,6 +817,38 @@ class ManagerSchedulingInterface(SchedulingInterface):
         """
 
         _later("rebind")
+
+
+def _stop_cause(local: "RunningAttempt") -> StopCause | None:
+    # In the precedence _finish_attempt classifies by: a cancel wins, a scheduling stop sits before the drain.
+    if local.cancel is not None:
+        return "cancel"
+    if local.timed_out:
+        return "timeout"
+    if local.preempted is not None:
+        return "scheduling"
+    if local.interrupted:
+        return "drain"
+    # The runner exited; the attempt ends once its process group is gone.
+    return "exiting" if local.process.poll() is not None else None
+
+
+def _requeues(local: "RunningAttempt") -> bool:
+    # Whether an owner_lost ending would be retried: the predicate failure_intent applies (budget override included).
+    job, doc = local.job, local.doc
+    return "owner_lost" in job.retry_policy.retry_on and doc is not None and retry_budget_available(job, doc)
+
+
+def _blocked_view(ref: _kernel.JobRef, job: "JobDefinition", doc: "StateDoc | None", blocker: Blocker) -> BlockedJob:
+    return BlockedJob(
+        job_id=ref.job_id,
+        job_key=ref.job_key,
+        priority=ref.priority,
+        placement=placement_text(job.placement),
+        blocker=blocker,
+        definition=job,
+        state=doc,
+    )
 
 
 def _ready_view(

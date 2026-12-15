@@ -516,7 +516,13 @@ def test_a_request_during_a_drain_is_refused(bench: _Bench) -> None:
 
 def _attempt(**overrides: Any) -> SimpleNamespace:
     process = SimpleNamespace(poll=lambda: None)
-    values: dict[str, Any] = {"cancel": None, "timed_out": False, "interrupted": False, "process": process}
+    values: dict[str, Any] = {
+        "cancel": None,
+        "timed_out": False,
+        "preempted": None,
+        "interrupted": False,
+        "process": process,
+    }
     values.update(overrides)
     return SimpleNamespace(**values)
 
@@ -527,6 +533,7 @@ def _attempt(**overrides: Any) -> SimpleNamespace:
         (_attempt(), False, None, False, None),
         (_attempt(cancel=object()), False, None, False, "being cancelled"),
         (_attempt(timed_out=True), False, None, False, "maxtime"),
+        (_attempt(preempted="make room"), False, None, False, "scheduling algorithm stopped"),
         (_attempt(interrupted=True), False, None, False, "draining"),
         (_attempt(), True, None, False, "draining"),
         (_attempt(process=SimpleNamespace(poll=lambda: 0)), False, None, False, "process exited"),

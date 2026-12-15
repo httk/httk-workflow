@@ -113,10 +113,6 @@ def test_actions_are_legal_only_inside_schedule_and_later_ones_are_not_implement
         (job,) = interface.ready_jobs()
         anything = cast(Any, None)
         calls = {
-            "stop": lambda: interface.stop(anything, "test"),
-            "set_priority": lambda: interface.set_priority(job, 1),
-            "refresh": lambda: interface.refresh(job),
-            "blocked_jobs": interface.blocked_jobs,
             "suspend": lambda: interface.suspend(anything),
             "resume": lambda: interface.resume(anything),
             "rebind": lambda: interface.rebind(anything, frozenset({0})),
@@ -146,7 +142,7 @@ def test_actions_are_legal_only_inside_schedule_and_later_ones_are_not_implement
         # Queries work outside a pass, without caching anything.
         assert interface.fits(job) and interface.has_room() and interface.workers_free() == 1
         assert not interface._fit_memo
-    assert len(raised) == 9
+    assert len(raised) == 5
     assert h.only(ws, "ready").job_id == job.job_id
 
 

@@ -450,6 +450,8 @@ def _attempt_stop_reason(manager: Any, attempt: Any) -> str | None:
         return "the attempt is being cancelled"
     if attempt.timed_out:
         return "the attempt exceeded its maxtime"
+    if attempt.preempted is not None:
+        return "the scheduling algorithm stopped the attempt"
     if attempt.interrupted or manager._draining:
         return "the manager is draining"
     if attempt.process.poll() is not None:
