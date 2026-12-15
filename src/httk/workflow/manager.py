@@ -1637,7 +1637,9 @@ class TaskManager:
             while True:
                 known = {pid for pid, _ in recorded}
                 unseen = [pid for pid in self._scope(local) if pid not in known]
-                if recorded and not unseen:
+                if not unseen:
+                    if not recorded:
+                        problem = "its scope has no live process"
                     break
                 if time.monotonic() >= deadline:
                     problem = f"new processes {', '.join(map(str, unseen))} kept appearing in its scope"

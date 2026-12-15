@@ -244,6 +244,23 @@ def test_limit_stopping_and_ended(tmp_path: Path, strays: list[int]) -> None:
         assert _pass(manager, algorithm, lambda interface: interface.resume(attempt)).status == "ended"
 
 
+def test_an_empty_scope_fails_at_once(tmp_path: Path, strays: list[int], monkeypatch: pytest.MonkeyPatch) -> None:
+    ws = h.workspace(tmp_path / "workspace")
+    _installed, (first,) = _queue(ws, tmp_path, ("first",))
+    algorithm = _Scripted({})
+    with TaskManager(ws, heartbeat_interval=0.01, cancel_grace_seconds=1.0, scheduling=algorithm) as manager:
+        attempt = cast(LiveAttempt, _pass(manager, algorithm, _start_first).attempt)
+        _pids(tmp_path, first, strays)
+        monkeypatch.setattr(manager, "_scope", lambda local: ())
+        began = time.monotonic()
+        result = _pass(manager, algorithm, _suspend_only)
+        assert (result.status, result.detail) == ("failed", "its scope has no live process")
+        assert time.monotonic() - began < 0.5
+        assert not _record(manager, attempt).exists()
+        monkeypatch.undo()
+        _kill_and_reap(manager)
+
+
 def test_suspend_is_unsupported_off_this_host_and_with_a_launch_prefix(tmp_path: Path, strays: list[int]) -> None:
     ws = h.workspace(tmp_path / "workspace")
     installed, (remote,) = _queue(ws, tmp_path, ("remote",), resources={"procs": 1})
