@@ -127,12 +127,29 @@ class ResourceBinding:
 
 @dataclass(frozen=True)
 class LaunchOptions:
-    """Steering of one attempt's launch, beyond its binding.
+    """Steering of one attempt's launch, beyond its binding; :meth:`SchedulingInterface.start` validates it
+    before claiming the job and raises :class:`ValueError` for options that cannot apply.
 
-    :param environment: Extra runner environment variables (names must not start with ``HTTK_``).
-    :param cpus: The CPU affinity of the launcher, for attempts whose binding has no CPU slot identities.
-    :param wrapper: An argv the launcher executes before the attempt's command; it must exec its arguments.
-    :param launch_arguments: Arguments appended to the rendered parallel-launch prefix.
+    Limitation: steering at start (the hooks, *wrapper*, *cpus*, *environment*) applies to the runner's process
+    tree; the ranks of a confined attempt's parallel launches, started later by the manager, are steered only
+    through *launch_arguments*.
+
+    :param environment: Extra runner environment variables, merged over the manager's runner environment and
+        winning over its own values (such as ``PATH`` or the GPU-hiding ``CUDA_VISIBLE_DEVICES`` of an attempt
+        given no GPUs): names are variable names not starting with ``HTTK_``, values strings without NUL. For a
+        confined attempt, a variable the confinement would drop or replace (``HOME``, ``TMPDIR``, ``SLURM_*``,
+        ``PMI_*``, ...) is refused; it does not reach the ranks of confined parallel launches.
+    :param cpus: The CPU affinity of the launcher, set before its gate opens, for attempts whose binding has no
+        CPU slot identities on this host (a subset of :attr:`ManagerView.permitted_cpus`); where it has them, the
+        binding's ``cpu_slots`` choose the CPUs and pin the attempt even without ``manager.bind_cpus``.
+    :param wrapper: An argv the launcher execs after its gate opens and before the attempt's sandbox and command,
+        outside the sandbox, in the same process and session with the same descriptors, with the working
+        directory ``/``; it must exec its remaining arguments (for example
+        ``("numactl", "--cpunodebind=0", "--")``), and the attempt's working directory is entered after it. Its
+        program is resolved to an absolute path with the manager's ``PATH``. ``None`` or empty: no wrapper.
+    :param launch_arguments: Arguments added to the rendered parallel-launch prefix, at a
+        ``{launch_arguments}`` word of ``manager.launch_template`` or else at its end; no effect without a
+        rendered prefix.
     """
 
     environment: Mapping[str, str] = field(default_factory=lambda: _EMPTY)
@@ -368,7 +385,8 @@ class StartResult:
 
     :param status: How the start ended; ``started`` confirms admission, not runner success. ``stale`` arises
         only for a start with an explicit binding or launch options, when the owned job's requirement or
-        ``job.json`` digest no longer matches the view. ``vetoed`` means
+        ``job.json`` digest no longer matches the view, or the binding or environment no longer validates
+        against it. ``vetoed`` means
         :meth:`SchedulingAlgorithm.attempt_starting` raised: the job went back to ``ready`` without charging an
         attempt, and its next launch reuses the attempt id.
     :param attempt: The started attempt, with ``started``.
@@ -579,10 +597,16 @@ class SchedulingInterface(ABC):
 
     @abstractmethod
     def pids(self, attempt: LiveAttempt) -> tuple[int, ...]:
-        """Return the processes of the attempt's execution scope on this host.
+        """Return the processes of the attempt's execution scope on this host (legal in a pass and in the hooks).
+
+        The scope is the launcher, its process group and session, every process whose parent chain reaches it
+        and every process whose initial environment carries the attempt's control directory, among the
+        processes of the manager's uid. It is best effort: a process of the job that starts a new session and
+        scrubs its environment leaves it, and any process carrying the attempt's control-directory variable counts
+        as its own.
 
         :param attempt: The attempt.
-        :return: The pids.
+        :return: The pids, empty once it ended.
         """
 
     @abstractmethod
@@ -613,10 +637,18 @@ class SchedulingInterface(ABC):
         decided for the view, a job whose requirement or ``job.json`` digest
         changed meanwhile is released untouched instead (``stale``).
 
+        An explicit *binding* needs a node inventory and names node shares as
+        :meth:`default_binding` returns them (whose output it accepts
+        unchanged); it is reserved by the slot and GPU identities it names.
+        Shares that do not match the job's requirement or the nodes raise
+        :class:`ValueError` before the claim; resources that are taken now give
+        ``no_room`` without claiming.
+
         :param job: The job.
         :param binding: The exact binding to reserve, or ``None`` for the built-in placement.
         :param options: Launch steering, or ``None``.
         :return: How it ended.
+        :raises ValueError: For a binding or options that cannot apply to the view.
         """
 
     @abstractmethod
@@ -666,11 +698,19 @@ class SchedulingInterface(ABC):
 
     @abstractmethod
     def rebind(self, attempt: LiveAttempt, cpus: frozenset[int]) -> RebindResult:
-        """Move a running attempt to other CPUs.
+        """Move a running attempt to other CPUs (legal in a pass and in the hooks).
+
+        Every thread of every process of the attempt's execution scope (:meth:`pids`) gets the affinity *cpus*.
+        The scope is best effort (see :meth:`pids`). Where the attempt's share has CPU slot identities, *cpus*
+        must be exactly a union of as many whole slots as it holds, each its own or free, and its reservation
+        moves to them. The attempt's ``binding.json`` and runner context keep their launch-time values.
+        ``unsupported`` for an attempt still starting (steer it through :meth:`start`), with a rendered
+        parallel-launch prefix or confined launches, or not solely on this host.
 
         :param attempt: The attempt.
-        :param cpus: The CPUs.
+        :param cpus: The CPUs, a non-empty subset of :attr:`ManagerView.permitted_cpus`.
         :return: How it ended.
+        :raises ValueError: For CPUs outside that set or, on slotted nodes, not such a union of slots.
         """
 
 

@@ -107,6 +107,7 @@ class LaunchContext:
     :param mem: The attempt's ``mem`` requirement, or ``None``.
     :param mpi: The effective ``manager.launch_mpi`` plugin of the scheduler default, or ``None``.
     :param confinement: The rank sandbox settings.
+    :param launch_arguments: Arguments the scheduling algorithm added to every rendered launch prefix.
     """
 
     placement: Placement
@@ -117,6 +118,7 @@ class LaunchContext:
     mem: int | None
     mpi: str | None
     confinement: LaunchConfinement
+    launch_arguments: tuple[str, ...] = ()
 
 
 def launch_confinement(settings: ConfineSettings, *, block_userns: bool) -> LaunchConfinement:
@@ -618,6 +620,7 @@ def _start(manager: Any, attempt: Any, state: AttemptLaunches, directory: int, r
                 cpus_per_proc=context.cpus_per_proc,
                 mem=context.mem,
                 mpi=context.mpi,
+                launch_arguments=context.launch_arguments,
             )
             if not prefix:
                 raise ValueError("the launch template renders no launch prefix")

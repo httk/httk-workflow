@@ -115,9 +115,6 @@ def test_actions_are_legal_only_inside_schedule_and_later_ones_are_not_implement
         calls = {
             "suspend": lambda: interface.suspend(anything),
             "resume": lambda: interface.resume(anything),
-            "rebind": lambda: interface.rebind(anything, frozenset({0})),
-            "pids": lambda: interface.pids(anything),
-            "start_binding": lambda: interface.start(job, binding=ResourceBinding((), None)),
         }
         for name, call in calls.items():
             with pytest.raises(NotImplementedError, match="later version"):
@@ -142,7 +139,7 @@ def test_actions_are_legal_only_inside_schedule_and_later_ones_are_not_implement
         # Queries work outside a pass, without caching anything.
         assert interface.fits(job) and interface.has_room() and interface.workers_free() == 1
         assert not interface._fit_memo
-    assert len(raised) == 5
+    assert len(raised) == 2
     assert h.only(ws, "ready").job_id == job.job_id
 
 

@@ -14,13 +14,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Self
 
-from ._allocation import Allocation, Node
+from ._allocation import Allocation, Node, format_cpulist, parse_cpulist
 from ._scheduler import scheduler_for
 
 #: The requirement labels an inventory places, checked in this order when
 #: reporting which one can never fit.
 INVENTORY_LABELS = ("nodes", "procs", "gpus", "mem")
 _PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_ARGUMENTS = "{launch_arguments}"
 
 
 @dataclass(frozen=True)
@@ -93,10 +94,13 @@ class _Free:
         return NodeShare(self.node.host, procs, mem, gpus, ids, slots, whole)
 
     def reserve(self, share: NodeShare) -> None:
+        # By identity: the share names the slots and ids it takes.
         if self.cpu_slots is not None:
-            del self.cpu_slots[: share.procs]
+            for slot in share.cpu_slots or ():
+                self.cpu_slots.remove(slot)
         if self.gpu_ids is not None:
-            del self.gpu_ids[: share.gpus]
+            for gpu in share.gpu_ids or ():
+                self.gpu_ids.remove(gpu)
         self.procs -= share.procs
         self.gpus -= share.gpus
         if self.mem is not None and share.mem is not None:
@@ -185,6 +189,17 @@ class Inventory:
             "mem": sum(free.mem or 0 for free in self.nodes),
         }
         return {label: value for label, value in totals.items() if label in self.labels}
+
+
+def on_host(node: Node, hostname: str) -> bool:
+    """Return whether an allocation node is the host named *hostname* (by the probe, full or short name).
+
+    :param node: The node.
+    :param hostname: The host name.
+    :return: Whether it is that host.
+    """
+
+    return node.local or node.host == hostname or node.host.split(".")[0] == hostname.split(".")[0]
 
 
 def _total(nodes: Sequence[Node], label: str) -> int:
@@ -384,6 +399,122 @@ def assign(inventory: Inventory, requirement: Mapping[str, int]) -> Placement | 
     return Placement(tuple(share for _, share in shares), variable)
 
 
+def validate_placement(inventory: Inventory, requirement: Mapping[str, int], placement: Placement) -> str | None:
+    """Check an explicit placement against a requirement and the inventory, before :func:`reserve_exact`.
+
+    Shapes no reservation could ever satisfy raise: no share, an unknown or repeated host, negative counts or
+    counts beyond the node, identities (``cpu_slots``, ``gpu_ids``) given although the node does not know them
+    or missing although it does, not matching the counts, repeated or not the node's, ``mem`` given where the
+    attempt's memory is not placed (the inventory places it only when every node knows its memory) or missing
+    where it is, whole shares that are not the node's full ``procs``, ``gpus`` and ``mem`` or whose number is
+    not the requirement's ``nodes``, GPUs on a node without processor slots when the requirement has ``procs``,
+    and totals that differ from the requirement (whole shares: that fall short of it). Resources that are taken
+    now are reported instead.
+
+    :param inventory: The inventory.
+    :param requirement: The attempt's effective requirement.
+    :param placement: The placement.
+    :return: Why it cannot be reserved now, or ``None`` when it can.
+    :raises ValueError: If the placement does not match the requirement or the nodes.
+    """
+
+    by_host = {free.node.host: free for free in inventory.nodes}
+    procs, gpus, count = (requirement.get(name, 0) for name in ("procs", "gpus", "nodes"))
+    mem = requirement.get("mem") if "mem" in inventory.labels else None
+    shares = placement.nodes
+    hosts = [share.host for share in shares]
+    if not shares:
+        raise ValueError("a binding needs at least one node share")
+    if len(set(hosts)) != len(hosts):
+        raise ValueError(f"a binding names a host more than once: {', '.join(hosts)}")
+    if sum(share.whole for share in shares) != count or (count and len(shares) != count):
+        raise ValueError(f"a requirement of nodes={count} takes exactly {count} whole node shares and no others")
+    problems: list[str] = []
+    for share in shares:
+        free = by_host.get(share.host)
+        if free is None:
+            raise ValueError(f"unknown host {share.host!r}")
+        node, host = free.node, share.host
+        if min(share.procs, share.gpus, share.mem or 0) < 0:
+            raise ValueError(f"{host}: negative counts")
+        if not share.whole and (share.mem is None) != (mem is None):
+            raise ValueError(f"{host}: mem is given exactly when the attempt's mem is placed on the nodes")
+        if share.procs > node.procs or share.gpus > node.gpus or (share.mem or 0) > (node.mem or 0):
+            raise ValueError(f"{host}: more than the node has")
+        if share.whole and (share.procs, share.gpus, share.mem) != (node.procs, node.gpus, node.mem):
+            raise ValueError(f"{host}: a whole share takes the node's full procs, gpus and mem")
+        if procs and share.gpus and not share.procs:
+            raise ValueError(f"{host}: GPUs go only on nodes that also get processor slots")
+        for label, ids, known, wanted, available in (
+            ("cpu_slots", share.cpu_slots, node.cpu_slots, share.procs, free.cpu_slots),
+            ("gpu_ids", share.gpu_ids, node.gpu_ids, share.gpus, free.gpu_ids),
+        ):
+            if (ids is None) != (known is None):
+                raise ValueError(f"{host}: {label} are given exactly when the node knows them")
+            if ids is None or known is None or available is None:
+                continue
+            if len(ids) != wanted or len(set(ids)) != len(ids) or not set(ids) <= set(known):
+                raise ValueError(f"{host}: {label} must be {wanted} distinct ones of the node's")
+            if taken := [item for item in ids if item not in available]:
+                problems.append(f"{host}: {label} {', '.join(taken)} are taken")
+        if share.whole and not free.idle:
+            problems.append(f"{host} is not idle")
+        elif not share.whole and (
+            free.whole or share.procs > free.procs or share.gpus > free.gpus or (share.mem or 0) > (free.mem or 0)
+        ):
+            problems.append(f"{host} has not that much free")
+    totals = (
+        sum(share.procs for share in shares),
+        sum(share.gpus for share in shares),
+        sum(share.mem or 0 for share in shares),
+    )
+    needed = (procs, gpus, mem or 0)
+    if any(total < need for total, need in zip(totals, needed, strict=True)) or (not count and totals != needed):
+        raise ValueError(
+            f"the shares total procs={totals[0]}, gpus={totals[1]}, mem={totals[2]}; the requirement is "
+            f"procs={procs}, gpus={gpus}, mem={mem or 0}" + (" at least" if count else "")
+        )
+    return "; ".join(problems) or None
+
+
+def reserve_exact(inventory: Inventory, placement: Placement) -> None:
+    """Reserve a placement :func:`validate_placement` accepted, by the slots and ids it names.
+
+    :param inventory: The inventory.
+    :param placement: The placement.
+    """
+
+    by_host = {free.node.host: free for free in inventory.nodes}
+    for share in placement.nodes:
+        by_host[share.host].reserve(share)
+
+
+def swap_slots(inventory: Inventory, share: NodeShare, cpus: frozenset[int]) -> NodeShare:
+    """Move one reserved share to the CPU slots that make up *cpus*, freeing those it no longer uses.
+
+    :param inventory: The inventory the share is reserved in.
+    :param share: The share, on a node that knows its slots.
+    :param cpus: The CPUs: exactly a union of as many whole slots as the share holds, each its own or free.
+    :return: The share with the new slots.
+    :raises ValueError: If *cpus* is not such a union.
+    """
+
+    free = next(free for free in inventory.nodes if free.node.host == share.host)
+    assert free.node.cpu_slots is not None and free.cpu_slots is not None and share.cpu_slots is not None
+    usable = set(share.cpu_slots) | set(free.cpu_slots)
+    slots = tuple(slot for slot in free.node.cpu_slots if slot in usable and parse_cpulist(slot) <= cpus)
+    if len(slots) != len(share.cpu_slots) or set[int]().union(*(parse_cpulist(slot) for slot in slots)) != cpus:
+        raise ValueError(
+            f"CPUs {format_cpulist(cpus)} are not a union of {len(share.cpu_slots)} whole CPU slots of {share.host} "
+            "that are the attempt's own or free"
+        )
+    free.cpu_slots = _restore(free.node.cpu_slots, free.cpu_slots, share.cpu_slots)
+    assert free.cpu_slots is not None
+    for slot in slots:
+        free.cpu_slots.remove(slot)
+    return replace(share, cpu_slots=slots)
+
+
 def _restore(
     base: tuple[str, ...] | None, free: list[str] | None, returned: tuple[str, ...] | None
 ) -> list[str] | None:
@@ -477,6 +608,7 @@ def render_launch(
     cpus_per_proc: int = 1,
     mem: int | None = None,
     mpi: str | None = None,
+    launch_arguments: Sequence[str] = (),
 ) -> list[str] | None:
     """Return the launch prefix a runner puts before its parallel command.
 
@@ -484,10 +616,12 @@ def render_launch(
     word list and ``{procs}``, ``{nodes}``, ``{hosts}``, ``{nodefile}``,
     ``{gpus}``, ``{mem}`` (MB on the first node, or empty) and
     ``{cpus_per_proc}`` are substituted in each word; other braces stay as
-    written. Without one, the allocation scheduler supplies its default step
-    arguments from the placement and normalized allocation metadata, with
-    *mpi* as the step's MPI plugin; the template owns its argv, so *mpi* is
-    ignored with one.
+    written. A word that is exactly ``{launch_arguments}`` becomes the
+    *launch_arguments* (zero or more words); without that word they are
+    appended. Without a template, the allocation scheduler supplies its default
+    step arguments from the placement and normalized allocation metadata, with
+    *mpi* as the step's MPI plugin, followed by the *launch_arguments*; the
+    template owns its argv, so *mpi* is ignored with one.
 
     :param placement: The attempt's placement.
     :param kind: The allocation kind.
@@ -498,6 +632,7 @@ def render_launch(
     :param mem: The attempt's ``mem`` requirement, the step memory when the
         shares carry none because the inventory does not place memory.
     :param mpi: The ``manager.launch_mpi`` plugin of the default step, or ``None``.
+    :param launch_arguments: Further launch arguments the scheduling algorithm chose.
     :return: The prefix, or ``None`` when no default scheduler step applies.
     :raises ValueError: If the template is invalid or the scheduler cannot launch the placement.
     """
@@ -522,10 +657,21 @@ def render_launch(
                 raise ValueError(f"unknown launch template placeholder {match.group(0)}")
             return values[match.group(1)]
 
-        return [_PLACEHOLDER.sub(substitute, token) for token in shlex.split(template)]
+        words: list[str] = []
+        placed = False
+        for token in shlex.split(template):
+            if token == _ARGUMENTS:
+                words.extend(launch_arguments)
+                placed = True
+            elif _ARGUMENTS in token:
+                raise ValueError(f"the launch template placeholder {_ARGUMENTS} must be a word of its own")
+            else:
+                words.append(_PLACEHOLDER.sub(substitute, token))
+        return words if placed else [*words, *launch_arguments]
     scheduler = scheduler_for(kind)
     if scheduler is None:
         return None
-    return scheduler.step_argv(
+    argv = scheduler.step_argv(
         placement, nodefile=nodefile, gpus_present=gpus_present, cpus_per_proc=cpus_per_proc, mem=mem, mpi=mpi
     )
+    return None if argv is None else [*argv, *launch_arguments]

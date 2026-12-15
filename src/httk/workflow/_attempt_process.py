@@ -39,6 +39,7 @@ def start_gated(
     confined: bool,
     sandbox: PreparedSandbox | None,
     runner_fd: int | None,
+    wrapper: Sequence[str] = (),
 ) -> subprocess.Popen[bytes]:
     """Start the launcher of one attempt, blocked on its gate, in a new session.
 
@@ -53,21 +54,20 @@ def start_gated(
     :param confined: Whether the attempt is confined; a confined attempt gets no terminal input.
     :param sandbox: The prepared sandbox, or ``None`` for an unconfined attempt.
     :param runner_fd: The verified runner's descriptor to pass through, or ``None``.
+    :param wrapper: An argv the launcher execs after the gate and before the sandbox, outside it, in the same
+        process, session and descriptors; it must exec its arguments. With one, the launcher and the wrapper run
+        in ``/`` (the working directory is the job's to write) and a trusted step after the wrapper enters *cwd*.
     :return: The launcher process, whose pid is also its process group.
     """
 
+    # The gate stays outside the sandbox: the launcher execs Bubblewrap, which keeps the launcher's process group.
+    inner = [*(sandbox.argv if sandbox is not None else ()), *command]
+    if wrapper:
+        # Run by path in isolated mode, so nothing it loads resolves from the working directory or the environment.
+        inner = [*wrapper, sys.executable, "-I", str(_LAUNCHER), "--chdir", os.path.abspath(cwd), "--", *inner]
     return subprocess.Popen(
-        [
-            sys.executable,
-            str(_LAUNCHER),
-            str(gate_read),
-            "--",
-            # The gate stays outside the sandbox: the launcher execs
-            # Bubblewrap, which keeps the launcher's process group.
-            *(sandbox.argv if sandbox is not None else ()),
-            *command,
-        ],
-        cwd=cwd,
+        [sys.executable, str(_LAUNCHER), str(gate_read), "--", *inner],
+        cwd="/" if wrapper else cwd,
         env=environment,
         # A confined attempt gets no terminal input to inject into.
         stdin=subprocess.DEVNULL if confined else None,

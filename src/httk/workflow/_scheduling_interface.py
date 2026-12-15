@@ -4,16 +4,28 @@ import copy
 import logging
 import math
 import os
+import re
+import shutil
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn
 
-from . import _kernel, _manager_scheduling
-from ._allocation import bind_cpus_setting
-from ._manager_binding import Inventory, Placement, _plan, release
+from . import _confine, _kernel, _manager_scheduling
+from ._allocation import bind_cpus_setting, format_cpulist
+from ._attempt_scope import scope_pids, set_affinity
+from ._manager_binding import (
+    Inventory,
+    NodeShare,
+    Placement,
+    _plan,
+    release,
+    swap_slots,
+    validate_placement,
+)
 from ._manager_commit import retry_budget_available
 from ._manager_scheduling import ReadyMemo, consumable, current_step, effective_workflow
 from .models import placement_text
@@ -52,8 +64,147 @@ WAKEUP_FLOOR = 0.1
 _ERROR_REPORT_INTERVAL = 60.0
 
 
+_VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
 def _later(name: str) -> NoReturn:
     raise NotImplementedError(f"{name} arrives in a later version of httk-workflow")
+
+
+@dataclass(frozen=True)
+class Steering:
+    """The validated explicit binding and launch options of one start.
+
+    :param expected: The requirement and ``job.json`` digest they were decided for.
+    :param placement: The explicit placement, or ``None`` for the built-in one.
+    :param environment: Extra runner environment variables.
+    :param cpus: The launcher's CPU affinity, or ``None``.
+    :param wrapper: The wrapper argv, its program an absolute path (empty: none).
+    :param launch_arguments: Arguments appended to the rendered launch prefix.
+    """
+
+    expected: tuple[Mapping[str, int], str]
+    placement: Placement | None = None
+    environment: Mapping[str, str] = field(default_factory=dict)
+    cpus: frozenset[int] | None = None
+    wrapper: tuple[str, ...] = ()
+    launch_arguments: tuple[str, ...] = ()
+
+
+def confined_environment_problem(environment: Mapping[str, str]) -> str | None:
+    """Return which extra variables a confined attempt's environment filter would drop or replace, if any.
+
+    :param environment: The extra variables.
+    :return: The problem, or ``None``.
+    """
+
+    filtered = _confine.filtered_attempt_environment(environment)
+    changed = sorted(name for name, value in environment.items() if filtered.get(name) != value)
+    return f"confinement drops or replaces {', '.join(changed)}" if changed else None
+
+
+def permitted_cpus() -> frozenset[int]:
+    """Return the CPUs this process may run on (empty where that is unknown).
+
+    :return: The CPUs.
+    """
+
+    try:
+        return frozenset(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return frozenset[int]()
+
+
+def _requirement(job: ReadyJob) -> dict[str, int]:
+    requirement: object = job.requirement
+    if not isinstance(requirement, Mapping) or not all(
+        isinstance(name, str) and isinstance(value, int) and not isinstance(value, bool)
+        for name, value in requirement.items()
+    ):
+        raise ValueError(f"a job view's requirement must map names to integers: {requirement!r}")
+    return dict(requirement)
+
+
+def _cpus(cpus: object, permitted: frozenset[int]) -> frozenset[int]:
+    if (
+        not isinstance(cpus, (set, frozenset))
+        or not cpus
+        or not all(isinstance(cpu, int) and not isinstance(cpu, bool) for cpu in cpus)
+        or not cpus <= permitted
+    ):
+        raise ValueError(f"cpus must be a non-empty set of the manager's CPUs {format_cpulist(permitted)}: {cpus!r}")
+    return frozenset(cpus)
+
+
+def _words(label: str, value: object) -> tuple[str, ...]:
+    if not isinstance(value, (tuple, list)) or not all(isinstance(word, str) and "\0" not in word for word in value):
+        raise ValueError(f"{label} must be a sequence of strings without NUL: {value!r}")
+    return tuple(value)
+
+
+def _environment(environment: object) -> dict[str, str]:
+    if not isinstance(environment, Mapping):
+        raise ValueError(f"environment must be a mapping: {environment!r}")
+    for name, value in environment.items():
+        if not isinstance(name, str) or not _VARIABLE.fullmatch(name) or name.startswith("HTTK_"):
+            raise ValueError(f"environment names must be variable names not starting with HTTK_: {name!r}")
+        if not isinstance(value, str) or "\0" in value:
+            raise ValueError(f"environment variable {name} must be a string without NUL")
+    return dict(environment)
+
+
+def _wrapper(wrapper: object) -> tuple[str, ...]:
+    if wrapper is None:
+        return ()
+    words = _words("wrapper", wrapper)
+    if not words:
+        return ()
+    # Resolved with the manager's PATH: the launcher's working directory is the job's untrusted run/ directory.
+    found = shutil.which(words[0])
+    if found is None:
+        raise ValueError(f"the wrapper must name an executable program on the manager's PATH: {wrapper!r}")
+    return (os.path.abspath(found), *words[1:])
+
+
+def _identities(value: object) -> tuple[str, ...] | None:
+    if value is not None and (not isinstance(value, tuple) or not all(isinstance(item, str) for item in value)):
+        raise ValueError(f"cpu_slots and gpu_ids must be tuples of strings or None: {value!r}")
+    return value
+
+
+def _placement_of(inventory: Inventory, binding: ResourceBinding) -> Placement:
+    # The plugin gives node shares; the GPU variable comes from the inventory's nodes, as assign() takes it.
+    if not isinstance(binding, ResourceBinding) or not isinstance(binding.nodes, tuple):
+        raise ValueError(f"a binding must be a ResourceBinding of a tuple of NodeBinding: {binding!r}")
+    shares: list[NodeShare] = []
+    for node in binding.nodes:
+        if (
+            not isinstance(node, NodeBinding)
+            or not isinstance(node.host, str)
+            or not isinstance(node.whole, bool)
+            or not all(
+                isinstance(count, int) and not isinstance(count, bool)
+                for count in (node.procs, node.gpus, 0 if node.mem is None else node.mem)
+            )
+        ):
+            raise ValueError(f"a node share needs a host, integer counts and a whole flag: {node!r}")
+        gpu_ids, cpu_slots = _identities(node.gpu_ids), _identities(node.cpu_slots)
+        shares.append(NodeShare(node.host, node.procs, node.mem, node.gpus, gpu_ids, cpu_slots, node.whole))
+    nodes = {free.node.host: free.node for free in inventory.nodes}
+    variable = next(
+        (
+            nodes[share.host].gpu_variable
+            for share in shares
+            if share.gpus and share.host in nodes and nodes[share.host].gpu_variable
+        ),
+        None,
+    )
+    return Placement(tuple(shares), variable)
+
+
+def _marker(local: "RunningAttempt") -> tuple[str, str]:
+    # The attempt's unique runner variable, which marks its processes in /proc (see _attempt_scope).
+    return "HTTK_WORKFLOW_CONTROL_DIR", str(local.control)
 
 
 def resource_binding(placement: Placement) -> ResourceBinding:
@@ -116,6 +267,8 @@ class ManagerSchedulingInterface(SchedulingInterface):
         self._latched: Exception | None = None
         # Whether an attempt hook runs now: mutating actions are refused in it, even during a pass.
         self._in_hook = False
+        # The thread running the current hook: only it may use the hook's interface calls.
+        self._hook_thread: int | None = None
         #: The hold the last pass declared, or ``None`` (also once a tick skipped the pass).
         self.last_hold: str | None = None
         #: The shortest delay requested for the next pass, or ``None``; the manager's next sleep consumes it.
@@ -192,7 +345,10 @@ class ManagerSchedulingInterface(SchedulingInterface):
     def _in_callback(self, name: str) -> None:
         if not self._in_hook:
             self._in_pass(name)
-        elif self._latched is not None:
+            return
+        if self._hook_thread != threading.get_ident():
+            raise SchedulingError(f"{name} is legal only on the thread running the attempt hook")
+        if self._latched is not None:
             raise self._latched
 
     def _guarded[T](self, call: Callable[[], T]) -> T:
@@ -219,14 +375,14 @@ class ManagerSchedulingInterface(SchedulingInterface):
         assert not self._in_hook, "attempt hooks are not re-entrant"
         if self._pass_thread is None:
             self._latched = None
-        self._in_hook = True
+        self._in_hook, self._hook_thread = True, threading.get_ident()
         error: Exception | None = None
         try:
             call()
         except Exception as exc:
             error = exc
         finally:
-            self._in_hook = False
+            self._in_hook, self._hook_thread = False, None
         if self._latched is not None:
             raise self._latched
         return error
@@ -308,15 +464,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
     def _manager_view(self) -> ManagerView:
         manager = self._manager
         settings = manager._effective_settings()
-        try:
-            confined = manager._confine_mode(settings) == "bwrap"
-        except ValueError:
-            confined = False
         allocation = manager.allocation
-        try:
-            permitted = frozenset(os.sched_getaffinity(0))
-        except (AttributeError, OSError):
-            permitted = frozenset[int]()
         return ManagerView(
             manager_id=manager.manager_id,
             hostname=manager.hostname,
@@ -333,12 +481,20 @@ class ManagerSchedulingInterface(SchedulingInterface):
             draining=manager._draining,
             allocation_kind=None if allocation is None else allocation.kind,
             cpus_per_proc=1 if allocation is None else allocation.cpus_per_proc,
-            permitted_cpus=permitted,
+            permitted_cpus=permitted_cpus(),
             has_inventory=manager._inventory is not None,
             cpu_binding=bind_cpus_setting(settings),
-            confined=confined,
+            confined=self._confined(settings),
             cancel_grace_seconds=manager.cancel_grace_seconds,
         )
+
+    def _confined(self, settings: Mapping[str, Any] | None = None) -> bool:
+        # The effective manager.confine; an invalid setting holds confined starts anyway.
+        manager = self._manager
+        try:
+            return manager._confine_mode(manager._effective_settings() if settings is None else settings) == "bwrap"
+        except ValueError:
+            return False
 
     def now(self) -> float:
         """Return the current epoch time in seconds.
@@ -650,13 +806,20 @@ class ManagerSchedulingInterface(SchedulingInterface):
         )
 
     def pids(self, attempt: LiveAttempt) -> tuple[int, ...]:
-        """Not available yet.
+        """Return the processes of the attempt's execution scope on this host (legal in a pass and in the hooks).
 
         :param attempt: The attempt.
-        :return: Never.
+        :return: The pids, empty once it ended.
+        :raises httk.workflow.scheduling.SchedulingError: Outside the algorithm's ``schedule`` and the attempt hooks.
         """
 
-        _later("pids")
+        self._in_callback("pids")
+        attempt_id = attempt.attempt_id
+        return self._guarded(lambda: self._pids(attempt_id))
+
+    def _pids(self, attempt_id: str) -> tuple[int, ...]:
+        local = self._manager._running.get(attempt_id)
+        return () if local is None else scope_pids(local.process.pid, _marker(local))
 
     def hold(self, reason: str) -> None:
         """Declare that this pass deliberately withholds the eligible jobs it did not start.
@@ -686,23 +849,77 @@ class ManagerSchedulingInterface(SchedulingInterface):
     ) -> StartResult:
         """Claim the job and launch its next attempt.
 
-        The job is re-assessed once owned and launched if it is still eligible and fits.
+        The job is re-assessed once owned and launched if it is still eligible and fits. An explicit *binding* and
+        the *options* are validated before the claim (a binding whose resources are taken now is ``no_room``,
+        unclaimed); once owned, a job whose requirement or ``job.json`` digest differs from the view, or whose
+        binding or environment no longer validates, is released untouched (``stale``).
 
         :param job: The job.
-        :param binding: Not available yet: must be ``None``.
-        :param options: Not available yet: must be ``None``.
+        :param binding: The exact node shares to reserve (by their slot and GPU identities), or ``None`` for the
+            built-in placement.
+        :param options: Launch steering, or ``None``.
         :return: How it ended.
+        :raises ValueError: For a binding or options that cannot apply to the view (see
+            :class:`~httk.workflow.scheduling.LaunchOptions`), or a binding without a node inventory.
         :raises httk.workflow.scheduling.SchedulingError: Outside the algorithm's ``schedule``.
         """
 
         self._mutating("start")
-        if binding is not None or options is not None:
-            # Then the owned job is compared with the view (requirement and job.json digest): stale on a change.
-            _later("start with an explicit binding or launch options")
         job_id, placement = job.job_id, PurePosixPath(job.definition.placement)
-        return self._guarded(lambda: self._start(job_id, placement))
+        if binding is None and options is None:
+            return self._guarded(lambda: self._start(job_id, placement, None))
+        # The plugin's arguments are checked outside the guard: their errors are the plugin's, never latched.
+        steering, problem = self._steering(job, binding, options)
+        if problem is not None:
+            return StartResult("no_room", detail=problem)
+        return self._guarded(lambda: self._start(job_id, placement, steering))
 
-    def _start(self, job_id: str, placement: PurePosixPath) -> StartResult:
+    def _steering(
+        self, job: ReadyJob, binding: ResourceBinding | None, options: LaunchOptions | None
+    ) -> tuple[Steering, str | None]:
+        # The validated steering, and why its binding cannot be reserved now.
+        requirement = _requirement(job)
+        digest = job.definition.digest
+        inventory = self._manager._inventory
+        placement = problem = None
+        if binding is not None:
+            if inventory is None:
+                raise ValueError("explicit bindings need a node inventory")
+            placement = _placement_of(inventory, binding)
+            problem = validate_placement(inventory, requirement, placement)
+        if options is None:
+            return Steering((requirement, digest), placement), problem
+        if not isinstance(options, LaunchOptions):
+            raise ValueError(f"options must be LaunchOptions: {options!r}")
+        environment = _environment(options.environment)
+        confined: bool = bool(environment) and self._guarded(lambda: self._confined())
+        if confined and (text := confined_environment_problem(environment)):
+            raise ValueError(f"a confined attempt cannot take this environment: {text}")
+        cpus = None
+        if options.cpus is not None:
+            cpus = _cpus(options.cpus, permitted_cpus())
+            if self._guarded(lambda: self._slotted(placement, requirement)):
+                raise ValueError("this binding has CPU slot identities: choose its CPUs through its cpu_slots")
+        wrapper = _wrapper(options.wrapper)
+        arguments = _words("launch_arguments", options.launch_arguments)
+        steering = Steering((requirement, digest), placement, environment, cpus, wrapper, arguments)
+        return steering, problem
+
+    def _slotted(self, placement: Placement | None, requirement: Mapping[str, int]) -> bool:
+        # Whether the attempt's CPUs on this host have slot identities: the local share of the explicit placement,
+        # or of the built-in one planned now (which the launch reserves unless the job changes, then stale).
+        manager = self._manager
+        if manager._inventory is None:
+            return False
+        if placement is None:
+            shares = _plan(manager._inventory, requirement)
+            if shares is None:
+                return False
+            placement = Placement(tuple(share for _, share in shares), None)
+        local = manager._local_share(placement)
+        return local is not None and local[0].cpu_slots is not None
+
+    def _start(self, job_id: str, placement: PurePosixPath, steering: Steering | None) -> StartResult:
         manager = self._manager
         # Checked before claiming, so a manager without room or serving touches no job.
         if manager._draining:
@@ -719,7 +936,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
         self._fit_memo.clear()
         self._what_ifs.clear()
         before = set(manager._running)
-        status = manager._claim_and_start(ref)
+        status = manager._claim_and_start(ref, steering)
         self._changed |= status != "lost"
         if status != "started":
             return StartResult(status)
@@ -809,14 +1026,50 @@ class ManagerSchedulingInterface(SchedulingInterface):
         _later("resume")
 
     def rebind(self, attempt: LiveAttempt, cpus: frozenset[int]) -> RebindResult:
-        """Not available yet.
+        """Move a running attempt to other CPUs (legal in a pass and in the hooks).
 
         :param attempt: The attempt.
         :param cpus: The CPUs.
-        :return: Never.
+        :return: How it ended.
+        :raises ValueError: For CPUs that are not a non-empty subset of the manager's, or, on slotted nodes, not a
+            union of whole slots that are the attempt's own or free.
+        :raises httk.workflow.scheduling.SchedulingError: Outside the algorithm's ``schedule`` and the attempt hooks.
         """
 
-        _later("rebind")
+        self._in_callback("rebind")
+        wanted = _cpus(cpus, permitted_cpus())
+        attempt_id = attempt.attempt_id
+        result = self._guarded(lambda: self._rebind(attempt_id, wanted))
+        if isinstance(result, str):
+            raise ValueError(result)
+        return result
+
+    def _rebind(self, attempt_id: str, cpus: frozenset[int]) -> RebindResult | str:
+        # A slot problem is returned, to be raised outside the guard: it is the plugin's argument error.
+        manager = self._manager
+        local = manager._running.get(attempt_id)
+        if local is None or local.process.poll() is not None:
+            return RebindResult("ended")
+        if local.starting:
+            return RebindResult("unsupported", detail="the attempt is starting: steer it through start()")
+        if (local.launches is not None and local.launches.context is not None) or local.launch is not None:
+            return RebindResult("unsupported", detail="its parallel launches run outside its execution scope")
+        if local.placement is not None:
+            found = manager._local_share(local.placement)
+            if found is None:
+                return RebindResult("unsupported", detail="its binding is not solely on this host")
+            share, node = found
+            if node.cpu_slots is not None:
+                assert manager._inventory is not None
+                try:
+                    moved = swap_slots(manager._inventory, share, cpus)
+                except ValueError as exc:
+                    return str(exc)
+                local.placement = Placement((moved,), local.placement.gpu_variable)
+                self._fit_memo.clear()
+                self._what_ifs.clear()
+        applied, failed, complete = set_affinity(local.process.pid, _marker(local), cpus)
+        return RebindResult("applied", applied, failed, complete)
 
 
 def _stop_cause(local: "RunningAttempt") -> StopCause | None:

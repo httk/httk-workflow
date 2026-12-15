@@ -69,8 +69,11 @@ from ._manager_binding import (
     assign,
     describe,
     nodefile_lines,
+    on_host,
     release,
     render_launch,
+    reserve_exact,
+    validate_placement,
 )
 from ._manager_commit import (
     attempt_budget_failure,
@@ -86,7 +89,7 @@ from ._manager_commit import (
 from ._manager_launches import AttemptLaunches, LaunchContext
 from ._sandbox import BWRAP_USERNS_BLOCK, PreparedSandbox
 from ._scheduling_config import resolve_scheduling
-from ._scheduling_interface import ManagerSchedulingInterface
+from ._scheduling_interface import ManagerSchedulingInterface, Steering, confined_environment_problem
 from ._state import StateDoc, salvage_state
 from ._util import json_bytes, utc_now
 from .codes import code_environment
@@ -1612,14 +1615,14 @@ class TaskManager:
 
         return self._claim_and_start(ref) != "lost"
 
-    def _claim_and_start(
-        self, ref: _kernel.JobRef, expected: tuple[Mapping[str, int], str] | None = None
-    ) -> StartStatus:
+    def _claim_and_start(self, ref: _kernel.JobRef, steering: Steering | None = None) -> StartStatus:
         """Claim one ready job, reconcile it and launch its attempt while it is still eligible, saying how it ended.
 
-        With *expected* (the requirement and ``job.json`` digest an explicit binding or launch options were decided
-        for), an owned job whose effective requirement or digest differs is released untouched (``stale``).
+        With *steering* (an explicit binding or launch options, decided for the requirement and ``job.json`` digest
+        it expects), an owned job whose effective requirement or digest differs is released untouched (``stale``).
         """
+
+        expected = None if steering is None else steering.expected
 
         try:
             owned = _kernel.claim(self.workspace, self.owner, ref)
@@ -1637,7 +1640,13 @@ class TaskManager:
                 else "stale"
                 if expected is not None and (requirement != dict(expected[0]) or job.digest != expected[1])
                 else "no_room"
-                if not _manager_scheduling.fits_now(self, requirement)
+                if not (
+                    # An explicit placement is checked against the inventory by _launch; the counts it does not
+                    # place are checked here.
+                    _manager_scheduling.fits_free(self._available_resources(), None, requirement)
+                    if steering is not None and steering.placement is not None
+                    else _manager_scheduling.fits_now(self, requirement)
+                )
                 else None
             )
             if status is not None:
@@ -1645,7 +1654,7 @@ class TaskManager:
                 self._release(owned, doc, Release(owned.from_state, owned.from_priority))
                 return status
             assert requirement is not None
-            return self._launch(owned, job, doc, requirement)
+            return self._launch(owned, job, doc, requirement, steering)
         except _kernel.OwnerLost:
             raise
         except (WorkflowError, OSError) as exc:
@@ -1684,9 +1693,19 @@ class TaskManager:
         return "consumed"
 
     def _launch(
-        self, owned: OwnedJob, job: JobDefinition, doc: StateDoc, requirement: Mapping[str, int]
+        self,
+        owned: OwnedJob,
+        job: JobDefinition,
+        doc: StateDoc,
+        requirement: Mapping[str, int],
+        steering: Steering | None = None,
     ) -> StartStatus:
-        """Launch the job's next attempt, or return the job when a host condition holds it back."""
+        """Launch the job's next attempt, or return the job when a host condition holds it back.
+
+        Steering that no longer applies (its placement no longer matches the requirement, or confinement now
+        drops its environment) returns the job untouched (``stale``); an explicit placement whose resources are
+        taken returns it as ``no_room``.
+        """
 
         self.owner.check_alive()
         settings = self._effective_settings()
@@ -1696,14 +1715,47 @@ class TaskManager:
             self._report_confinement_blocked(str(exc))
             self._release(owned, doc, Release(owned.from_state, owned.from_priority))
             return "held"
+        explicit = None if steering is None else steering.placement
+        status: StartStatus | None = None
+        if (
+            steering is not None
+            and checked.settings is not None
+            and confined_environment_problem(steering.environment) is not None
+        ):
+            # Checked before the claim with the setting then; confinement was turned on since.
+            status = "stale"
+        elif explicit is not None:
+            # An explicit placement was validated against the (fixed) inventory before the claim.
+            assert self._inventory is not None
+            try:
+                status = None if validate_placement(self._inventory, requirement, explicit) is None else "no_room"
+            except ValueError:
+                status = "stale"
+        if status is not None:
+            self._release(owned, doc, Release(owned.from_state, owned.from_priority))
+            return status
         placement = None
         if self._inventory is not None:
-            placement = assign(self._inventory, requirement)
+            if explicit is not None:
+                reserve_exact(self._inventory, explicit)
+                placement = explicit
+            else:
+                placement = assign(self._inventory, requirement)
             if placement is None:
                 self._release(owned, doc, Release(owned.from_state, owned.from_priority))
                 return "no_room"
+            if (
+                steering is not None
+                and steering.cpus is not None
+                and (local := self._local_share(placement)) is not None
+                and local[0].cpu_slots is not None
+            ):
+                # The cpus option was checked against the placement planned before the claim; this one has slots.
+                self._release_placement(placement)
+                self._release(owned, doc, Release(owned.from_state, owned.from_priority))
+                return "stale"
         try:
-            return self._start_attempt(owned, job, doc, requirement, settings, checked, placement)
+            return self._start_attempt(owned, job, doc, requirement, settings, checked, placement, steering)
         finally:
             # From before its gate opens an attempt's record owns the placement, released when it is reaped.
             if all(local.placement is not placement for local in self._running.values()):
@@ -1745,6 +1797,7 @@ class TaskManager:
         settings: Mapping[str, Any],
         checked: _Confinement,
         placement: Placement | None,
+        steering: Steering | None = None,
     ) -> Literal["started", "budget_exhausted", "launch_failed", "vetoed"]:
         """The launch sequence of plan §7.7: phase launching, attempt directory, launch record, gated start, the
         algorithm's ``attempt_starting``, phase running, ``begin_attempt``, open gate. Returns whether the attempt
@@ -1836,11 +1889,23 @@ class TaskManager:
             # The runner launch's record directory exists before the gate (without process.json a probe counts it
             # dead); it also holds the trusted nodefile of the launch prefix.
             launch_dir = self.owner.launch_dir(attempt_id, "0")
+            launch_arguments = () if steering is None else steering.launch_arguments
             binding, binding_environment, pin_cpus = (
                 (None, {}, None)
                 if placement is None
-                else self._attempt_binding(placement, control, launch_dir, settings, requirement.get("mem"))
+                else self._attempt_binding(
+                    placement,
+                    control,
+                    launch_dir,
+                    settings,
+                    requirement.get("mem"),
+                    launch_arguments=launch_arguments,
+                    explicit=steering is not None and steering.placement is not None,
+                )
             )
+            if steering is not None and steering.cpus is not None:
+                # Only for a binding without CPU slot identities here (checked before the claim), so nothing pins.
+                pin_cpus = set(steering.cpus)
             launch_context: LaunchContext | None = None
             if confinement is not None and "HTTK_WORKFLOW_LAUNCH" in binding_environment:
                 # A rendered prefix would start ranks outside the sandbox: a confined attempt gets the launch
@@ -1858,6 +1923,7 @@ class TaskManager:
                     # Already validated by the binding above, which rendered the prefix.
                     mpi=_confine.launch_mpi_setting(settings),
                     confinement=checked.launch,
+                    launch_arguments=launch_arguments,
                 )
                 binding_environment["HTTK_WORKFLOW_LAUNCH"] = _manager_launches.client_prefix()
             context = attempt_context(
@@ -1903,6 +1969,11 @@ class TaskManager:
             environment["HTTK_WORKFLOW_RUNNER_ROOT"] = str(installed.package)
             if artifacts is not None:
                 environment["HTTK_WORKFLOW_RUNNER_ARTIFACTS"] = str(artifacts)
+            wrapper: tuple[str, ...] = ()
+            if steering is not None:
+                # The algorithm's variables (validated: no HTTK_ names, nothing confinement would change).
+                environment.update(steering.environment)
+                wrapper = steering.wrapper
             command = self._with_prelude(control, installed.name, command)
             stdio_fd = self._open_chronicle(owned)
             started_line = (
@@ -1914,7 +1985,7 @@ class TaskManager:
                 attempt_id=attempt_id,
                 activation_id=context["activation_id"],
                 step=step,
-                detail={"command": command},
+                detail={"command": command, **({"wrapper": list(wrapper)} if wrapper else {})},
             )
             gate_read, gate_write = os.pipe()
             if confinement is not None:
@@ -1930,6 +2001,7 @@ class TaskManager:
                 confined=confinement is not None,
                 sandbox=sandbox,
                 runner_fd=None,
+                wrapper=wrapper,
             )
             # The launch record is durable before the gate opens (plan §3.6): a probe of a dead owner then finds it.
             _manager_launches.write_process_record(
@@ -2337,17 +2409,26 @@ class TaskManager:
             return None
         share = placement.nodes[0]
         node = next(free.node for free in self._inventory.nodes if free.node.host == share.host)
-        same = share.host == self.hostname or share.host.split(".")[0] == self.hostname.split(".")[0]
-        return (share, node) if node.local or same else None
+        return (share, node) if on_host(node, self.hostname) else None
 
     def _attempt_binding(
-        self, placement: Placement, control: Path, launch_dir: Path, settings: Mapping[str, Any], mem: int | None
+        self,
+        placement: Placement,
+        control: Path,
+        launch_dir: Path,
+        settings: Mapping[str, Any],
+        mem: int | None,
+        *,
+        launch_arguments: Sequence[str] = (),
+        explicit: bool = False,
     ) -> tuple[dict[str, Any], dict[str, str], set[int] | None]:
         """Write the attempt's nodefile and ``binding.json``; return its context ``binding``, environment and pin CPUs.
 
         The nodefile goes to the runner launch's directory below this owner (trusted, and its path has no ``~``
         that the job directory's name has), so the shell-quoted launch prefix needs no quoting of its own; the
-        job-readable ``binding.json`` stays in the attempt control directory.
+        job-readable ``binding.json`` stays in the attempt control directory. The scheduling algorithm's
+        *launch_arguments* go into the rendered prefix; the CPU slots of an *explicit* binding pin the attempt even
+        without ``manager.bind_cpus``.
         """
 
         durable = self.workspace.durable
@@ -2372,6 +2453,7 @@ class TaskManager:
                 cpus_per_proc=self.allocation.cpus_per_proc,
                 mem=mem,
                 mpi=mpi,
+                launch_arguments=launch_arguments,
             )
         except ValueError as exc:
             source = "workspace setting manager.launch_template" if template is not None else "scheduler launch"
@@ -2403,7 +2485,7 @@ class TaskManager:
             elif not share.gpus and node.gpu_ids and node.gpu_variable in GPU_HIDING_VARIABLES:
                 # An attempt given no GPUs must not see those given to others.
                 environment[node.gpu_variable] = ""
-            if share.cpu_slots and bind_cpus_setting(settings):
+            if share.cpu_slots and (explicit or bind_cpus_setting(settings)):
                 pin = set[int]().union(*(parse_cpulist(slot) for slot in share.cpu_slots))
         return binding, environment, pin
 
