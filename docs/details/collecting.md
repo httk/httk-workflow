@@ -311,8 +311,9 @@ unless told to:
 - `collect()` yields it degraded, with `missing_collector` set to
   `job is unlocked (debug mode); pass --force to collect it`. As for any
   degraded job nothing is stored, and the sweep exits nonzero.
-- `collect_postprocess` (`--postprocess`) sets `CollectedPostprocess.error` to
-  the same text, which makes the command exit 1.
+- `collect_postprocess` sets `CollectedPostprocess.error` to the same text, and
+  `--postprocess` reports it as an error without running the script; either
+  makes the command exit 1.
 - `collect(..., force=True)` (`httk collect --force`) collects it, also with
   `--postprocess`. The job's registered provider's collector is used as for any
   job; the collect hook of the runner copy (`workflow/` in the job directory) runs,
@@ -471,7 +472,7 @@ records = job_records(workspace, states=("succeeded", "failed"), jobs=["campaign
 ```
 
 Each selector is resolved as `httk job show` resolves it (a UUID, a job key,
-a unique prefix, or a path inside the workspace; a path is relative to the
+a tag, a unique prefix, or a path to or inside a job; a path is relative to the
 current directory), and an unknown or ambiguous selector is a `ValueError`
 naming it. The selected jobs and all their descendants, followed through the
 `children` of each `state.json`, are yielded depth-first, parent before its
@@ -554,7 +555,9 @@ Every `collect` invocation ends with one JSONL summary line:
 
 A calculation-tree sweep adds `"unclaimed":N`, the directories a collector
 declined. A sweep with `--into` adds `"revised":N`, the jobs whose stored
-entries gained a revision.
+entries gained a revision, and, for a workspace or campaign,
+`"already_collected":N`, the jobs skipped because the store already holds
+them (see [Re-collecting into a store](#re-collecting-into-a-store)).
 
 - `collected`: jobs collected without degradation.
 - `degraded`: degraded jobs.
@@ -679,9 +682,32 @@ unchanged.
 
 ### Re-collecting into a store
 
-Re-collection is stateless and safe: `collect --into` reads the workspace
-afresh and writes what it finds. Re-storing a stored job deduplicates on its
-stable entry, run and product ids, so a repeated collect changes nothing.
+A workspace or campaign `collect --into` skips a job the store already
+holds: the store's latest run with the job's run source id
+(`<workspace_id>:<job_id>`) has the job's latest attempt `finished_at`. The
+check reads only the job record, so no collector runs for a skipped job, and
+the summary counts it as `already_collected`. A job that was reopened and
+finished again has a later time and is collected again: a changed result is
+stored as a revision, while an identical result with new times is currently
+reported as a storage error ("run metadata changed since it was stored") on
+each collect, a known limitation. A missing time on either side means it is
+collected. A job that released files to another job is
+always collected, so the stored files follow the move, and so is a job with a
+child whose run the store does not hold yet, so its run gains the edge to that
+child's run once the child is stored (see [Revisions](#revisions)). With
+`--no-bare-runs` (run-only children are never stored), or while a child is
+degraded (no collector yet) or unlocked without `--force`, its parent is
+therefore collected again on every sweep; its unchanged result stores nothing.
+`--recollect` collects
+every selected job again, for example after installing a collector a job was
+first collected without or after a collector fix (a degraded job stored nothing,
+so it is always collected again). In Python, `collect(..., skip=...)` takes the predicate
+that decides this per record. A calculation-tree sweep always collects every
+directory.
+
+Re-storing a collected job is stateless and safe: it deduplicates on its
+stable entry, run and product ids, so recollecting unchanged jobs changes
+nothing.
 
 A store built under a different entry-family layout is not migrated in place;
 point `--into` at a new store file when the layout changes. Reusing a store
@@ -722,8 +748,8 @@ list, so it must name `core-data-record` to keep storing generic `DataRecord`
 values.
 
 An existing store keeps the records it declares. Selecting one it lacks
-appends it, which needs `--upgrade`. `--records` does not apply to
-`--postprocess`, which stores only files and runs. In Python, pass
+appends it, which needs `--upgrade`. With `--postprocess`, `--records` applies
+to the jobs; the postprocess part stores only files and runs. In Python, pass
 `store_collected(..., entry_records={"structures": ["atomistic-numeric-unitcell-structure"]})`;
 records are selected by registered name only.
 
@@ -747,12 +773,34 @@ additive-layout message; rerun with `--upgrade` to add the `references` family.
 
 ## Postprocess output as runs
 
-`httk collect WS --postprocess NAME` stores what the curated script `NAME`
-([`outputs`](workflow_packages.md)) wrote for each job. Order matters: collect
-the jobs first, so each job's run is in the store, then collect with
-`--postprocess`; the script itself may run before or after the job collect.
-Without `--into` it previews. Collection reads each job's
-`.httk-postprocess.json` receipt, so it needs no installed provider.
+`httk collect WS --postprocess NAME --into STORE --id-base BASE` collects the
+jobs (as without it, skipping those already in the store), then, for each
+`--postprocess NAME` in the order given and each selected job (the same
+`--state`/`--step`/`--placement`/`--job`/`--force` selection, including jobs
+skipped as already collected):
+
+1. skips the job (counted `already_collected`) when the store holds its
+   postprocess run for `NAME`, unless `--rerun-postprocess` is given or the
+   job's run was stored for the first time or revised by this command;
+2. otherwise runs `NAME` from the producing workflow's registered provider, as
+   `httk postprocess` does, replacing the script's earlier declared outputs
+   safely (they are restored when the run fails, see `postprocess` in
+   {doc}`/details/workflow_cli`). A job whose workflow does not declare
+   `NAME` is counted `not_declared`; an unregistered workflow, an unlocked job
+   without `--force`, a launch failure, a timeout or a nonzero exit is one
+   `httk-workflow-postprocess` line with an `error`;
+3. collects and stores the declared output files of the jobs whose script
+   exited 0, reading each job's `.httk-postprocess.json` receipt.
+
+When no selected job's workflow declares `NAME` (a misspelled name), one error
+line names it. `--postprocess` requires `--into` and one workspace (not
+`--campaign` or a calculation tree), and is refused with `--raw`. It is
+refused before anything runs when the workspace sets `postprocess.directory`:
+only the workspace's own `postprocess/` directory is collected. The other
+options apply to the job part; with `--no-bare-runs` a job whose run was not
+stored is a storage error in the postprocess part. The id ledger is shared by
+both parts. In Python, `collect_postprocess()` describes a script's last run on
+each job and `store_postprocess()` stores those descriptions.
 
 Per job and script one run is stored with `source_id`
 `<workspace_id>:<job_id>:postprocess:<script>`. Its inputs are all of the job
@@ -761,32 +809,32 @@ run's outputs plus an input edge `job` to the job's run; its outputs are
 `data/<workspace name>/postprocess/<placement>/<job_key>/<script>/<path>`. The
 run id is ledger-keyed; the files are not: they are store-minted and
 content-deduplicated, so identical bytes share one file entry and its first
-stored url. Recollecting unchanged output stores nothing; changed output
-revises the same run under the same id. Output equal to an earlier
+stored url. A rerun with unchanged output stores nothing (`unchanged`); changed
+output revises the same run under the same id. Output equal to an earlier
 revision's content (A, then B, then A again) cannot be made current again and
 is reported as an error: "postprocess output equals an earlier revision
 (`<immutable id>`) of run `<id>`; the store cannot make an earlier revision
 current again".
 
-The first postprocess collect into a store whose layout has no `files` family
-(no job stored a file yet) needs `--upgrade`; a store that declares `files`
-with zero rows needs none (the upgrade is an additive layout upgrade; back the store up first). The
-command ends with one `httk-workflow-postprocess-collect-summary` line and
-exits 1 on any error or unreadable `job.json` (an unlocked job is an error,
-see [Unlocked jobs](#unlocked-jobs)); jobs with no receipt, a failed
-script, no declared outputs or no matching files are skipped (exit 0).
+A store `httk collect --into` created declares the `files` family from the
+start. A store created before that, whose jobs stored no file, needs
+`--upgrade` on its first postprocess store (an additive layout upgrade; back
+the store up first). Each script ends with one
+`httk-workflow-postprocess-collect-summary` line (`format_version` 2) naming
+the `script` and counting `ran`, `not_declared`, `already_collected`, `stored`,
+`revised`, `unchanged`, `skipped` (no declared outputs or no matching files),
+`errors` and `unreadable`; the command exits 1 on any error.
 `httk serve optimade serve STORE` serves the runs and files, and the job's
 run shows the postprocess run through the reverse `_httk_is_input`
 relationship.
 
 Accepted limits:
 
-- Only the workspace's own `postprocess/` directory is collected, not a
-  `postprocess.directory` elsewhere or `--output-dir` runs.
-- Bytes are not copied and the output directory is reused. A rerun changes
-  the bytes behind already-stored urls until you recollect (served checksums
-  and `fsck` reveal it), and stale files from an earlier run still match
-  globs.
+- A job whose script output is in the store is not rerun when the workflow's
+  script changed; pass `--rerun-postprocess`.
+- Bytes are not copied and the output directory is reused. A run outside
+  collect (`httk postprocess --force`) changes the bytes behind already-stored
+  urls until you rerun or recollect (served checksums and `fsck` reveal it).
 - A moved job's earlier postprocess output is orphaned.
 - Concurrent runs of one script on one job are last-writer-wins.
 

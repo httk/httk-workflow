@@ -620,6 +620,8 @@ def test_a_lost_input_is_stored_and_a_later_identical_copy_fills_its_location(
     _reseal(tmp_path, first, signed=False)
     store_path = tmp_path / "results.sqlite"
     argv = ["collect", "--workspace", name, "--allow-job-collector", "--into", str(store_path), "--id-base", "httk.t"]
+    # --recollect: the second sweep stores the first job again too.
+    argv.append("--recollect")
     incar = hashlib.sha256(b"ENCUT = 520\n").hexdigest()
 
     def file_rows() -> list[tuple[str, str | None]]:

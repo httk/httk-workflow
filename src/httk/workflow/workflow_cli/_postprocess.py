@@ -7,17 +7,11 @@ import json
 import sys
 from typing import Any
 
-from ..collecting import COLLECTABLE_STATES, DEFAULT_COLLECT_STATES, _producing_workflow, job_records
+from ..collecting import COLLECTABLE_STATES, DEFAULT_COLLECT_STATES, job_records
 from ..errors import WorkflowError
 from ..introspection import resolve_job_selectors
 from ..packages import load_workflow_package
-from ..postprocessing import (
-    DEFAULT_POSTPROCESS_TIMEOUT,
-    PostprocessResult,
-    postprocess_root,
-    run_postprocess_script,
-)
-from ..scaffold import registered_workflow
+from ..postprocessing import DEFAULT_POSTPROCESS_TIMEOUT, PostprocessResult, _run_for_record, postprocess_root
 from ..workspace import Workspace
 from ._common import _add_step_option, _leaf, _local_root
 
@@ -51,6 +45,7 @@ def _result_mapping(result: PostprocessResult, record: Any) -> dict[str, object]
         "script": result.script,
         "returncode": result.returncode,
         "output_dir": str(result.output_dir),
+        "files": [str(path) for path in result.files],
     }
     if result.returncode != 0 and result.stderr.strip():
         mapping["stderr"] = _stderr_tail(result.stderr)
@@ -108,13 +103,13 @@ def handle_postprocess(arguments: argparse.Namespace, context: Any) -> int:
                 continue
             wanted.discard(record.job_id)
         try:
-            # By default the workflow that produced the job's outputs (after set_workflow, not job.json's).
-            workflow, _name = _producing_workflow(record)
-            selected: Any = resolved if resolved is not None else registered_workflow(workflow) if workflow else None
-            if selected is None:
-                raise ValueError(f"workflow {workflow!r} is not registered")
-            result = run_postprocess_script(
-                selected, arguments.script, record, output_root=output_root, timeout=arguments.timeout
+            result = _run_for_record(
+                record,
+                arguments.script,
+                workflow=resolved,
+                output_root=output_root,
+                timeout=arguments.timeout,
+                force=arguments.force,
             )
         except (OSError, ValueError, RuntimeError) as exc:
             failed = True
@@ -127,13 +122,14 @@ def handle_postprocess(arguments: argparse.Namespace, context: Any) -> int:
         failed |= result.returncode != 0
         if arguments.json:
             print(json.dumps(_result_mapping(result, record), sort_keys=True, separators=(",", ":")))
-        else:
+        elif result.returncode != 0:
             line = f"{record.job_key}\t{result.script}\t{result.returncode}\t{result.output_dir}"
-            if result.returncode != 0:
-                tail = _stderr_last_line(result.stderr)
-                if tail:
-                    line = f"{line}\t{tail}"
-            print(line)
+            tail = _stderr_last_line(result.stderr)
+            print(f"{line}\t{tail}" if tail else line)
+        elif not arguments.quiet:
+            print(f"{record.job_key}\t{result.script}\t{result.returncode}\t{result.output_dir}")
+            for path in result.files:
+                print(f"\t{path}")
     if wanted:
         failed = True
         for job_id in sorted(wanted):
@@ -183,14 +179,24 @@ def build_postprocess_parser(subparsers: argparse._SubParsersAction[argparse.Arg
         metavar="SECONDS",
         help=f"script timeout (default: {DEFAULT_POSTPROCESS_TIMEOUT:g})",
     )
-    parser.add_argument("--json", action="store_true", help="emit one JSON object per job")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="replace this script's earlier declared outputs; without it a job whose declared outputs already "
+        "exist is refused",
+    )
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="emit one JSON object per job")
+    output.add_argument(
+        "--quiet", action="store_true", help="print nothing for a job whose script exited 0; failures still print"
+    )
     parser.add_argument(
         "jobs",
         nargs="*",
         default=[],
         metavar="JOB",
-        help="postprocess only these jobs (UUID, key, unique prefix, or a path inside the "
-        "workspace); mutually exclusive with --state/--step/--placement",
+        help="postprocess only these jobs (UUID, key, tag, unique prefix, or a path to or inside a job); "
+        "mutually exclusive with --state/--step/--placement",
     )
     parser.set_defaults(jobs_parser=parser)
 

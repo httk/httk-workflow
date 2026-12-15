@@ -10,23 +10,22 @@ import httk.serve
 import httk.store  # noqa: F401
 import pytest
 from httk.core import DataRecord, FileRecord, Run, RunEdge
-from httk.core.cli import CLIContext
 from test_postprocess_store import (
     _FILE_COLLECT,
     _FILE_MANIFEST,
     _collect,
     _collect_postprocess,
-    _into,
     _lines,
     _postprocess,
+    _postprocess_lines,
     _script,
     _setup,
 )
 
 from conftest import configure_identity
 from httk.workflow import job_records
-from httk.workflow.postprocessing import run_postprocess_script
-from httk.workflow.workflow_cli import collect_command, command
+from httk.workflow.postprocessing import collect_postprocess
+from httk.workflow.storing import store_postprocess
 
 
 def _runs(store_path: Path) -> list[Run]:
@@ -56,14 +55,13 @@ def test_postprocess_runs_are_stored_unchanged_and_revised(
     package, provider, ws = _setup(tmp_path)
     store = tmp_path / "store.sqlite"
     flags = () if ledger else ("--no-id-ledger",)
-    assert _collect(ws, store, *flags) == 0
-    capsys.readouterr()
-    _postprocess(provider, ws)
 
-    assert _collect_postprocess(ws, store, *flags) == 0
-    report, summary = _lines(capsys)
+    # A fresh store of jobs that stage no files takes postprocess output without --upgrade.
+    assert _collect_postprocess(ws, store, provider, *flags) == 0
+    report, summary = _postprocess_lines(capsys)
     assert summary["format"] == "httk-workflow-postprocess-collect-summary"
     assert (summary["stored"], summary["unchanged"], summary["revised"], summary["errors"]) == (1, 0, 0, 0)
+    assert (summary["ran"], summary["not_declared"], summary["already_collected"]) == (1, 0, 0)
     assert (tmp_path / "store.sqlite.ids.sqlite").exists() is ledger
     run_id = report["stored"]["run"]
     (job_run,) = [candidate for candidate in _runs(store) if candidate.id != run_id]
@@ -89,18 +87,22 @@ def test_postprocess_runs_are_stored_unchanged_and_revised(
     assert stored.started_at is not None and stored.finished_at is not None
     assert stored.workflow_definition_uri == job_run.workflow_definition_uri
 
-    # Collecting the same execution again changes nothing.
-    assert _collect_postprocess(ws, store, *flags) == 0
-    report, summary = _lines(capsys)
+    # The same command again neither reruns the script nor stores anything.
+    assert _collect_postprocess(ws, store, provider, *flags) == 0
+    (summary,) = _postprocess_lines(capsys)
+    assert (summary["ran"], summary["already_collected"], summary["stored"]) == (0, 1, 0)
+
+    # A rerun with identical output changes nothing.
+    assert _collect_postprocess(ws, store, provider, "--rerun-postprocess", *flags) == 0
+    report, summary = _postprocess_lines(capsys)
     assert report["unchanged"] is True and report["stored"]["run"] == run_id
-    assert (summary["stored"], summary["unchanged"]) == (0, 1)
+    assert (summary["stored"], summary["unchanged"], summary["ran"]) == (0, 1, 1)
     assert len(_runs(store)) == 2
 
     # A rerun writing different bytes revises the same run with a new file.
     _script(package, "two")
-    _postprocess(provider, ws)
-    assert _collect_postprocess(ws, store, *flags) == 0
-    revised, summary = _lines(capsys)
+    assert _collect_postprocess(ws, store, provider, "--rerun-postprocess", *flags) == 0
+    revised, summary = _postprocess_lines(capsys)
     assert revised["revised"] is True and revised["stored"]["run"] == run_id and summary["revised"] == 1
     assert revised["stored"]["files"][1] != report["stored"]["files"][1]
     assert revised["stored"]["files"][0] == report["stored"]["files"][0]
@@ -113,26 +115,21 @@ def test_identical_outputs_of_two_jobs_deduplicate_and_still_revise(
     configure_identity()
     package, provider, ws = _setup(tmp_path, jobs=2)
     store = tmp_path / "store.sqlite"
-    assert _collect(ws, store) == 0
-    _postprocess(provider, ws)
-    capsys.readouterr()
-
-    assert _collect_postprocess(ws, store) == 0
-    *reports, summary = _lines(capsys)
+    assert _collect_postprocess(ws, store, provider) == 0
+    *reports, summary = _postprocess_lines(capsys)
     assert summary["stored"] == 2 and summary["errors"] == 0
     first, second = reports
     assert first["stored"]["files"] == second["stored"]["files"]
     assert first["stored"]["run"] != second["stored"]["run"]
 
     _script(package, "changed")
-    record = next(job_records(ws, jobs=[first["job"].split(":")[1]]))
-    run_postprocess_script(provider, "report", record)
-    assert _collect_postprocess(ws, store) == 0
-    *reports, summary = _lines(capsys)
-    by_job = {report["job"]: report for report in reports}
-    assert by_job[first["job"]]["revised"] is True and by_job[first["job"]]["stored"]["run"] == first["stored"]["run"]
-    assert by_job[second["job"]]["unchanged"] is True
-    assert (summary["revised"], summary["unchanged"]) == (1, 1)
+    rerun = ("--rerun-postprocess", "--job", first["job"].split(":")[1])
+    assert _collect_postprocess(ws, store, provider, *rerun) == 0
+    report, summary = _postprocess_lines(capsys)
+    assert report["job"] == first["job"] and report["revised"] is True
+    assert report["stored"]["run"] == first["stored"]["run"]
+    assert report["stored"]["files"][1] != second["stored"]["files"][1]
+    assert (summary["ran"], summary["revised"], summary["unchanged"]) == (1, 1, 0)
 
 
 def test_postprocess_collection_errors_exit_one(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -140,32 +137,23 @@ def test_postprocess_collection_errors_exit_one(tmp_path: Path, capsys: pytest.C
     store = tmp_path / "store.sqlite"
 
     # No store yet: refused up front.
-    assert _collect_postprocess(ws, store, "--no-id-ledger") == 2
-    assert "collect the jobs into this store first" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="collect the jobs into this store first"):
+        store_postprocess([], str(store), id_base="httk.probe")
 
     # A store without this job's run: a storage error, nothing stored.
     _other_package, _other_provider, other = _setup(tmp_path / "other")
     assert _collect(other, store, "--no-id-ledger") == 0
     _postprocess(provider, ws)
-    capsys.readouterr()
-    # The jobs stored no files, so storing postprocess files is an explicit additive upgrade.
-    assert _into(ws, store, "--postprocess", "report", "--no-id-ledger") == 2
-    assert "--upgrade" in capsys.readouterr().err
-    assert _collect_postprocess(ws, store, "--no-id-ledger") == 1
-    report, summary = _lines(capsys)
+    (report,) = store_postprocess(collect_postprocess(ws, "report"), str(store), id_base="httk.probe")
     assert "has no run in this store" in report["storage_error"] and report["stored"] is None
-    assert summary["errors"] == 1
     assert len(_runs(store)) == 1
 
     # A missing literal output is an error for that job, and nothing is stored.
-    assert _collect(ws, store, "--no-id-ledger") == 0
     (package / "scripts" / "report.sh").write_text("#!/bin/sh\nrm -f report.json\n", encoding="utf-8")
-    _postprocess(provider, ws)
     capsys.readouterr()
-    assert command(["collect", str(ws.root), "--postprocess", "report"], CLIContext("httk", tmp_path)) == 1
-    report, summary = _lines(capsys)
-    assert "report.json" in report["error"] and summary["errors"] == 1 and "stored" not in summary
-    assert _collect_postprocess(ws, store, "--no-id-ledger") == 1
+    assert _collect_postprocess(ws, store, provider, "--no-id-ledger") == 1
+    report, summary = _postprocess_lines(capsys)
+    assert "report.json" in report["error"] and (summary["errors"], summary["stored"], summary["ran"]) == (1, 0, 1)
     assert len(_runs(store)) == 2
 
 
@@ -179,11 +167,8 @@ def test_stored_postprocess_runs_are_served_with_their_relationships(
 
     _package_dir, provider, ws = _setup(tmp_path)
     store_path = tmp_path / "store.sqlite"
-    assert _collect(ws, store_path, "--no-id-ledger") == 0
-    _postprocess(provider, ws)
-    capsys.readouterr()
-    assert _collect_postprocess(ws, store_path, "--no-id-ledger") == 0
-    report, _summary = _lines(capsys)
+    assert _collect_postprocess(ws, store_path, provider, "--no-id-ledger") == 0
+    report, _summary = _postprocess_lines(capsys)
     run_id = report["stored"]["run"]
     (job_run,) = [candidate for candidate in _runs(store_path) if candidate.id != run_id]
     source = f"{report['job']}:postprocess:report"
@@ -219,22 +204,17 @@ def test_output_equal_to_an_earlier_revision_is_a_storage_error(
 ) -> None:
     package, provider, ws = _setup(tmp_path)
     store = tmp_path / "store.sqlite"
-    assert _collect(ws, store, "--no-id-ledger") == 0
     run_ids = []
     for text in ("A", "B"):
         _script(package, text)
-        _postprocess(provider, ws)
-        capsys.readouterr()
-        assert _collect_postprocess(ws, store, "--no-id-ledger") == 0
-        report, _summary = _lines(capsys)
+        assert _collect_postprocess(ws, store, provider, "--no-id-ledger", "--rerun-postprocess") == 0
+        report, _summary = _postprocess_lines(capsys)
         run_ids.append(report["stored"]["run"])
     assert run_ids[0] == run_ids[1] and report["revised"] is True
 
     _script(package, "A")
-    _postprocess(provider, ws)
-    capsys.readouterr()
-    assert _collect_postprocess(ws, store, "--no-id-ledger") == 1
-    report, summary = _lines(capsys)
+    assert _collect_postprocess(ws, store, provider, "--no-id-ledger", "--rerun-postprocess") == 1
+    report, summary = _postprocess_lines(capsys)
     assert report["storage_error"].startswith("postprocess output equals an earlier revision (")
     assert f"of run {run_ids[0]};" in report["storage_error"]
     assert report["stored"] is None and report["revised"] is False and summary["errors"] == 1
@@ -253,13 +233,18 @@ def test_the_id_ledger_is_opened_only_for_a_new_run_and_then_shared(
     assert _collect(ws, store, "--no-id-ledger", "--job", first.split(":")[1]) == 0
 
     # Nothing postprocessed: every job is skipped and no ledger is created.
-    assert _collect_postprocess(ws, store, "--job", first.split(":")[1]) == 0
-    assert _lines(capsys)[-1]["skipped"] == 1
+    (skipped,) = store_postprocess(
+        collect_postprocess(ws, "report", jobs=[first.split(":")[1]]),
+        str(store),
+        id_base="httk.probe",
+        ledger_path=str(ledger),
+    )
+    assert skipped["skipped"] == "not postprocessed with report" and skipped["stored"] is None
     assert not ledger.exists()
 
-    _postprocess(provider, ws)
-    assert _collect_postprocess(ws, store, "--job", first.split(":")[1]) == 0
-    report, _summary = _lines(capsys)
+    capsys.readouterr()
+    assert _collect_postprocess(ws, store, provider, "--job", first.split(":")[1]) == 0
+    report, _summary = _postprocess_lines(capsys)
 
     def allocated() -> dict[str, str]:
         with sqlite3.connect(ledger) as connection:
@@ -276,29 +261,22 @@ def test_the_id_ledger_is_opened_only_for_a_new_run_and_then_shared(
     assert all(entry.startswith("httk.probe.") for entry in job_report["stored"]["entries"])
 
 
-def test_a_revised_job_run_revises_the_postprocess_run(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from httk.workflow.scaffold import _WORKFLOW_PROVIDERS
-
+def test_a_revised_job_run_revises_the_postprocess_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _package_dir, provider, ws = _setup(tmp_path)
     store = tmp_path / "store.sqlite"
-    monkeypatch.setitem(_WORKFLOW_PROVIDERS, provider.workflow_id, provider)
-    assert _into(ws, store, "--no-id-ledger") == 0
-    _postprocess(provider, ws)
-    capsys.readouterr()
-    assert _collect_postprocess(ws, store, "--no-id-ledger") == 0
-    first, _summary = _lines(capsys)
+    assert _collect_postprocess(ws, store, provider, "--no-id-ledger") == 0
+    first, _summary = _postprocess_lines(capsys)
 
-    # The job's collector now reports another value, so the job run is revised.
+    # The job's collector now reports another value, so the recollected job run is revised, and that alone
+    # reruns the script (no --rerun-postprocess) and revises its run.
     value = DataRecord.from_value("https://example.test/energy", "total", 2.5)
     revised_provider = replace(provider, collector=lambda _record: {"relaxed_structure": value})
-    monkeypatch.setitem(_WORKFLOW_PROVIDERS, provider.workflow_id, revised_provider)
-    assert _into(ws, store, "--no-id-ledger") == 0
-    assert _lines(capsys)[0]["revised"] is True
-    assert _collect_postprocess(ws, store, "--no-id-ledger") == 0
-    second, _summary = _lines(capsys)
+    assert _collect_postprocess(ws, store, revised_provider, "--no-id-ledger", "--recollect") == 0
+    lines = _lines(capsys)
+    assert lines[0]["revised"] is True
+    second, summary = (line for line in lines if line["format"].startswith("httk-workflow-postprocess"))
     assert second["revised"] is True and second["stored"]["run"] == first["stored"]["run"]
+    assert (summary["ran"], summary["already_collected"]) == (1, 0)
 
     runs = _runs(store)
     job_runs = sorted((run for run in runs if run.source_id == first["job"]), key=lambda run: str(run.immutable_id))
@@ -315,27 +293,31 @@ def test_postprocess_collect_selects_jobs_and_counts_unreadable_ones(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _package_dir, provider, ws = _setup(tmp_path, jobs=2)
-    _postprocess(provider, ws)
+    store = tmp_path / "store.sqlite"
     chosen = next(job_records(ws))
-    context = CLIContext("httk", tmp_path)
 
-    assert collect_command([str(ws.root), "--postprocess", "report", "--job", chosen.job_id], context) == 0
-    (report, summary) = _lines(capsys)
-    assert report["job"] == f"{chosen.workspace_id}:{chosen.job_id}" and summary["collected"] == 1
+    assert _collect_postprocess(ws, store, provider, "--no-id-ledger", "--job", chosen.job_id) == 0
+    report, summary = _postprocess_lines(capsys)
+    assert report["job"] == f"{chosen.workspace_id}:{chosen.job_id}" and summary["ran"] == 1
     assert report["workflow_id"] == provider.workflow_id
     # --step narrows the selection; a job left out for its step is not counted.
+    assert _collect_postprocess(ws, store, provider, "--no-id-ledger", "--step", "elsewhere") == 0
+    (summary,) = _postprocess_lines(capsys)
+    assert (summary["ran"], summary["already_collected"]) == (0, 0)
     step = str(chosen.job["initial_step"])
-    assert collect_command([str(ws.root), "--postprocess", "report", "--step", step], context) == 0
-    assert _lines(capsys)[-1]["collected"] == 2
-    assert collect_command([str(ws.root), "--postprocess", "report", "--step", "elsewhere"], context) == 0
-    (summary,) = _lines(capsys)
-    assert summary["collected"] == 0 and summary["unreadable"] == 0
+    assert _collect_postprocess(ws, store, provider, "--no-id-ledger", "--step", step) == 0
+    _report, summary = _postprocess_lines(capsys)
+    assert (summary["ran"], summary["already_collected"]) == (1, 1)
 
+    # An unreadable job.json fails the job part; the readable job is still handled.
     other = next(record for record in job_records(ws) if record.job_id != chosen.job_id)
     (other.payload / "job.json").write_text("{", encoding="utf-8")
-    assert collect_command([str(ws.root), "--postprocess", "report"], context) == 1
-    *reports, summary = _lines(capsys)
-    assert len(reports) == 1 and summary["unreadable"] == 1 and summary["errors"] == 0
+    assert _collect_postprocess(ws, store, provider, "--no-id-ledger") == 1
+    lines = _lines(capsys)
+    (job_summary,) = (line for line in lines if line["format"] == "httk-workflow-collect-summary")
+    assert job_summary["skipped_unreadable"] == 1
+    # The postprocess part counts it too, although nothing ran.
+    assert (lines[-1]["already_collected"], lines[-1]["errors"], lines[-1]["unreadable"]) == (1, 0, 1)
 
 
 def test_a_postprocess_file_identical_to_a_job_file_shares_its_row(
@@ -347,10 +329,8 @@ def test_a_postprocess_file_identical_to_a_job_file_shares_its_row(
     capsys.readouterr()
     (job_run,) = _runs(store)
     (job_file,) = [edge.entry_id for edge in job_run.outputs if edge.entry_type == "files"]
-    _postprocess(provider, ws)
-
-    assert _collect_postprocess(ws, store, "--no-id-ledger") == 0
-    report, _summary = _lines(capsys)
+    assert _collect_postprocess(ws, store, provider, "--no-id-ledger") == 0
+    report, _summary = _postprocess_lines(capsys)
     # figures/a.png holds the same bytes ("plot") as the job's report.txt: R2 dedups onto the job file's row.
     plot_id = report["stored"]["files"][0]
     assert plot_id == job_file
@@ -365,14 +345,14 @@ def test_an_unavailable_id_ledger_fails_the_whole_call(tmp_path: Path, capsys: p
     _package_dir, provider, ws = _setup(tmp_path, 2)
     store = tmp_path / "store.sqlite"
     assert _collect(ws, store, "--no-id-ledger") == 0
-    _postprocess(provider, ws)
     capsys.readouterr()
 
     ledger = tmp_path / "store.sqlite.ids.sqlite"
     with IdLedger.create(
         ledger, bases={"runs": "httk.probe.runs"}, series="1", keys=[("test", ed25519_generate_seed())]
     ):
-        assert _collect_postprocess(ws, store) == 2
+        assert _collect_postprocess(ws, store, provider) == 2
     captured = capsys.readouterr()
     assert "id ledger lock is already held" in captured.err
-    assert captured.out == ""
+    # The jobs were already collected; no postprocess report or summary is printed.
+    assert "httk-workflow-postprocess" not in captured.out

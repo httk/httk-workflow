@@ -1058,8 +1058,20 @@ def test_remote_tree_envelopes_admit_only_extra_continues_and_need_every_selecto
         )
     with pytest.raises(ValueError, match="no request envelope matches requested selector"):
         job_cli._validate_remote_envelopes(_envelopes_document(continued[:1]), arguments, operator)
+
     with pytest.raises(ValueError, match="more than one request envelope for a job"):
         job_cli._validate_remote_envelopes(_envelopes_document([continued[1], continued[1]]), arguments, operator)
+
+
+def test_remote_tree_envelopes_match_an_exact_tag_before_a_prefix(tmp_path: Path, capsys) -> None:
+    operator = "Test User <tester@example.test>"
+    parent, extra = str(uuid.uuid4()), str(uuid.uuid4())
+    continued = [{**_document(job_id), "action": "continue", "reason": "tree"} for job_id in (extra, parent)]
+    document = {**_envelopes_document(continued), "job_keys": [f"si-2--{extra}", f"si--{parent}"]}
+
+    assert job_cli._validate_remote_envelopes(document, _remote_tree_arguments("si"), operator) == continued
+    # "si" names the job tagged si, so its descendant tagged si-2 is an expansion the operator is told about.
+    assert capsys.readouterr().err == f"note: job resume --tree also resumes si-2--{extra}\n"
 
 
 def test_remote_continue_tree_forwards_tree_and_publishes_sequentially(

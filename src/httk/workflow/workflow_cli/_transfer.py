@@ -5932,7 +5932,10 @@ def _add_move_arguments(parser: argparse.ArgumentParser, *, everyday: bool) -> N
         default=[],
         dest="jobs",
         metavar="JOB",
-        help="a job UUID, key, unique prefix or path in SRC; a remote SRC requires canonical job UUIDs (repeatable)",
+        help=(
+            "a job UUID, key, tag, unique prefix or path to or inside a job in SRC; a remote SRC requires canonical "
+            "job UUIDs (repeatable)"
+        ),
     )
     parser.add_argument(
         "-s",

@@ -20,7 +20,6 @@ import argparse
 import fnmatch
 import json
 import logging
-import os
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -29,11 +28,12 @@ import httk.core
 from httk.core.cli import CLIContext
 
 from ..adapters import resolve_remote, run_adapter
-from ..errors import FormatError, ResolutionMiss, WorkflowError
-from ..models import BUDGET_LIMITS, WORKSPACE_DIRECTORY, validate_step
-from ..registry import LOCAL_REMOTE, WorkspaceBinding, default_workspace, list_workspaces, resolve_workspace
+from ..errors import FormatError, WorkflowError
+from ..models import BUDGET_LIMITS, validate_step
+from ..registry import LOCAL_REMOTE, WorkspaceBinding, default_workspace
 from ..scaffold import STRUCTURE_PATTERNS, JobItem, _InputFile, _poscar_named, _sanitize_tag, structure_tag
 from ..seals import require_cli_modifiable
+from ..serving import _workspace_binding
 from ..workspace import Workspace
 
 _LOGGER = logging.getLogger(__name__)
@@ -423,27 +423,7 @@ def _workspace_argument(value: str, context: CLIContext) -> tuple[WorkspaceBindi
         registered name nor a workspace root directory.
     """
 
-    # A path-like value never reads the registry through resolve_workspace (it
-    # fails name validation first), so read it explicitly: a corrupt registry
-    # must surface rather than be masked by the path fallback.
-    list_workspaces()
-    try:
-        binding = resolve_workspace(value, project=context.cwd)
-    except ResolutionMiss:
-        candidate = Path(context.cwd) / Path(value).expanduser()
-        if (candidate / WORKSPACE_DIRECTORY).is_dir():
-            return None, candidate
-        path_like = value in {".", ".."} or os.sep in value or (os.altsep is not None and os.altsep in value)
-        if path_like or candidate.is_dir():
-            raise ResolutionMiss(
-                f"{value} is neither a registered workspace name nor a workspace directory "
-                f"(no {WORKSPACE_DIRECTORY}/ in {candidate})"
-            ) from None
-        raise
-    if binding.remote == LOCAL_REMOTE:
-        assert binding.path is not None
-        return binding, Path(binding.path)
-    return binding, None
+    return _workspace_binding(value, Path(context.cwd))
 
 
 def _resolve_binding(arguments: argparse.Namespace, context: CLIContext) -> tuple[WorkspaceBinding | None, Path | None]:

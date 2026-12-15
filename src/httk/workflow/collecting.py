@@ -2103,13 +2103,9 @@ def _prefixed_url(identity: str, role: str, value: object, prefix: str) -> objec
 def _workspace_name(workspace: Workspace) -> str:
     """Return the registered name of *workspace*, or its root directory's name when it is unregistered."""
 
-    from .registry import list_workspaces
+    from .serving import workspace_data_name
 
-    root = workspace.root.resolve()
-    for binding in list_workspaces():
-        if binding.path is not None and Path(binding.path).resolve() == root:
-            return binding.name
-    return root.name
+    return workspace_data_name(workspace)
 
 
 def _staged_inputs(record: JobRecord, run: httk.core.Run, taken: Mapping[str, object]) -> dict[str, object]:
@@ -2582,6 +2578,7 @@ def collect(
     jobs: Iterable[str] | None = None,
     steps: Iterable[str] | None = None,
     force: bool = False,
+    skip: Callable[[JobRecord], bool] | None = None,
 ) -> Iterator[CollectedJob]:
     """Collect records through registered or explicitly allowed job collectors.
 
@@ -2611,6 +2608,10 @@ def collect(
         :func:`job_records` selects them.
     :param force: Collect unlocked jobs (debug mode) too, each job collector of one
         unverified from its runner copy when it has one; without it they degrade.
+    :param skip: Called with each selected record before anything runs for it;
+        a record it returns true for is not collected and not yielded (no
+        collector runs). It may count the records it skips, as ``httk collect
+        --into`` does for the jobs a store already holds.
     :yields: Framework-assembled collected jobs, including degraded jobs.
     :raises ValueError: If ``batch_size`` is invalid, or
         *fail_fast* observes a per-job collection failure.
@@ -2623,6 +2624,8 @@ def collect(
     if fail_fast:
         batch_size = 1
     records = job_records(workspace, states=states, placement=placement, on_skipped=on_skipped, jobs=jobs, steps=steps)
+    if skip is not None:
+        records = (record for record in records if not skip(record))
     url_prefix = f"data/{_workspace_name(workspace)}"
 
     def assemble(

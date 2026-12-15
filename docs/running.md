@@ -129,7 +129,7 @@ httk job log silicon
 httk job debug --workspace default silicon
 ```
 
-Any job UUID, full `tag--uuid` key, or unique prefix of either names a job.
+Any job UUID, full `tag--uuid` key, tag, or unique prefix of a UUID or key names a job.
 `job why` explains a stalled job: an unmet requirement, a paused job, no
 manager running. `job debug` drives one job in the foreground and prints each
 transition, which is the fastest loop while a runner is being written. A job's
@@ -247,21 +247,39 @@ httk postprocess relaxation-plot silicon
 ```
 
 Output lands under `<workspace>/postprocess/`, never in the payload, so a
-sealed job can still be postprocessed.
+sealed job can still be postprocessed. After each job's line the command lists
+the files the script produced (its declared `outputs`), one indented path per
+line, so you know what to open; `--quiet` prints only failures.
+
+A job whose declared outputs already exist is refused with an `ERROR` line,
+and the other jobs still run. Pass `--force` to replace them: the earlier
+files are set aside and put back if the new run fails.
+
+The same from Python:
+
+```python
+from httk.workflow import postprocess
+
+result = postprocess("silicon", "relaxation-plot")  # the workspace around the current directory
+print(result.files)
+```
+
+`postprocess()` takes a selector, a job reference or a scaffolded job, and
+`workspace=`, `output_dir=`, `workflow_dir=`, `timeout=` and `force=` like the
+command's options.
 
 ### Storing postprocess results
 
 A script that declares `outputs` in its manifest can have its files stored as
-a provenance run. Collect the job first, run the script, then collect its
-output into the same store:
+a provenance run. One command collects the jobs, runs the script where the
+store lacks its output and stores the files:
 
 ```console
-httk collect WS --into results.sqlite --id-base mydb
-httk postprocess relaxation-plot --workspace WS
 httk collect WS --postprocess relaxation-plot --into results.sqlite --id-base mydb
 ```
 
-Without `--into` the last command previews. See {doc}`collecting`.
+Running it again collects and reruns nothing new; `--rerun-postprocess` reruns
+the script everywhere. See {doc}`collecting`.
 
 ## Sealing
 

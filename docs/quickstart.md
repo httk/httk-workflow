@@ -140,7 +140,7 @@ $ httk job why silicon
 The job commands also accept a path inside the workspace, such as
 `workspace/jobs/succeeded`.
 
-Any job UUID, complete `tag--uuid` key, or unique prefix of either names a job.
+Any job UUID, complete `tag--uuid` key, tag, or unique prefix of a UUID or key names a job.
 `job show` describes it from its authoritative state, and `job why` explains a job
 that is *not* progressing — an unmet capability, a paused job, no manager
 running. The finished job's results are in its directory, which `job show`

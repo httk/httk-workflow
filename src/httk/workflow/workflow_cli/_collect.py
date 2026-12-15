@@ -2,27 +2,36 @@
 
 import argparse
 import json
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from datetime import datetime
 from itertools import chain
 from pathlib import Path
 
 from httk.core.cli import CLIContext
 
 from ..calculations import DirectoryClaim, claims, collect_tree
-from ..collecting import COLLECTABLE_STATES, DEFAULT_COLLECT_STATES, CollectedJob, collect, job_records
+from ..collecting import (
+    _UNLOCKED_REASON,
+    COLLECTABLE_STATES,
+    DEFAULT_COLLECT_STATES,
+    CollectedJob,
+    JobRecord,
+    _child_runs,
+    _producing_workflow,
+    collect,
+    job_records,
+)
 from ..errors import ResolutionMiss, SealError
 from ..introspection import selector_is_path
-from ..postprocessing import collect_postprocess
-from ..seals import default_workspace_keys, tree_ledger_keys
-from ..storing import (
-    _collected_mapping,
-    _postprocess_mapping,
-    _record_selection,
-    store_collected,
-    store_postprocess,
-)
+from ..models import POSTPROCESS_DIRECTORY
+from ..postprocessing import DEFAULT_POSTPROCESS_TIMEOUT, _run_for_record, collect_postprocess, postprocess_root
+from ..provenance import _attempt_times
+from ..scaffold import registered_workflow
+from ..seals import default_workspace_keys, job_releases_path, tree_ledger_keys
+from ..storing import _collected_mapping, _record_selection, _stored_runs, store_collected, store_postprocess
 from ..workspace import Workspace
 from ._common import _LOGGER, _add_step_option, _leaf, _local_root
+from ._postprocess import _error_mapping, _result_mapping
 
 CLAIM_FORMAT = "httk-collect-claim"
 CLAIM_FORMAT_VERSION = 1
@@ -36,18 +45,10 @@ _WORKSPACE_ONLY = (
     ("raw", "--raw"),
     ("allow_job_collector", "--allow-job-collector"),
     ("force", "--force"),
+    ("recollect", "--recollect"),
 )
-#: Options that do not apply to ``--postprocess`` collection, with their flags.
-_NOT_POSTPROCESS = (
-    ("raw", "--raw"),
-    ("allow_job_collector", "--allow-job-collector"),
-    ("no_bare_runs", "--no-bare-runs"),
-    ("fail_fast", "--fail-fast"),
-    ("batch_size", "--batch-size"),
-    ("degraded", "--degraded"),
-    ("records", "--records"),
-    *_TREE_ONLY,
-)
+#: Options that do not apply with ``--postprocess``, with their flags.
+_NOT_POSTPROCESS = (("raw", "--raw"), *_TREE_ONLY)
 
 
 def _positive_int(value: str) -> int:
@@ -127,6 +128,7 @@ def _emit_collect_summary(
     skipped_unreadable: int,
     unclaimed: int | None = None,
     revised: int | None = None,
+    already_collected: int | None = None,
 ) -> int:
     """Print the trailing collect-summary line and return the sweep exit code.
 
@@ -141,6 +143,8 @@ def _emit_collect_summary(
     :param skipped_unreadable: Count the jobs dropped for an unreadable payload.
     :param unclaimed: Count the directories a collector declined, for a tree sweep.
     :param revised: Count the jobs whose stored entries gained a revision, with ``--into``.
+    :param already_collected: Count the jobs skipped because the store already
+        holds their latest run, with ``--into`` on a workspace.
     :return: ``0`` on a fully clean sweep, ``1`` otherwise.
     """
 
@@ -157,6 +161,8 @@ def _emit_collect_summary(
         summary["unclaimed"] = unclaimed
     if revised is not None:
         summary["revised"] = revised
+    if already_collected is not None:
+        summary["already_collected"] = already_collected
     print(json.dumps(summary, sort_keys=True, separators=(",", ":")))
     return 0 if degraded == 0 and storage_errors == 0 and skipped_unreadable == 0 else 1
 
@@ -207,61 +213,155 @@ def _ledger_settings(
     return arguments.id_ledger or f"{arguments.into}.ids.sqlite", keys
 
 
-def _collect_postprocess(arguments: argparse.Namespace, workspace: Workspace, jobs: Sequence[str] | None) -> int:
-    """Print (or store, with ``--into``) the declared outputs of one postprocess script per job, then a summary.
+def _postprocess_outputs(
+    arguments: argparse.Namespace,
+    workspace: Workspace,
+    jobs: Sequence[str] | None,
+    stored: Mapping[str, object],
+    changed: set[str],
+    ledger: tuple[str | None, Sequence[tuple[str, bytes]]],
+) -> int:
+    """Run each ``--postprocess`` script where the store lacks its output, then store what it produced.
 
-    The exit code is ``1`` when any job's outputs could not be collected or
-    stored, or a ``job.json`` was unreadable, and ``0`` otherwise; skipped jobs
-    (never postprocessed, a failed script, no declared outputs or no matching
-    file) do not fail the sweep.
+    A job is skipped for a script when the store holds that script's run of it,
+    unless ``--rerun-postprocess`` is given or the job's run is in *changed*
+    (stored for the first time or revised by this sweep). Otherwise the script
+    runs in replace mode from the producing workflow's registered provider; a
+    workflow that does not declare it is counted, not reported. Prints the
+    error lines, the stored reports and one summary line per script.
+
+    :param arguments: The parsed collect arguments.
+    :param workspace: The workspace collected.
+    :param jobs: The ``--job`` selectors, resolved against the CLI's directory.
+    :param stored: The run source ids the store held before the sweep (the job part stores no postprocess run).
+    :param changed: The run source ids this sweep stored for the first time or revised.
+    :param ledger: The id-ledger path and keys the job part resolved.
+    :return: ``1`` when a script, its collection or its storage failed, else ``0``.
     """
 
-    unreadable = 0
+    states = arguments.state or DEFAULT_COLLECT_STATES
+    dropped = 0
 
-    def _skip(_job_key: str) -> None:
-        nonlocal unreadable
-        unreadable += 1
+    def _dropped(_job_key: str) -> None:
+        nonlocal dropped
+        dropped += 1
 
-    items = collect_postprocess(
-        workspace,
-        arguments.postprocess,
-        states=arguments.state or DEFAULT_COLLECT_STATES,
-        placement=arguments.placement,
-        jobs=jobs,
-        on_skipped=_skip,
-        steps=arguments.step,
-        force=arguments.force,
+    records = list(
+        job_records(
+            workspace,
+            states=states,
+            placement=arguments.placement,
+            jobs=jobs,
+            steps=arguments.step,
+            on_skipped=_dropped,
+        )
     )
-    summary: dict[str, object] = {"format": "httk-workflow-postprocess-collect-summary", "format_version": 1}
-    if arguments.into is not None:
-        ledger_path, ledger_keys = _ledger_settings(arguments, lambda: default_workspace_keys(workspace).keys)
-        reports = store_postprocess(
-            items,
-            arguments.into,
-            id_base=arguments.id_base,
-            id_series=arguments.id_series,
-            ledger_path=ledger_path,
-            ledger_keys=ledger_keys,
-            upgrade=arguments.upgrade,
-            validate=arguments.validate,
-        )
-    else:
-        reports = [_postprocess_mapping(item) for item in items]
-    for report in reports:
-        print(json.dumps(report, sort_keys=True, separators=(",", ":")))
-    # The stored, revised and unchanged counts are disjoint; stored counts runs stored for the first time.
-    errors = sum("error" in report or "storage_error" in report for report in reports)
-    if arguments.into is not None:
-        summary["stored"] = sum(
-            report["stored"] is not None and not report["unchanged"] and not report["revised"] for report in reports
-        )
-        summary["revised"] = sum(bool(report["revised"]) for report in reports)
-        summary["unchanged"] = sum(bool(report["unchanged"]) for report in reports)
-    else:
-        summary["collected"] = sum("skipped" not in report and "error" not in report for report in reports)
-    summary.update(skipped=sum("skipped" in report for report in reports), errors=errors, unreadable=unreadable)
-    print(json.dumps(summary, sort_keys=True, separators=(",", ":")))
-    return 1 if errors or unreadable else 0
+    failed = False
+
+    def _emit(mapping: Mapping[str, object]) -> None:
+        print(json.dumps(mapping, sort_keys=True, separators=(",", ":")))
+
+    for script in arguments.postprocess:
+        ran: set[str] = set()
+        run_errors = declared = not_declared = unresolved = already = 0
+        unreadable = dropped
+        for record in records:
+            source = f"{record.workspace_id}:{record.job_id}"
+            if not arguments.rerun_postprocess and source not in changed and f"{source}:postprocess:{script}" in stored:
+                already += 1
+                continue
+            # Resolved here, as _run_for_record would, so an undeclared script is told apart without parsing errors.
+            producing, _name = _producing_workflow(record)
+            try:
+                provider = registered_workflow(producing) if producing else None
+                if provider is None:
+                    raise ValueError(f"workflow {producing!r} is not registered")
+            except ValueError as exc:
+                run_errors += 1
+                unresolved += 1
+                _emit(_error_mapping(record, script, str(exc)))
+                continue
+            if script not in provider.postprocess_scripts:
+                not_declared += 1
+                continue
+            declared += 1
+            if not arguments.force and record.job.get("unlocked") is not None:
+                run_errors += 1
+                _emit(_error_mapping(record, script, _UNLOCKED_REASON))
+                continue
+            try:
+                result = _run_for_record(
+                    record,
+                    script,
+                    workflow=provider,
+                    output_root=workspace.root / POSTPROCESS_DIRECTORY,
+                    timeout=DEFAULT_POSTPROCESS_TIMEOUT,
+                    force=True,
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                run_errors += 1
+                _emit(_error_mapping(record, script, str(exc)))
+                continue
+            if result.returncode != 0:
+                run_errors += 1
+                error = f"postprocess {script} failed (exit {result.returncode}); its earlier output is kept"
+                _emit({**_result_mapping(result, record), "error": error})
+                continue
+            ran.add(record.job_id)
+        # A misspelled name: some job's workflow is known not to declare it and none is known to.
+        misspelled = bool(not_declared and not declared and not unresolved)
+        run_errors += misspelled
+
+        reports: list[dict[str, object]] = []
+        if ran:
+
+            def _unreadable(_job_key: str) -> None:
+                nonlocal unreadable
+                unreadable += 1
+
+            items = [
+                item
+                for item in collect_postprocess(
+                    workspace, script, states=states, jobs=sorted(ran), on_skipped=_unreadable, force=arguments.force
+                )
+                # A selector also selects descendants; only the jobs the script ran on are collected.
+                if item.record.job_id in ran
+            ]
+            reports = store_postprocess(
+                items,
+                arguments.into,
+                id_base=arguments.id_base,
+                id_series=arguments.id_series,
+                ledger_path=ledger[0],
+                ledger_keys=ledger[1],
+                upgrade=arguments.upgrade,
+                validate=arguments.validate,
+            )
+        for report in reports:
+            _emit(report)
+        # The stored, revised and unchanged counts are disjoint; stored counts runs stored for the first time.
+        errors = run_errors + sum("error" in report or "storage_error" in report for report in reports)
+        summary: dict[str, object] = {
+            "format": "httk-workflow-postprocess-collect-summary",
+            "format_version": 2,
+            "script": script,
+            "ran": len(ran),
+            "not_declared": not_declared,
+            "already_collected": already,
+            "stored": sum(
+                report["stored"] is not None and not report["unchanged"] and not report["revised"] for report in reports
+            ),
+            "revised": sum(bool(report["revised"]) for report in reports),
+            "unchanged": sum(bool(report["unchanged"]) for report in reports),
+            "skipped": sum("skipped" in report for report in reports),
+            "errors": errors,
+            "unreadable": unreadable,
+        }
+        if misspelled:
+            summary["error"] = f"no selected job's workflow declares postprocess script {script!r}"
+        _emit(summary)
+        failed |= bool(errors or unreadable)
+    return 1 if failed else 0
 
 
 def _collect_target(arguments: argparse.Namespace, context: CLIContext) -> tuple[bool, Path]:
@@ -334,6 +434,17 @@ def handle_collect(arguments: argparse.Namespace, context: CLIContext) -> int:
         for name, flag in _NOT_POSTPROCESS:
             if getattr(arguments, name) not in (None, False):
                 raise ValueError(f"--postprocess cannot be combined with {flag}")
+        if arguments.into is None:
+            raise ValueError("--postprocess requires --into: it runs the scripts and stores their output")
+        # Refused before anything runs: only the workspace's own postprocess/ tree is collected.
+        output_root = postprocess_root(workspaces[0], None)
+        if output_root != workspaces[0].root / POSTPROCESS_DIRECTORY:
+            raise ValueError(
+                f"postprocess.directory sends postprocess output to {output_root}, outside the workspace: "
+                "unset postprocess.directory to collect postprocess output"
+            )
+    elif arguments.rerun_postprocess:
+        raise ValueError("--rerun-postprocess only applies with --postprocess")
     refused = _WORKSPACE_ONLY if tree else _TREE_ONLY
     for name, flag in refused:
         if getattr(arguments, name):
@@ -359,6 +470,8 @@ def handle_collect(arguments: argparse.Namespace, context: CLIContext) -> int:
         raise ValueError("--upgrade only applies with --into")
     if arguments.into is None and arguments.validate:
         raise ValueError("--validate only applies with --into")
+    if arguments.into is None and arguments.recollect:
+        raise ValueError("--recollect only applies with --into")
     if arguments.job and arguments.placement:
         raise ValueError("--job cannot be combined with --placement")
     if arguments.degraded and arguments.raw:
@@ -370,6 +483,28 @@ def handle_collect(arguments: argparse.Namespace, context: CLIContext) -> int:
         workspaces = campaign_workspaces(arguments, context)
     skipped = 0
     unclaimed = 0
+    already_collected = 0
+    stored_before: dict[str, datetime | None] = {}
+    skip: Callable[[JobRecord], bool] | None = None
+    jobs: list[str] | None = None
+
+    def _already_collected(record: JobRecord) -> bool:
+        """Report a job whose latest run the store holds with the job's latest attempt finish time, and count it.
+
+        A job that released files to another job is always collected: its collect re-points their stored URLs.
+        So is a job with a child whose run the store lacks: its run gains the edge to the child's run once that
+        is stored, which only a store of the job's run adds.
+        """
+        nonlocal already_collected
+        finished = stored_before.get(f"{record.workspace_id}:{record.job_id}")
+        if finished is None or finished != max(_attempt_times(record, "finished_at"), default=None):
+            return False
+        if job_releases_path(record.payload).exists():
+            return False
+        if any(source not in stored_before for _label, source in _child_runs(record)):
+            return False
+        already_collected += 1
+        return True
 
     def _skip(_job_key: str) -> None:
         nonlocal skipped
@@ -402,10 +537,11 @@ def handle_collect(arguments: argparse.Namespace, context: CLIContext) -> int:
         jobs = (
             None
             if arguments.job is None
-            else [str(cwd / selector) if selector_is_path(cwd, selector) else selector for selector in arguments.job]
+            else [
+                str(cwd / selector) if selector_is_path(workspaces[0], cwd, selector) else selector
+                for selector in arguments.job
+            ]
         )
-        if arguments.postprocess is not None:
-            return _collect_postprocess(arguments, workspaces[0], jobs)
         if arguments.raw:
             records = chain.from_iterable(
                 job_records(
@@ -425,6 +561,10 @@ def handle_collect(arguments: argparse.Namespace, context: CLIContext) -> int:
             return _emit_collect_summary(
                 collected=collected, degraded=0, unfulfilled_roles=0, storage_errors=0, skipped_unreadable=skipped
             )
+        if arguments.into is not None:
+            stored_before = _stored_runs(arguments.into)
+            if not arguments.recollect:
+                skip = _already_collected
         # A campaign's partitions are collected one workspace after another, as one sweep.
         collected_items = chain.from_iterable(
             collect(
@@ -438,6 +578,7 @@ def handle_collect(arguments: argparse.Namespace, context: CLIContext) -> int:
                 jobs=jobs,
                 steps=arguments.step,
                 force=arguments.force,
+                skip=skip,
             )
             for workspace in workspaces
         )
@@ -447,18 +588,20 @@ def handle_collect(arguments: argparse.Namespace, context: CLIContext) -> int:
             return tree_ledger_keys(root) if arguments.campaign else default_workspace_keys(workspaces[0]).keys
 
     collected = degraded = unfulfilled_roles = storage_errors = revised = 0
+    changed: set[str] = set()
+    ledger: tuple[str | None, Sequence[tuple[str, bytes]]] = (None, ())
     if arguments.into is not None:
         # --into resolves cross-job provenance in a second storage pass, so it
         # deliberately retains the sweep; ordinary reporting does not.
         items = list(collected_items)
-        ledger_path, ledger_keys = _ledger_settings(arguments, resolve_keys)
+        ledger = _ledger_settings(arguments, resolve_keys)
         reports = store_collected(
             items,
             arguments.into,
             id_base=arguments.id_base,
             id_series=arguments.id_series,
-            ledger_path=ledger_path,
-            ledger_keys=ledger_keys,
+            ledger_path=ledger[0],
+            ledger_keys=ledger[1],
             bare_runs=not arguments.no_bare_runs,
             upgrade=arguments.upgrade,
             entry_records=selection,
@@ -470,6 +613,9 @@ def handle_collect(arguments: argparse.Namespace, context: CLIContext) -> int:
             unfulfilled_roles += len(item.unfulfilled)
             storage_errors += report.get("storage_error") is not None
             revised += bool(report.get("revised"))
+            source = f"{item.record.workspace_id}:{item.record.job_id}"
+            if report.get("stored") is not None and (report.get("revised") or source not in stored_before):
+                changed.add(source)
             if not arguments.degraded or item.missing_collector is not None:
                 print(json.dumps(report, sort_keys=True, separators=(",", ":")))
     else:
@@ -479,7 +625,7 @@ def handle_collect(arguments: argparse.Namespace, context: CLIContext) -> int:
             unfulfilled_roles += len(item.unfulfilled)
             if not arguments.degraded or item.missing_collector is not None:
                 print(json.dumps(_collected_mapping(item), sort_keys=True, separators=(",", ":")))
-    return _emit_collect_summary(
+    status = _emit_collect_summary(
         collected=collected,
         degraded=degraded,
         unfulfilled_roles=unfulfilled_roles,
@@ -487,7 +633,11 @@ def handle_collect(arguments: argparse.Namespace, context: CLIContext) -> int:
         skipped_unreadable=skipped,
         unclaimed=unclaimed if tree else None,
         revised=revised if arguments.into is not None else None,
+        already_collected=already_collected if arguments.into is not None and not tree else None,
     )
+    if arguments.postprocess is not None:
+        status = max(status, _postprocess_outputs(arguments, workspaces[0], jobs, stored_before, changed, ledger))
+    return status
 
 
 def build_collect_parser(
@@ -556,8 +706,8 @@ def build_collect_parser(
         action="append",
         metavar="JOB",
         help=(
-            "collect only this job and its descendants: UUID, key, unique prefix, or a path inside the "
-            "workspace (repeatable)"
+            "collect only this job and its descendants: UUID, key, tag, unique prefix, or a path to or inside a job "
+            "(repeatable)"
         ),
     )
     parser.add_argument(
@@ -568,11 +718,18 @@ def build_collect_parser(
     parser.add_argument("--raw", action="store_true", help="print raw collect records instead of summaries")
     parser.add_argument(
         "--postprocess",
+        action="append",
         metavar="SCRIPT",
         help=(
-            "collect the declared output files of this postprocess script's last run on each job instead of the "
-            "jobs; with --into, store each run as a provenance run fed by the job's stored run"
+            "with --into, after the jobs, run this postprocess script on each selected job whose output for it "
+            "the store lacks (or whose run changed), replacing its earlier output on disk, and store the declared "
+            "outputs as a run fed by the job's run (repeatable; not with postprocess.directory set)"
         ),
+    )
+    parser.add_argument(
+        "--rerun-postprocess",
+        action="store_true",
+        help="with --postprocess, rerun the scripts on every selected job, also where the store has their output",
     )
     parser.add_argument(
         "--force",
@@ -613,6 +770,14 @@ def build_collect_parser(
         metavar="SERIES",
         default="1",
         help="entry-id campaign series (default: 1)",
+    )
+    parser.add_argument(
+        "--recollect",
+        action="store_true",
+        help=(
+            "with --into, collect jobs already in the store again, e.g. after installing a collector they were "
+            "first collected without (default: skip a job whose stored run has its latest finish time)"
+        ),
     )
     parser.add_argument(
         "--no-bare-runs",

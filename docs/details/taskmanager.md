@@ -926,12 +926,13 @@ httk job log --workspace WORKSPACE --limit 20 JOB
 httk job why --workspace WORKSPACE JOB
 ```
 
-`JOB` is a job UUID, a complete `tag--uuid` job key, a unique prefix of either,
-or a path inside the workspace. A job directory names one job; a placement
-directory names every job below it. Globs such as `jobs/ready/silicon*` expand
-from the current working directory. An ambiguous prefix is refused, listing the
-jobs it matched. A job's directory name changes at every move, so script with
-UUIDs or keys, never with paths.
+`JOB` is a job UUID, a complete `tag--uuid` job key, a tag, a unique prefix of
+a UUID or key, or a path to or inside a job. A job directory, or a path inside
+one, names that job; a placement directory names every job below it. Globs such
+as `jobs/ready/silicon*` expand from the current working directory. An exact
+tag beats a prefix; an ambiguous tag or prefix is refused, listing the jobs it
+matched. A job's directory name changes at every move, so script with UUIDs or
+keys, never with paths.
 
 `job show` reports the state and phase, placement, priority, workflow (after a
 `set_workflow`, the declared one and the one the job runs:

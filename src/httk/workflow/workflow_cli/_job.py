@@ -1250,7 +1250,7 @@ def _post_requests(arguments: argparse.Namespace, context: CLIContext) -> int:
         _refuse_request_id(arguments)
         ensure_identity_key(identity)
         for selector in arguments.job_id:
-            if selector_uses_remote_path(context.cwd, selector):
+            if selector_uses_remote_path(selector):
                 raise ValueError("path selectors are resolved on this machine; give job ids for a remote workspace")
         status, stdout, stderr = request_remote_job_result(binding, context, arguments, identity)
         if stdout:
@@ -1492,7 +1492,8 @@ def _validate_remote_envelopes(
         raise ValueError("remote returned more than one request envelope for a job")
     matched: set[int] = set()
     for selector in arguments.job_id:
-        hits = [
+        # The far side resolves an exact tag before a prefix (keys were validated above).
+        hits = [index for index, key in enumerate(keys) if parse_job_key(key)[0] == selector] or [
             index
             for index, (envelope, key) in enumerate(zip(envelopes, keys, strict=True))
             if _selector_mismatch(selector, envelope["job_id"], key) is None
@@ -2832,7 +2833,7 @@ def _add_job_selector(parser: argparse.ArgumentParser) -> None:
         "jobs",
         metavar="JOB",
         nargs="+",
-        help="job UUID, job key, unique prefix, or a path inside the workspace",
+        help="job UUID, key, tag, unique prefix, or a path to or inside a job",
     )
 
 
@@ -3175,7 +3176,10 @@ def _add_selection(leaf: argparse.ArgumentParser, *, words: str | None = None) -
     _add_workspace_option(leaf, help_text="the workspace holding the jobs")
     if words is None:
         leaf.add_argument(
-            "job_id", metavar="JOB", nargs="*", help="job UUIDs, unique prefixes, or paths inside the workspace"
+            "job_id",
+            metavar="JOB",
+            nargs="*",
+            help="job UUIDs, keys, tags, unique prefixes, or paths to or inside jobs",
         )
     else:
         leaf.add_argument("words", metavar="JOB|KEY=VALUE", nargs="*", type=_set_word, help=words)
@@ -3302,7 +3306,9 @@ def _build_request_parsers(group: "argparse._SubParsersAction[argparse.ArgumentP
     )
     envelopes.add_argument("action", choices=_requests.ACTIONS, help="the request action")
     envelopes.add_argument("-w", "--workspace", metavar="WORKSPACE", required=True, help="the far-side workspace name")
-    envelopes.add_argument("job_id", metavar="JOB_ID", nargs="+", help="one or more job ids or unique prefixes")
+    envelopes.add_argument(
+        "job_id", metavar="JOB_ID", nargs="+", help="one or more job ids, keys, tags or unique prefixes"
+    )
     envelopes.add_argument("--operator", required=True, help="the operator attribution label")
     envelopes.add_argument("--reason", required=True, help="why the request is being made")
     _add_request_options(envelopes)
@@ -3427,7 +3433,7 @@ def build_job_parser(
         "jobs",
         metavar="JOB",
         nargs="*",
-        help="the root of an away tree: job UUID, job key, unique prefix, or a path inside the workspace",
+        help="the root of an away tree: job UUID, key, tag, unique prefix, or a path to or inside a job",
     )
     recover.add_argument("--all", action="store_true", help="recover every away root")
     recover.add_argument(
@@ -3485,7 +3491,7 @@ def build_job_parser(
         handler=handle_job_eject,
     )
     _add_workspace_option(eject, help_text="the workspace holding the job")
-    eject.add_argument("job", metavar="JOB", help="job UUID, job key, unique prefix, or a path inside the workspace")
+    eject.add_argument("job", metavar="JOB", help="job UUID, key, tag, unique prefix, or a path to or inside a job")
     eject.add_argument(
         "destination",
         metavar="DEST",
@@ -3583,7 +3589,7 @@ def build_job_parser(
         "jobs",
         metavar="JOB",
         nargs="+",
-        help="job UUID, job key, unique prefix, path inside the workspace, or a job payload directory anywhere",
+        help="job UUID, key, tag, unique prefix, path to or inside a job, or a job payload directory anywhere",
     )
     verify.add_argument(
         "--content",
@@ -3627,7 +3633,7 @@ def build_job_parser(
     debug.add_argument(
         "job",
         metavar="JOB",
-        help="a payload directory to submit, or a job UUID, unique prefix, or path inside the workspace",
+        help="a payload directory to submit, or a job UUID, key, tag, unique prefix, or a path to or inside a job",
     )
     debug.add_argument("--start-step", dest="step", metavar="STEP", help="initial step of a freshly submitted payload")
     debug.add_argument(

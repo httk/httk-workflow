@@ -368,7 +368,6 @@ def test_collect_records_usage_errors(tmp_path: Path, capsys: pytest.CaptureFixt
             [*into, "--records", "structures=atomistic-unitcell-structure", "--records", "structures=x"],
             "names entry type 'structures' twice",
         ),
-        ([*into, "--postprocess", "post", "--records", "structures=x"], "cannot be combined with --records"),
     ):
         assert command(["collect", "--workspace", name, *extra], context) == 2, extra
         assert message in capsys.readouterr().err, extra

@@ -213,6 +213,7 @@ PUBLIC_MODULES = frozenset(
         "httk.workflow.storing",
         "httk.workflow.postprocessing",
         "httk.workflow.provenance",
+        "httk.workflow.serving",
         "httk.workflow.supervision",
         "httk.workflow.manifests",
         "httk.workflow.hygiene",

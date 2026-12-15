@@ -9,7 +9,7 @@ import pytest
 from httk.core import DataRecord, FileRecord
 from httk.core.cli import CLIContext
 from test_collect_inputs import _finished
-from test_postprocess_store import _collect, _collect_postprocess, _lines, _postprocess, _setup
+from test_postprocess_store import _collect, _collect_postprocess, _postprocess_lines, _setup
 from test_v1_reader import _package, _task
 
 from conftest import configure_identity, register_ws
@@ -53,10 +53,9 @@ def test_collect_postprocess_validates_only_when_asked(
     store = tmp_path / "store.sqlite"
     assert _collect(ws, store) == 0
     capsys.readouterr()
-    _postprocess(provider, ws)
     _refuse(monkeypatch, FileRecord)
-    status = _collect_postprocess(ws, store, *(["--validate"] if validate else []))
-    report, summary = _lines(capsys)
+    status = _collect_postprocess(ws, store, provider, *(["--validate"] if validate else []))
+    report, summary = _postprocess_lines(capsys)
     if validate:
         assert status != 0 and summary["errors"] == 1
         assert "refused FileRecord for the test" in report["storage_error"]

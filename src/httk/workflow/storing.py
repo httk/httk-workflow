@@ -17,6 +17,7 @@ import logging
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import fields, is_dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -168,6 +169,37 @@ def _latest_stored_run(store: Any, source_id: str) -> Run | None:
         if row is not None and isinstance(getattr(row.entry, "id", None), str):
             return cast(Run, row.entry)
     return None
+
+
+def _stored_runs(path: str | Path) -> dict[str, datetime | None]:
+    """Return ``source_id -> finished_at`` of the latest revision of every run stored at *path*.
+
+    A missing file, or a store without runs, yields ``{}``. Nothing is created
+    or upgraded. A store that cannot be opened in its persisted layout also
+    yields ``{}``, so the storing call that follows reports the actual problem.
+    Without *httk-store*, an existing file is refused with the ``ValueError`` storing raises.
+    """
+
+    target = Path(path).expanduser()
+    if not target.is_file():
+        return {}
+    _require_store()
+    from httk.store import SqliteStore  # pyright: ignore[reportMissingImports]
+
+    try:
+        store = SqliteStore(target)
+    except Exception:
+        return {}
+    stored: dict[str, datetime | None] = {}
+    with store:
+        family = next((family for family in store.entry_records if getattr(family, "type", None) == "runs"), None)
+        for record_type in () if family is None else store.entry_records[family]:
+            searcher = store.searcher(only_latest=True)
+            variable = searcher.variable(record_type)
+            for row in searcher.results(source_id=variable.source_id, finished_at=variable.finished_at):
+                if isinstance(row.source_id, str):
+                    stored[row.source_id] = row.finished_at
+    return stored
 
 
 def _with_child_runs(
@@ -1066,7 +1098,8 @@ def store_collected(
     ``"references_uncited"``.
 
     By default a new store declares every registered record of each entry
-    family the sweep needs. *entry_records* selects the records of an entry
+    family the sweep needs, and the ``files`` family, so
+    :func:`store_postprocess` can store into it without an upgrade. *entry_records* selects the records of an entry
     type instead: a new store declares exactly those, in the given order, and
     an existing store that lacks one needs *upgrade*. A value of a selected
     type whose storage record is not selected is converted to the first
@@ -1120,8 +1153,13 @@ def store_collected(
 
     target = Path(path).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True)
+    persisted = _persisted_record_order(target)
     try:
-        layout, failures = _storage_layout(items, _persisted_record_order(target), selected=selection)
+        # A new store (no persisted layout) declares the files family up front, so storing postprocess output
+        # into it later needs no upgrade; an existing store keeps its layout (no silent change).
+        layout, failures = _storage_layout(
+            items, persisted, extra_types=("files",) if persisted is None else (), selected=selection
+        )
     except (ImportError, ModuleNotFoundError, TypeError, ValueError) as exc:
         raise ValueError(
             f"{target} cannot resolve its stored entry layout: {exc}. Restore the missing entry registration and "

@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from httk.core.cli import CLIContext
@@ -10,8 +11,10 @@ from test_collect_fallback import _DATA_MANIFEST, _DATA_POSTPROCESS, _POSCAR
 from test_workflow_packages import _package
 
 from httk.workflow import Workspace, _store, job_records
+from httk.workflow.collecting import _producing_workflow
 from httk.workflow.packages import load_workflow_package
 from httk.workflow.postprocessing import run_postprocess_script
+from httk.workflow.scaffold import _WORKFLOW_PROVIDERS
 from httk.workflow.workflow_cli import collect_command
 from v3_helpers import RUNNER, cli_owner, run, submit, workspace
 
@@ -68,11 +71,17 @@ def _setup(
 
 def _postprocess(provider: Any, ws: Workspace) -> None:
     for record in job_records(ws):
-        assert run_postprocess_script(provider, "report", record).returncode == 0
+        assert run_postprocess_script(provider, "report", record, force=True).returncode == 0
 
 
 def _lines(capsys: pytest.CaptureFixture[str]) -> list[dict[str, Any]]:
     return [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+
+
+def _postprocess_lines(capsys: pytest.CaptureFixture[str]) -> list[dict[str, Any]]:
+    """Return the postprocess part's lines (error lines, reports and summaries), dropping the job part's."""
+
+    return [line for line in _lines(capsys) if line["format"].startswith("httk-workflow-postprocess")]
 
 
 def _into(ws: Workspace, store: Path, *extra: str) -> int:
@@ -86,10 +95,13 @@ def _collect(ws: Workspace, store: Path, *extra: str) -> int:
     return _into(ws, store, "--allow-job-collector", *extra)
 
 
-def _collect_postprocess(ws: Workspace, store: Path, *extra: str) -> int:
-    """Collect the ``report`` executions into *store*; its jobs stored no files, so it gains the files family."""
+def _collect_postprocess(ws: Workspace, store: Path, provider: Any, *extra: str) -> int:
+    """Collect the jobs into *store*, then run ``report`` from *provider*, registered meanwhile, and store its output."""
 
-    return _into(ws, store, "--postprocess", "report", "--upgrade", *extra)
+    # Registered under the id the jobs ran (the workspace installation's), as httk postprocess resolves it.
+    producing = {_producing_workflow(record)[0] for record in job_records(ws)}
+    with patch.dict(_WORKFLOW_PROVIDERS, dict.fromkeys(producing, provider)):
+        return _collect(ws, store, "--postprocess", "report", *extra)
 
 
 _FILE_MANIFEST = _MANIFEST + '\n[workflow.outputs.report]\nentry_type = "files"\nrole = "report"\n'
@@ -113,18 +125,7 @@ def collect(record):
 
 @pytest.mark.parametrize(
     "extra",
-    [
-        ["--raw"],
-        ["--allow-job-collector"],
-        ["--no-bare-runs"],
-        ["--fail-fast"],
-        ["--batch-size", "2"],
-        ["--degraded"],
-        ["--dry-run"],
-        ["--prefer", "x"],
-        ["--exclude", "x"],
-        ["--collector", "x"],
-    ],
+    [["--raw"], ["--dry-run"], ["--prefer", "x"], ["--exclude", "x"], ["--collector", "x"]],
 )
 def test_postprocess_refuses_sweep_options(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], extra: list[str]
@@ -138,3 +139,32 @@ def test_postprocess_refuses_a_calculation_tree(tmp_path: Path, capsys: pytest.C
     (tmp_path / "tree").mkdir()
     assert collect_command([str(tmp_path / "tree"), "--postprocess", "report"], CLIContext("httk", tmp_path)) == 2
     assert "--postprocess only applies to a workspace" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["--postprocess", "report"], "--postprocess requires --into"),
+        (["--rerun-postprocess"], "--rerun-postprocess only applies with --postprocess"),
+        (["--recollect"], "--recollect only applies with --into"),
+    ],
+)
+def test_postprocess_and_recollect_usage_errors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], argv: list[str], message: str
+) -> None:
+    ws = Workspace.initialize(tmp_path / "ws")
+    assert collect_command([str(ws.root), *argv], CLIContext("httk", tmp_path)) == 2
+    assert message in capsys.readouterr().err
+
+
+def test_postprocess_is_refused_up_front_with_postprocess_directory_set(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _package_dir, provider, ws = _setup(tmp_path)
+    ws.set_setting("postprocess.directory", str(tmp_path / "analysis"))
+    store = tmp_path / "store.sqlite"
+    assert _collect_postprocess(ws, store, provider) == 2
+    assert "unset postprocess.directory" in capsys.readouterr().err
+    # Nothing ran: no job was stored and no script left output anywhere.
+    assert not store.exists()
+    assert not (tmp_path / "analysis").exists() and not (ws.root / "postprocess").exists()

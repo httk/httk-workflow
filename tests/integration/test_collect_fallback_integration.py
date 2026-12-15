@@ -398,9 +398,13 @@ def test_collect_into_twice_is_idempotent(tmp_path: Path, capsys) -> None:
 
     assert command(argv, context) == 0
     first = json.loads(capsys.readouterr().out.splitlines()[0])["stored"]
+    # A job the store already holds is not collected again.
+    assert command(argv, context) == 0
+    (summary,) = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert (summary["collected"], summary["already_collected"]) == (0, 1)
     # Re-collection is stateless and de-duplicated on the stable ids, so a second
     # store into the same file exits clean and stores the very same entries.
-    assert command(argv, context) == 0
+    assert command([*argv, "--recollect"], context) == 0
     second = json.loads(capsys.readouterr().out.splitlines()[0])["stored"]
     assert first == second
 

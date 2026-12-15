@@ -165,3 +165,31 @@ def test_a_parent_collected_before_its_children_is_revised_not_duplicated(
     (latest,) = [run for run in _latest_runs(store) if run.source_id == source]
     assert sorted(edge.label for edge in latest.artifacts) == ["child-0", "child-1"]
     assert len(_latest_runs(store)) == 3
+
+
+def test_an_incremental_collect_revises_a_parent_once_its_children_are_stored(
+    tmp_path: Path, tree: tuple[Workspace, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace, job = tree
+    store = tmp_path / "incremental.sqlite"
+    source = f"{workspace.workspace_id}:{job.job_id}"
+
+    def summary() -> dict[str, Any]:
+        return json.loads(capsys.readouterr().out.splitlines()[-1])
+
+    # The parent alone (it is at step done, its children at start): no child edges yet.
+    _collect(tmp_path, workspace, store, "--step", "done")
+    assert summary()["collected"] == 1
+    (alone,) = _latest_runs(store)
+    assert alone.artifacts == ()
+
+    # Unchanged since, the parent is still collected again: its children's runs are new to the store.
+    _collect(tmp_path, workspace, store)
+    second = summary()
+    assert (second["collected"], second["revised"], second["already_collected"]) == (3, 1, 0)
+    (latest,) = [run for run in _latest_runs(store) if run.source_id == source]
+    assert sorted(edge.label for edge in latest.artifacts) == ["child-0", "child-1"]
+    assert latest.id == alone.id
+
+    _collect(tmp_path, workspace, store)
+    assert summary()["already_collected"] == 3

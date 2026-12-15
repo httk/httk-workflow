@@ -14,8 +14,8 @@ httk collect --workspace default --job <job-key> --into results.sqlite --id-base
 
 `--job JOB` (repeatable) collects one job and every job it spawned, directly
 or through its children, instead of the whole workspace. JOB is anything
-`httk job show` accepts: a UUID, a job key, a unique prefix, or a path inside
-the workspace. Only jobs in the collected states (`--state`, default
+`httk job show` accepts: a UUID, a job key, a tag, a unique prefix, or a path
+to or inside a job. Only jobs in the collected states (`--state`, default
 `succeeded`) are collected, so a failed parent yields its succeeded
 descendants; a selected job that has not finished yet is refused. It cannot be combined with `--placement`.
 `--step STEP` (repeatable) collects only the jobs at that step: the step of
@@ -27,8 +27,14 @@ collected, stored or read, so it doubles as a gate. `--into` saves each job's
 output entries, its run and its product links in a file-backed SQLite store;
 `--id-base` names the namespace of the minted entry ids, which an id ledger
 beside the store keeps stable across rebuilds (see {doc}`provenance`).
-Re-collecting is stateless and deduplicated, so running the same collect twice
-changes nothing.
+With `--into`, a job the store already holds is not collected again (no
+collector runs; the summary counts it as `already_collected`) unless it
+finished again since. Such a job is collected again: a changed result is stored
+as a revision, while an identical result with new times is currently a storage
+error ("run metadata changed since it was stored") on each collect, a known
+limitation. `--recollect` collects such jobs again, for example after
+installing a collector they were first collected without; storing is
+deduplicated, so unchanged jobs change nothing.
 
 Records are stored as they are: their own validators run only with
 `--validate`. `--records TYPE=NAME` selects the registered record kind an
@@ -90,7 +96,7 @@ declares no outputs is *run-only* and stores just its run.
 A job in debug mode (`httk job unlock`, see {doc}`restarting_jobs`) is
 degraded too: `job is unlocked (debug mode); pass --force to collect it`,
 nothing is stored for it and the command exits nonzero. `--postprocess`
-collection reports it as an error. `httk collect --force` collects it anyway
+reports it as an error without running the script. `httk collect --force` collects it anyway
 (also with `--postprocess`),
 and with `--into` stores its run with no mark that it was unlocked, so you take
 responsibility for the result. Every report line of the job carries `"unlocked": true`;
@@ -112,12 +118,15 @@ Files a postprocess script wrote can be stored as their own provenance run,
 once the script declares `outputs` ({doc}`details/workflow_packages`):
 
 ```console
-httk collect WS --into results.sqlite --id-base mydb
-httk postprocess NAME --workspace WS
 httk collect WS --postprocess NAME --into results.sqlite --id-base mydb
 ```
 
-See {doc}`details/collecting`.
+This collects the jobs, then runs `NAME` on every selected job whose output for
+it the store does not hold yet (or whose run was just stored or revised),
+replacing the script's earlier output on disk, and stores the declared output
+files. Running it again reruns nothing; `--rerun-postprocess` reruns the script
+on every selected job. `--postprocess` is repeatable and requires `--into`. See
+{doc}`details/collecting`.
 
 ## Recognized calculations
 

@@ -43,7 +43,7 @@ from .errors import (
 from .hookapi import Claim, Unclaimed
 from .id_keys import UnstableIdentityError, ledger_key
 from .manager import NotIdleError, TaskManager, WorkCensus
-from .postprocessing import CollectedPostprocess, collect_postprocess
+from .postprocessing import CollectedPostprocess, collect_postprocess, postprocess
 from .runtime_builders import JobState
 from .scaffold import ScaffoldedJob, new_job, new_jobs, scaffold_job
 from .sdk import (
@@ -102,6 +102,7 @@ __all__ = [
     "ledger_key",
     "new_job",
     "new_jobs",
+    "postprocess",
     "scaffold_job",
     "store_collected",
     "store_postprocess",

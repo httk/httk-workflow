@@ -91,11 +91,13 @@ def test_skip_reasons(tmp_path: Path) -> None:
     undeclared = replace(
         provider, postprocess_scripts={"report": {**provider.postprocess_scripts["report"], "outputs": None}}
     )
-    run_postprocess_script(undeclared, "report", record)
+    earlier = run_postprocess_script(undeclared, "report", record).receipt
     assert _only(workspace).skipped == "report declares no outputs"
 
     script = package / "scripts" / "report.sh"
     script.write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
+    # A failed run puts an earlier receipt back; with none, it leaves its own.
+    earlier.unlink()
     run_postprocess_script(provider, "report", record)
     item = _only(workspace)
     assert item.skipped == "postprocess report failed (exit 3)" and item.error is None and item.files == ()

@@ -35,6 +35,8 @@ from httk.workflow.introspection import (
     resolve_job,
     resolve_job_selector,
     resolve_job_selectors,
+    selector_is_path,
+    selector_uses_remote_path,
 )
 from httk.workflow.removal import serve_requests
 from httk.workflow.workflow_cli import command
@@ -236,10 +238,18 @@ def test_job_selector_paths_report_outside_or_missing_jobs(ws: Workspace, tmp_pa
     outside = tmp_path / "outside"
     outside.mkdir()
 
-    with pytest.raises(ValueError, match="is not inside workspace"):
+    # An existing path outside jobs/ is no path selector: it is tried as a name, which matches no job.
+    with pytest.raises(ValueError, match="no job in .* matches"):
         resolve_job_selectors(ws, tmp_path, [str(outside)])
-    with pytest.raises(ValueError, match="not below the jobs directory"):
+    with pytest.raises(ValueError, match="no job in .* matches"):
+        resolve_job_selectors(ws, tmp_path, ["outside"])
+    with pytest.raises(ValueError, match="no job in .* matches"):
         resolve_job_selectors(ws, ws.root, [str(ws.control)])
+    # A glob is always a path selector, so its matches outside jobs/ stay errors.
+    with pytest.raises(ValueError, match="is not inside workspace"):
+        resolve_job_selectors(ws, tmp_path, ["outsid*"])
+    with pytest.raises(ValueError, match="not below the jobs directory"):
+        resolve_job_selectors(ws, ws.root, [f"{ws.control.name}*"])
     with pytest.raises(ValueError, match="no path matches 'missing\\*'"):
         resolve_job_selectors(ws, ws.root, ["missing*"])
     empty = ws.jobs / "ready" / "empty"
@@ -257,6 +267,82 @@ def test_an_existing_path_wins_over_a_tag_prefix(ws: Workspace, installed: Any) 
 
     (ref,) = resolve_job_selectors(ws, ws.jobs / "ready", ["silicon"])
     assert ref.job_id == submitted.job_id
+
+
+def test_an_exact_tag_beats_a_prefix_and_a_shared_tag_is_refused(ws: Workspace, installed: Any) -> None:
+    silicon = _submit(ws, installed, _THREE_STEPS, tag="silicon")
+    second = _submit(ws, installed, _THREE_STEPS, tag="silicon-2")
+
+    assert resolve_job(ws, "silicon").job_id == silicon.job_id
+    assert [ref.job_id for ref in resolve_job_selectors(ws, ws.root, ["silicon"])] == [silicon.job_id]
+    # A prefix that is no tag is still a prefix: "silicon-" begins both keys ("silicon--…", "silicon-2--…").
+    with pytest.raises(ValueError, match="job selector 'silicon-' matches 2 jobs"):
+        resolve_job(ws, "silicon-")
+    assert resolve_job(ws, "silicon-2-").job_id == second.job_id
+    assert resolve_job(ws, "silicon-2").job_id == second.job_id
+
+    first = _submit(ws, installed, _THREE_STEPS, tag="dup", placement="one")
+    other = _submit(ws, installed, _THREE_STEPS, tag="dup", placement="two")
+    with pytest.raises(ValueError, match="job selector 'dup' matches 2 jobs") as raised:
+        resolve_job(ws, "dup")
+    assert first.job_key in str(raised.value) and other.job_key in str(raised.value)
+    # A selector that is no valid tag just matches nothing.
+    with pytest.raises(ValueError, match="no job in .* matches"):
+        resolve_job(ws, "Not A Tag!")
+
+
+def test_a_directory_named_like_a_tag_outside_jobs_does_not_shadow_it(
+    ws: Workspace, installed: Any, tmp_path: Path
+) -> None:
+    submitted = _submit(ws, installed, _THREE_STEPS, tag="silicon")
+    project = tmp_path / "project"
+    (project / "silicon").mkdir(parents=True)
+
+    assert [ref.job_id for ref in resolve_job_selectors(ws, project, ["silicon"])] == [submitted.job_id]
+    assert not selector_is_path(ws, project, "silicon")
+    assert selector_is_path(ws, ws.root, "jobs/ready") and selector_is_path(ws, project, "x*")
+
+
+def test_a_path_inside_a_job_names_that_job(ws: Workspace, installed: Any) -> None:
+    parent = _submit(ws, installed, _THREE_STEPS, tag="parent")
+    child = _submit(ws, installed, _THREE_STEPS, tag="child", placement=f"{parent.job_key}.children")
+    staged = parent.path / "attempts" / "A" / "outcome.ready" / "children" / "jobs" / "staged"
+    staged.mkdir(parents=True)
+    (staged / "job.json").write_text("{}", encoding="utf-8")
+
+    def ids(cwd: Path, selector: str) -> list[str]:
+        return [ref.job_id for ref in resolve_job_selectors(ws, cwd, [selector])]
+
+    assert ids(ws.root, str(parent.path / "job.json")) == [parent.job_id]
+    assert ids(parent.path, "job.json") == [parent.job_id]
+    assert ids(ws.root, str(parent.path / "attempts")) == [parent.job_id]
+    assert ids(parent.path / "attempts", ".") == [parent.job_id]
+    # A staged, unpublished child is part of its parent's payload.
+    assert ids(staged, "job.json") == [parent.job_id]
+    assert ids(ws.root, str(child.path / "job.json")) == [child.job_id]
+    # The children placement is a directory of jobs.
+    assert ids(ws.root, str(child.path.parent)) == [child.job_id]
+
+
+def test_a_path_inside_jobs_beats_a_tag(ws: Workspace, installed: Any) -> None:
+    tagged = _submit(ws, installed, _THREE_STEPS, tag="succeeded", placement="a").job_id
+    other = _submit(ws, installed, _THREE_STEPS, placement="b").job_id
+    v3.run(ws)
+
+    refs = resolve_job_selectors(ws, ws.jobs, ["succeeded"])
+    assert sorted(ref.job_id for ref in refs) == sorted([tagged, other])
+    assert [ref.job_id for ref in resolve_job_selectors(ws, ws.root, ["succeeded"])] == [tagged]
+
+
+@pytest.mark.parametrize(
+    ("selector", "remote_path"), [("silicon", False), ("a/b", True), ("./x", True), ("../x", True), ("x*", True)]
+)
+def test_only_a_selector_that_reads_as_a_path_stays_local(
+    selector: str, remote_path: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "silicon").mkdir()
+    monkeypatch.chdir(tmp_path)
+    assert selector_uses_remote_path(selector) is remote_path
 
 
 def test_list_reports_one_row_per_job_and_filters_by_state(ws: Workspace, installed: Any) -> None:

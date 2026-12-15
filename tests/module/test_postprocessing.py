@@ -495,6 +495,8 @@ def test_postprocess_writes_a_receipt_on_success_and_on_failure(tmp_path: Path) 
     script = package / "scripts" / "report.sh"
     script.write_text("#!/bin/sh\nexit 4\n", encoding="utf-8")
     script.chmod(0o755)
+    # A failed run puts an earlier receipt back; with none, it leaves its own.
+    result.receipt.unlink()
     failed = run_postprocess_script(provider, "report", record)
     receipt = json.loads(failed.receipt.read_text(encoding="utf-8"))
     assert set(receipt) == _RECEIPT_KEYS
@@ -502,14 +504,15 @@ def test_postprocess_writes_a_receipt_on_success_and_on_failure(tmp_path: Path) 
 
 
 @pytest.mark.timing
-def test_postprocess_removes_a_stale_receipt_and_leaves_none_on_timeout(tmp_path: Path) -> None:
+def test_postprocess_restores_the_earlier_receipt_on_timeout(tmp_path: Path) -> None:
     package, provider, _workspace, _job, record = _finished(tmp_path)
-    stale = run_postprocess_script(provider, "report", record).receipt
-    assert stale.is_file()
+    earlier = run_postprocess_script(provider, "report", record).receipt
+    before = earlier.read_bytes()
     script = package / "scripts" / "report.sh"
     script.write_text("#!/bin/sh\nsleep 1\n", encoding="utf-8")
     script.chmod(0o755)
 
     with pytest.raises(ValueError, match="report.*job"):
         run_postprocess_script(provider, "report", record, timeout=0.05)
-    assert not stale.exists()
+    assert earlier.read_bytes() == before
+    assert not (earlier.parent / ".httk-replaced").exists()

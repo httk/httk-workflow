@@ -432,7 +432,11 @@ def _resolve_id(
         if ref is not None and selector in {ref.job_id, ref.job_key}:
             _remember(_LOCATIONS, key, _location(ref))
             return ref
-    matches = {ref.job_id: ref for ref in refs() if _matches(ref, selector)}
+    listed = list(refs())
+    # An exact tag beats a prefix: with jobs tagged silicon and silicon-2, "silicon" is the first.
+    matches = {ref.job_id: ref for ref in listed if parse_job_key(ref.job_key)[0] == selector}
+    if not matches:
+        matches = {ref.job_id: ref for ref in listed if _matches(ref, selector)}
     if not matches:
         raise ValueError(f"no job in {workspace.root} matches {selector!r}")
     if len(matches) > 1:
@@ -444,9 +448,10 @@ def _resolve_id(
 def resolve_job(workspace: Workspace, selector: str) -> JobRef:
     """Return the one job *selector* names.
 
-    A selector is a job UUID, a complete ``tag--uuid`` job key, or any unique
-    prefix of either. An ambiguous selector is refused with the candidates it
-    matched rather than resolved arbitrarily.
+    A selector is a job UUID, a complete ``tag--uuid`` job key, a tag, or any
+    unique prefix of a UUID or key, tried in that order. An ambiguous selector
+    (a tag several jobs carry, a prefix of several) is refused with the
+    candidates it matched rather than resolved arbitrarily.
 
     :param workspace: The workspace.
     :param selector: The selector.
@@ -457,34 +462,41 @@ def resolve_job(workspace: Workspace, selector: str) -> JobRef:
     return _resolve_id(workspace, selector, lambda: iter_jobs(workspace))
 
 
-def selector_is_path(cwd: Path, selector: str) -> bool:
+def selector_is_path(workspace: Workspace, cwd: Path, selector: str) -> bool:
     """Return whether *selector* must be interpreted as a local path.
 
+    :param workspace: The workspace whose ``jobs/`` tree a path selector must lie in.
     :param cwd: The directory relative selectors resolve from.
     :param selector: The selector.
-    :return: Whether it is a glob or an existing path.
+    :return: Whether it is a glob, or an existing path inside the workspace's ``jobs/`` tree.
     """
 
-    return any(character in selector for character in "*?[") or (cwd / selector).exists()
+    if any(character in selector for character in "*?["):
+        return True
+    path = cwd / selector
+    return path.exists() and path.resolve().is_relative_to(workspace.jobs.resolve())
 
 
-def selector_uses_remote_path(cwd: Path, selector: str) -> bool:
+def selector_uses_remote_path(selector: str) -> bool:
     """Return whether a selector cannot be forwarded to a remote workspace.
 
-    :param cwd: The directory relative selectors resolve from.
+    A bare word is forwarded even when it names a directory here: the far side resolves it as a job selector.
+
     :param selector: The selector.
-    :return: Whether it names a local path.
+    :return: Whether it is a glob or reads as a path (contains ``/``, as ``./x`` and ``../x`` do).
     """
 
-    return "/" in selector or selector_is_path(cwd, selector)
+    return any(character in selector for character in "*?[/")
 
 
 class JobSelectorResolver:
     """Resolve job selectors while sharing one listing of the workspace for a batch.
 
-    A path selector names a job directory, or any directory below ``jobs/``
-    (a state, a placement), meaning every job below it. A job id or key is
-    found at its remembered location, else by a walk of the workspace.
+    A selector is tried as a glob, an existing path inside ``jobs/``, an exact
+    job id or key, an exact tag, and a unique prefix of an id or key, in that
+    order. A path names the job directory it is or lies inside, else every job
+    below it (a state, a placement). A job id or key is found at its remembered
+    location, else by a walk of the workspace.
 
     :param workspace: The workspace.
     :param cwd: The directory relative path selectors resolve from.
@@ -517,12 +529,19 @@ class JobSelectorResolver:
         jobs = self.workspace.jobs.resolve()
         if not resolved.is_relative_to(jobs):
             raise ValueError(f"{path_name} is not below the jobs directory {self.workspace.jobs}; jobs live in jobs/")
+        listed = {ref.path.resolve(): ref for ref in self._all()}
+        # A path inside a job (a file, a staged child's payload) names the nearest job directory it lies in.
+        for directory in (resolved, *resolved.parents):
+            if directory == jobs:
+                break
+            if (ref := listed.get(directory)) is not None:
+                return [ref]
         if resolved.is_file():
             raise ValueError(f"{path_name} is a file, not a job directory")
         if not resolved.is_dir():
             raise ValueError(f"{path_name} is not a job directory or a directory of jobs")
         matches = sorted(
-            (ref for ref in self._all() if ref.path.resolve().is_relative_to(resolved)), key=lambda ref: str(ref.path)
+            (ref for path, ref in listed.items() if path.is_relative_to(resolved)), key=lambda ref: str(ref.path)
         )
         if not matches:
             raise ValueError(f"no jobs below {path_name}")
@@ -531,7 +550,7 @@ class JobSelectorResolver:
     def resolve_one(self, selector: str) -> list[JobRef]:
         """Resolve one selector, expanding a glob or a directory into the jobs below it.
 
-        :param selector: A job id, key, unique prefix, path or glob.
+        :param selector: A job id, key, tag, unique prefix, path or glob.
         :return: The jobs, without repeats.
         :raises ValueError: When the selector names no job or is ambiguous.
         """
@@ -541,7 +560,7 @@ class JobSelectorResolver:
             if not paths:
                 raise ValueError(f"no path matches {selector!r} below {self.cwd}")
             return _unique(ref for path in paths for ref in self._resolve_path(path))
-        if (self.cwd / selector).exists():
+        if selector_is_path(self.workspace, self.cwd, selector):
             return _unique(self._resolve_path(selector))
         return [_resolve_id(self.workspace, selector, self._all, self._index)]
 

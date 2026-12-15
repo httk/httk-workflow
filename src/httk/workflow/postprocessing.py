@@ -27,20 +27,32 @@ script sources.
 Every completed run (any exit status) leaves a receipt
 ``<output_dir>/.httk-postprocess.json`` naming the script, the workflow, the
 job, the run times, the exit status, and the script's declared ``outputs``
-patterns as they were at run time. A stale receipt is removed before launch,
-so a timeout or launch failure leaves none. :func:`collect_postprocess` reads
+patterns as they were at run time. :func:`collect_postprocess` reads
 the receipts (it needs no provider) and describes each job's declared output
 files as file records; it collects only from the workspace's own
 ``postprocess/`` tree, never from a ``postprocess.directory`` elsewhere or a
-per-invocation override. The output directory is reused between runs, so a
-glob pattern also matches stale files an earlier run left that a later run did
-not rewrite.
+per-invocation override.
+
+The output directory is reused between runs, so a run refuses to start while
+files matching the script's currently declared ``outputs`` already exist there
+(:class:`FileExistsError`; a script declaring no ``outputs`` is never refused).
+Before a run starts (with ``force`` when such files exist) those files and the
+earlier receipt are moved aside into the hidden ``<output_dir>/.httk-replaced/``
+(same relative paths): a run that exits ``0`` discards them, while a failed run,
+a timeout or a launch failure deletes the declared outputs it wrote and moves
+the saved files and receipt back, so the earlier run stays collectable. With no
+earlier receipt, a failed run leaves its own and a timeout or launch failure
+none. A ``.httk-replaced/`` left by an interrupted
+run is moved back, with a warning, before the next run of that script starts.
+Directories and undeclared files are never moved or deleted. Either way a
+later glob cannot silently pick up a stale file an earlier run left.
 """
 
 from __future__ import annotations
 
 import importlib.resources
 import json
+import logging
 import os
 import subprocess
 from collections.abc import Callable, Iterable, Iterator
@@ -58,21 +70,42 @@ from .models import POSTPROCESS_DIRECTORY
 if TYPE_CHECKING:
     from httk.core import FileRecord
 
+    from ._kernel import JobRef
     from .collecting import JobRecord
-    from .scaffold import ResolvedWorkflow, WorkflowProvider
+    from .scaffold import ResolvedWorkflow, ScaffoldedJob, WorkflowProvider
     from .workspace import Workspace
+
+_LOGGER = logging.getLogger(__name__)
 
 DEFAULT_POSTPROCESS_TIMEOUT: float = 3600.0
 
 #: The name and format of the receipt every completed postprocess run leaves in its output directory.
 RECEIPT_NAME = ".httk-postprocess.json"
 RECEIPT_FORMAT = "httk-workflow-postprocess-receipt"
+#: The hidden directory a forced run moves the earlier outputs and receipt into until it succeeds.
+REPLACED_NAME = ".httk-replaced"
+#: The hidden directory a discarded ``.httk-replaced/`` is renamed into before it is removed.
+_TRASH_NAME = ".httk-trash"
+#: How many existing outputs a refusal names before summarizing the rest.
+_REFUSAL_LIMIT = 5
 _GLOB_CHARACTERS = frozenset("*?[")
 
 
 @dataclass(frozen=True)
 class PostprocessResult:
-    """The captured result of one postprocess invocation."""
+    """The captured result of one postprocess invocation.
+
+    :param script: Name the postprocess script.
+    :param workspace_id: Identify the workspace of the job.
+    :param job_id: Identify the job the script ran on.
+    :param output_dir: Locate the per-job output directory the script ran in.
+    :param returncode: Carry the script's exit status.
+    :param stdout: Carry the script's captured standard output.
+    :param stderr: Carry the script's captured standard error.
+    :param receipt: Locate the run's receipt.
+    :param files: List the absolute paths, sorted, of the files matching the
+        declared ``outputs`` after a run that exited ``0``; empty otherwise.
+    """
 
     script: str
     workspace_id: str
@@ -82,6 +115,7 @@ class PostprocessResult:
     stdout: str
     stderr: str
     receipt: Path
+    files: tuple[Path, ...]
 
 
 @dataclass(frozen=True)
@@ -224,6 +258,73 @@ def _output_dir(record: JobRecord, name: str, output_root: Path) -> Path:
     return output_dir
 
 
+def _set_aside(output_dir: Path, matches: Iterable[Path], receipt: Path) -> Path:
+    """Move *matches* and the receipt into ``<output_dir>/.httk-replaced/`` at their relative paths; return it.
+
+    The receipt moves first, so an interruption never leaves the earlier receipt beside a partial set of outputs.
+    """
+
+    replaced = output_dir / REPLACED_NAME
+    if receipt.is_file() or receipt.is_symlink():
+        _fs.move_owned(_fs.loc(receipt), _fs.loc(replaced / RECEIPT_NAME), durable=True)
+    for path in matches:
+        _fs.move_owned(_fs.loc(path), _fs.loc(replaced / path.relative_to(output_dir)), durable=True)
+    return replaced
+
+
+def _discard(output_dir: Path, replaced: Path) -> None:
+    """Remove *replaced*: one rename to a hidden trash name first, so an interruption never leaves it half-removed."""
+
+    trash_dir = output_dir / _TRASH_NAME
+    _fs.discard(_fs.loc(replaced), trash_dir=trash_dir, durable=True)
+    # A trash name an interrupted discard left behind is garbage by construction: remove it too.
+    for entry in trash_dir.iterdir():
+        if entry.name.startswith("trash."):
+            _fs.remove_trashed(_fs.loc(entry))
+    _fs.remove_empty_dir(_fs.loc(trash_dir))
+
+
+def _move_back(output_dir: Path, replaced: Path) -> None:
+    """Move every file under *replaced* back over its relative path in *output_dir*, then remove *replaced*."""
+
+    if replaced.is_symlink() or not replaced.is_dir():
+        raise ValueError(f"postprocess replace directory is unsafe: {replaced}")
+    for directory, _subdirectories, names in os.walk(replaced):
+        for file_name in names:
+            source = Path(directory, file_name)
+            target = output_dir / source.relative_to(replaced)
+            if not target.parent.resolve().is_relative_to(output_dir.resolve()):
+                # Left in place: the saved file is moved back once the symlinked directory is gone.
+                raise ValueError(f"cannot restore {target}: a symlink leads outside {output_dir}")
+            _fs.move_owned(_fs.loc(source), _fs.loc(target), durable=True)
+    _discard(output_dir, replaced)
+
+
+def _restore(output_dir: Path, patterns: Iterable[str], saved: Path) -> None:
+    """Undo a failed forced run: delete the declared outputs it wrote, then move the saved files and receipt back."""
+
+    for path in _declared_output_files(output_dir, patterns):
+        _fs.remove_file(_fs.loc(path), durable=True)
+    _move_back(output_dir, saved)
+
+
+def _refusal(matches: list[Path], receipt: Path) -> str:
+    """Return the message refusing to overwrite *matches* (absolute paths), naming an earlier failed run."""
+
+    shown = ", ".join(str(path) for path in matches[:_REFUSAL_LIMIT])
+    if len(matches) > _REFUSAL_LIMIT:
+        shown += f" and {len(matches) - _REFUSAL_LIMIT} more"
+    message = f"Refusing to overwrite: {shown}"
+    if receipt.is_file():
+        try:
+            returncode = _read_receipt(receipt)[1]["returncode"]
+        except (OSError, ValueError):
+            returncode = 0  # an unusable receipt says nothing about the earlier run
+        if returncode != 0:
+            message += f"; the earlier run failed (exit status {returncode})"
+    return message + "; pass --force (force=True) to replace them"
+
+
 def run_postprocess_script(
     resolved: ResolvedWorkflow | WorkflowProvider,
     name: str,
@@ -231,24 +332,33 @@ def run_postprocess_script(
     *,
     output_root: Path | None = None,
     timeout: float | None = DEFAULT_POSTPROCESS_TIMEOUT,
+    force: bool = False,
 ) -> PostprocessResult:
     """Run provider script *name* in the collected job's postprocess directory.
+
+    Files matching the script's declared ``outputs`` that already exist refuse
+    the run unless *force* is given; with it they are replaced safely (moved
+    aside, and moved back when the run fails). See the module documentation.
 
     :param resolved: Resolve the script from a registered provider or package.
     :param name: Select the manifest ``[workflow.postprocess.<name>]`` entry.
     :param record: Supply the collected job and its result paths.
     :param output_root: The output root; defaults to ``<workspace.root>/postprocess``.
     :param timeout: Limit the subprocess, or wait indefinitely when ``None``.
+    :param force: Replace the existing declared outputs instead of refusing the run.
     :return: Captured process result, including nonzero return codes.
-    :raises ValueError: If the script cannot be resolved or run, or times out;
-        neither leaves a receipt.
+    :raises FileExistsError: If declared outputs already exist and *force* is false; nothing is launched.
+    :raises ValueError: If the script cannot be resolved or run, or times out; the
+        earlier outputs and receipt are restored.
     """
 
     script = _script_path(resolved, name)
     if not os.access(script, os.X_OK):
         raise ValueError(f"postprocess script {script} is not executable; chmod +x and give it a shebang line")
     root = _default_root(Path(record.workspace_root)) if output_root is None else output_root
-    output_dir = _output_dir(record, name, root)
+    output_dir = _output_dir(record, name, root).absolute()
+    outputs: Any = resolved.postprocess_scripts[name].get("outputs")
+    patterns: tuple[str, ...] = () if outputs is None else tuple(outputs)
 
     environment = dict(os.environ)
     for variable in tuple(environment):
@@ -268,40 +378,59 @@ def run_postprocess_script(
     if record.data is not None:
         environment["HTTK_WORKFLOW_DATA_DIR"] = str(record.data)
     receipt = output_dir / RECEIPT_NAME
-    try:
-        _fs.remove_file(_fs.loc(receipt), durable=True)
-    except OSError as exc:
-        raise ValueError(f"cannot remove the stale postprocess receipt {receipt}: {exc}") from exc
+    replaced = output_dir / REPLACED_NAME
+    if replaced.exists() or replaced.is_symlink():
+        # Moving back only, never deleting: an interruption may have fallen in the middle of a restore, when the
+        # files already back in place are indistinguishable from what the interrupted run wrote.
+        _move_back(output_dir, replaced)
+        _LOGGER.warning(
+            "restored the earlier %s outputs an interrupted postprocess run had set aside in %s", name, output_dir
+        )
+    matches = _declared_output_files(output_dir, patterns)
+    saved: Path | None = None
+    if matches and not force:
+        raise FileExistsError(_refusal(matches, receipt))
+    if matches or receipt.is_file() or receipt.is_symlink():
+        saved = _set_aside(output_dir, matches, receipt)
     started_at = utc_now()
     try:
-        completed = subprocess.run(
-            [str(script)],
-            cwd=output_dir,
-            env=environment,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise ValueError(f"cannot run postprocess script {script} for job {record.job_id}: {exc}") from exc
-    outputs: Any = resolved.postprocess_scripts[name].get("outputs")
-    document = {
-        "format": RECEIPT_FORMAT,
-        "format_version": 1,
-        "script": name,
-        "workflow_id": resolved.workflow_id,
-        "workspace_id": record.workspace_id,
-        "job_id": record.job_id,
-        "started_at": started_at,
-        "finished_at": utc_now(),
-        "returncode": completed.returncode,
-        "outputs": None if outputs is None else list(outputs),
-    }
-    try:
-        _fs.write_file(_fs.loc(receipt), json_bytes(document) + b"\n", durable=True)
-    except OSError as exc:
-        raise ValueError(f"cannot write the postprocess receipt {receipt}: {exc}") from exc
+        try:
+            completed = subprocess.run(
+                [str(script)],
+                cwd=output_dir,
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError(f"cannot run postprocess script {script} for job {record.job_id}: {exc}") from exc
+        document = {
+            "format": RECEIPT_FORMAT,
+            "format_version": 1,
+            "script": name,
+            "workflow_id": resolved.workflow_id,
+            "workspace_id": record.workspace_id,
+            "job_id": record.job_id,
+            "started_at": started_at,
+            "finished_at": utc_now(),
+            "returncode": completed.returncode,
+            "outputs": None if outputs is None else list(outputs),
+        }
+        try:
+            _fs.write_file(_fs.loc(receipt), json_bytes(document) + b"\n", durable=True)
+        except OSError as exc:
+            raise ValueError(f"cannot write the postprocess receipt {receipt}: {exc}") from exc
+    except BaseException:
+        if saved is not None:
+            _restore(output_dir, patterns, saved)
+        raise
+    if saved is not None:
+        if completed.returncode == 0:
+            _discard(output_dir, saved)
+        else:
+            _restore(output_dir, patterns, saved)
     return PostprocessResult(
         script=name,
         workspace_id=record.workspace_id,
@@ -311,6 +440,109 @@ def run_postprocess_script(
         stdout=completed.stdout,
         stderr=completed.stderr,
         receipt=receipt,
+        files=tuple(_declared_output_files(output_dir, patterns)) if completed.returncode == 0 else (),
+    )
+
+
+def _run_for_record(
+    record: JobRecord,
+    name: str,
+    *,
+    workflow: ResolvedWorkflow | WorkflowProvider | None,
+    output_root: Path,
+    timeout: float | None,
+    force: bool,
+) -> PostprocessResult:
+    """Run *name* on *record* from *workflow*, or by default from the producing workflow's registered provider.
+
+    Without *workflow*, an unregistered producing workflow is a ``ValueError``.
+    """
+
+    from .collecting import _producing_workflow
+    from .scaffold import registered_workflow
+
+    selected = workflow
+    if selected is None:
+        # The workflow that produced the job's outputs (after set_workflow, not job.json's).
+        producing, _name = _producing_workflow(record)
+        selected = registered_workflow(producing) if producing else None
+        if selected is None:
+            raise ValueError(f"workflow {producing!r} is not registered")
+    return run_postprocess_script(selected, name, record, output_root=output_root, timeout=timeout, force=force)
+
+
+def postprocess(
+    job: str | JobRef | ScaffoldedJob,
+    script: str,
+    *,
+    workspace: Workspace | None = None,
+    output_dir: str | os.PathLike[str] | None = None,
+    workflow_dir: str | os.PathLike[str] | None = None,
+    timeout: float = DEFAULT_POSTPROCESS_TIMEOUT,
+    force: bool = False,
+) -> PostprocessResult:
+    """Run the declared postprocess *script* on one collectable job, as ``httk postprocess SCRIPT JOB`` does.
+
+    :param job: Select the job: a selector string (UUID, key, tag, unique prefix,
+        or a path to or inside a job, relative to the current directory) naming
+        exactly one job, or a job reference or scaffolded job, found by its id
+        wherever its state has moved it since.
+    :param script: Name the manifest-declared postprocess script.
+    :param workspace: Read the job from this workspace; by default the one
+        enclosing the current directory.
+    :param output_dir: Override the output root for this run (see
+        :func:`~httk.workflow.postprocessing.postprocess_root`).
+    :param workflow_dir: Take the script from this workflow package instead of
+        the producing workflow's registered provider.
+    :param timeout: Limit the script's run time in seconds.
+    :param force: Replace the script's existing declared outputs instead of refusing the run.
+    :return: The captured result, with
+        :attr:`~httk.workflow.postprocessing.PostprocessResult.files` listing the produced files.
+    :raises ValueError: If there is no workspace, the job is not found, not
+        unique, not in a collectable state or unreadable, the workflow is not
+        registered, or the script cannot be resolved or run.
+    :raises FileExistsError: If declared outputs already exist and *force* is false.
+    """
+
+    from . import _kernel
+    from .collecting import COLLECTABLE_STATES, record_of
+    from .introspection import resolve_job_selectors
+    from .packages import load_workflow_package
+    from .scaffold import ScaffoldedJob
+    from .workspace import Workspace
+
+    if workspace is None:
+        root = Workspace.discover()
+        if root is None:
+            raise ValueError("no workspace: pass workspace=")
+        workspace = Workspace(root)
+    if isinstance(job, str):
+        refs = resolve_job_selectors(workspace, Path.cwd(), [job])
+        if len(refs) != 1:
+            raise ValueError(f"job selector {job!r} names {len(refs)} jobs; postprocess takes exactly one")
+        ref = refs[0]
+    else:
+        given = job.ref if isinstance(job, ScaffoldedJob) else job
+        found = None
+        if given.placement is not None:
+            found = _kernel.locate(workspace, given.job_id, placement_hint=given.placement)
+        if found is None:  # owned when observed, or moved to another placement since
+            found = _kernel.locate(workspace, given.job_id, placement_hint=None, exhaustive=True)
+        if found is None:
+            raise ValueError(f"job {given.job_id} is not in workspace {workspace.root}")
+        ref = found
+    if ref.state not in COLLECTABLE_STATES:
+        raise ValueError(f"job {ref.job_key} is {ref.state}; not a postprocessable state")
+    record = record_of(workspace, ref)
+    if record is None:
+        raise ValueError(f"job {ref.job_key} has no readable job.json")
+    return _run_for_record(
+        record,
+        script,
+        workflow=None if workflow_dir is None else load_workflow_package(Path(workflow_dir), register=False),
+        output_root=postprocess_root(workspace, None if output_dir is None else os.fspath(output_dir)),
+        timeout=timeout,
+        force=force,
     )
 
 
@@ -379,6 +611,26 @@ def _output_file(output_dir: Path, relative: PurePosixPath) -> Path | None:
     return path
 
 
+def _declared_output_files(output_dir: Path, patterns: Iterable[str]) -> list[Path]:
+    """Return the regular files below *output_dir* matching *patterns*, absolute, sorted and each once.
+
+    A file reached through a symlink, with a dot-prefixed component (the receipt and ``.httk-replaced/`` among
+    them), or resolving outside *output_dir* never matches. A trailing ``**`` component matches the files below,
+    as ``**/*`` does, on every Python version.
+    """
+
+    output_dir = output_dir.absolute()
+    found: set[Path] = set()
+    for pattern in patterns:
+        if pattern == "**" or pattern.endswith("/**"):
+            pattern += "/*"
+        for candidate in output_dir.glob(pattern):
+            relative = PurePosixPath(candidate.relative_to(output_dir).as_posix())
+            if (path := _output_file(output_dir, relative)) is not None:
+                found.add(path)
+    return sorted(found)
+
+
 def _collect_one(
     record: JobRecord, script: str, root: Path, workspace_root: Path, url_prefix: str
 ) -> CollectedPostprocess:
@@ -407,20 +659,14 @@ def _collect_one(
     matched: dict[str, Path] = {}
     try:
         for pattern in document["outputs"]:
-            if _GLOB_CHARACTERS.isdisjoint(pattern):
-                path = _output_file(output_dir, PurePosixPath(pattern))
-                if path is None:
-                    error = (
-                        f"required postprocess output {output_dir / pattern} is missing, "
-                        "not a regular file, or reached through a symlink"
-                    )
-                    return CollectedPostprocess(script, record, error=error, **times)
-                matched[pattern] = path
-                continue
-            for candidate in output_dir.glob(pattern):
-                relative = PurePosixPath(candidate.relative_to(output_dir).as_posix())
-                if (path := _output_file(output_dir, relative)) is not None:
-                    matched[relative.as_posix()] = path
+            if _GLOB_CHARACTERS.isdisjoint(pattern) and _output_file(output_dir, PurePosixPath(pattern)) is None:
+                error = (
+                    f"required postprocess output {output_dir / pattern} is missing, "
+                    "not a regular file, or reached through a symlink"
+                )
+                return CollectedPostprocess(script, record, error=error, **times)
+        for path in _declared_output_files(output_dir, document["outputs"]):
+            matched[path.relative_to(output_dir.absolute()).as_posix()] = path
         if not matched:
             return CollectedPostprocess(script, record, skipped="no output files", **times)
         files = tuple(
@@ -510,6 +756,7 @@ __all__ = [
     "CollectedPostprocess",
     "PostprocessResult",
     "collect_postprocess",
+    "postprocess",
     "postprocess_root",
     "run_postprocess_script",
 ]

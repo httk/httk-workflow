@@ -23,7 +23,7 @@ from .._manager_scheduling import binding_problem, bound_workflows, effective_wo
 from .._state import TERMINAL_STATES, StateDoc
 from .._util import timestamp_seconds
 from ..errors import FormatError, RunnerResolutionError, WorkflowError
-from ..models import BUDGET_LIMITS, normalize_placement, placement_text
+from ..models import BUDGET_LIMITS, normalize_placement, parse_job_key, placement_text
 from ..workspace import Workspace
 from ._reading import (
     attempt_control,
@@ -1092,28 +1092,29 @@ def explain_held(workspace: Workspace, selector: str) -> list[Diagnosis]:
     """Explain the held jobs *selector* names: jobs in neither state tree, held for a transfer (§9.3).
 
     :param workspace: The workspace whose ``transfers/outgoing/`` to search.
-    :param selector: A job UUID, job key, or a prefix of either.
+    :param selector: A job UUID, job key, tag, or a prefix of a UUID or key; an exact tag beats a prefix.
     :return: One diagnosis per held job it matches; empty when none does.
     """
 
-    found = []
+    matched = []
     for hold in _moving.held(workspace):
-        destination = hold.destination_locator or "no recorded destination"
         read = read_manifest(Path(hold.path) / "bundle.json")
         for member in read[1].members if read is not None else ():
-            if not (member.job_id.startswith(selector) or member.job_key.startswith(selector)):
-                continue
-            report = _Diagnosing()
-            report.check("held bundle", False, f"{hold.path} (transfer {hold.transfer_id}, to {destination})")
-            report.check("returns to", None, f"{member.state} at priority {member.priority}")
-            report.hint("finish the transfer with `httk job move --resume`")
-            report.hint(
-                f"after checking that {destination} does not have it, take it back with `httk job adopt {hold.path}`"
-            )
-            summary = f"this job is held for a transfer to {destination}; it is in neither workspace's state trees"
-            found.append(
-                Diagnosis(
-                    member.job_id, member.job_key, "held", summary, True, tuple(report.checks), tuple(report.hints)
-                )
-            )
+            if member.job_id.startswith(selector) or member.job_key.startswith(selector):
+                matched.append((hold, member))
+    tagged = [(hold, member) for hold, member in matched if parse_job_key(member.job_key)[0] == selector]
+    found = []
+    for hold, member in tagged or matched:
+        destination = hold.destination_locator or "no recorded destination"
+        report = _Diagnosing()
+        report.check("held bundle", False, f"{hold.path} (transfer {hold.transfer_id}, to {destination})")
+        report.check("returns to", None, f"{member.state} at priority {member.priority}")
+        report.hint("finish the transfer with `httk job move --resume`")
+        report.hint(
+            f"after checking that {destination} does not have it, take it back with `httk job adopt {hold.path}`"
+        )
+        summary = f"this job is held for a transfer to {destination}; it is in neither workspace's state trees"
+        found.append(
+            Diagnosis(member.job_id, member.job_key, "held", summary, True, tuple(report.checks), tuple(report.hints))
+        )
     return found

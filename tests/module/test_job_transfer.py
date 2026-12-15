@@ -32,6 +32,7 @@ from test_moving import (  # noqa: F401 (io_workers: fixture)
 from conftest import SOURCE_ROOT, Remote, fake_remote
 from httk.workflow import Workspace, _kernel, _moving, hygiene
 from httk.workflow._state import Release, read_state_unowned
+from httk.workflow.introspection import explain_held
 from httk.workflow.projects import initialize_project
 from httk.workflow.registry import create_workspace
 from httk.workflow.workflow_cli import _transfer as transfer_cli
@@ -275,6 +276,9 @@ def test_a_refused_bundle_stays_held_and_can_be_taken_back(tmp_path: Path, capsy
     assert command(["job", "why", "--workspace", source_name, str(mapping["id"])[:8]], context) == 0
     why = capsys.readouterr().out
     assert "is held" in why and str(held.path) in why and "job adopt" in why
+    # A held member is named by its exact tag too, before any id that merely begins with it.
+    (by_tag,) = explain_held(source, "a")
+    assert by_tag.job_key.startswith("a--") and by_tag.state == "held"
 
     # Resuming meets the same refusal; nothing changes.
     assert run(tmp_path, "--resume", source_name, target_name) == 1
