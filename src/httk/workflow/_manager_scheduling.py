@@ -347,6 +347,10 @@ def gpu_sharing_blocker(manager: "TaskManager", requirement: Mapping[str, int]) 
 def health_blocker(inventory: Inventory, requirement: Mapping[str, int]) -> str | None:
     """Return why GPU health keeps a requirement that fits clean nodes from fitting the inventory, or ``None``.
 
+    Both checks keep the GPU modes the scheduling algorithm set: a requirement that only the modes keep from fitting
+    waits for the algorithm, not for GPU health (``None``), and one that the modes leave only unhealthy GPUs for is
+    blocked by their health.
+
     :param inventory: The inventory.
     :param requirement: A requirement that fits its clean nodes.
     :return: ``quarantined`` when the quarantined GPUs alone keep it from fitting, ``unavailable`` when the GPUs
@@ -356,10 +360,15 @@ def health_blocker(inventory: Inventory, requirement: Mapping[str, int]) -> str 
     if not any(requirement.get(name, 0) > 0 for name in ("gpus", "nodes", "gpu_share")):
         # Health only affects GPUs, held whole, as a share or with a whole node.
         return None
-    unhealthy: tuple[GpuHealth, ...] = ("unavailable", "quarantined")
-    if not any(free.gpu_health for free in inventory.nodes) or fits(inventory, requirement, health=unhealthy):
+    if not any(free.gpu_health for free in inventory.nodes):
         return None
-    return "unavailable" if fits(inventory, requirement, health=unhealthy[1:]) else "quarantined"
+    if any(free.gpu_mode for free in inventory.nodes) and not fits(inventory, requirement, modes=True):
+        # Without modes it fits, as the caller checked: a plan is spent only when a mode is set.
+        return None
+    unhealthy: tuple[GpuHealth, ...] = ("unavailable", "quarantined")
+    if fits(inventory, requirement, health=unhealthy, modes=True):
+        return None
+    return "unavailable" if fits(inventory, requirement, health=unhealthy[1:], modes=True) else "quarantined"
 
 
 _SHARING_REASONS = {

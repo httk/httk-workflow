@@ -260,7 +260,8 @@ class MpsDaemons:
     or ended before any share ran on it, is ``unavailable`` for shares for :data:`_RETRY_SECONDS` and then tried
     again; a GPU whose server faulted, whose daemon ended under shares, or whose server outlived its daemon is
     ``quarantined`` until it holds no share, has no daemon and its servers are gone. A running daemon stops when
-    its GPU has held no share, and no share job this manager could run waited for room, for :data:`_IDLE_SECONDS`.
+    its GPU has held no share, and no share job this manager could run waited for room, for :data:`_IDLE_SECONDS`,
+    and at once when its GPU holds no share and the scheduling algorithm set the GPU's mode to ``whole``.
 
     :param manager: The manager (its events and running attempts).
     :param free: The free part of the sharing node in the manager's inventory.
@@ -528,8 +529,8 @@ class MpsDaemons:
         self._settle(now)
 
     def stop_idle(self) -> None:
-        """Stop the daemons of quarantined GPUs without shares and the idle ones; after the tick's claims, so a share
-        that could start in them counts."""
+        """Stop the daemons of quarantined or ``whole``-mode GPUs without shares and the idle ones; after the tick's
+        claims, so a share that could start in them counts."""
 
         if self._closed:
             return
@@ -540,6 +541,9 @@ class MpsDaemons:
             if gpu in self._quarantined:
                 # Nothing more lands on it: its daemon goes at once, so the quarantine can resolve.
                 self._stop(gpu, keeper, "quarantined")
+            elif self.running(gpu) and self._free.gpu_mode.get(gpu) == "whole":
+                # Kept for whole use by the scheduling algorithm: no share lands on it, whatever waits.
+                self._stop(gpu, keeper, "whole-mode")
             elif self.running(gpu) and self._idle(gpu, now):
                 self._stop(gpu, keeper, "idle")
 

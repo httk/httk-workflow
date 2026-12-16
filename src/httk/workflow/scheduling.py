@@ -9,7 +9,7 @@ overcommit workers or resources, start work while the manager drains, or touch
 a job it does not own.
 
 Views (:class:`ReadyJob`, :class:`LiveAttempt`, :class:`ManagerView`,
-:class:`NodeView`) are immutable snapshots, valid for the pass that produced
+:class:`NodeView`, :class:`GpuView`) are immutable snapshots, valid for the pass that produced
 them; every action re-validates the view it is given. The built-in algorithms
 live in :mod:`httk.workflow.scheduling_algorithms`.
 """
@@ -30,8 +30,13 @@ __all__ = [
     "Blocker",
     "ControlResult",
     "ControlStatus",
+    "GpuDaemonState",
     "GpuHealth",
     "GpuMode",
+    "GpuModeResult",
+    "GpuModeStatus",
+    "GpuUse",
+    "GpuView",
     "LaunchOptions",
     "LaunchVeto",
     "LiveAttempt",
@@ -73,22 +78,30 @@ type StopStatus = Literal["stopping", "already_stopping", "ended", "would_fail"]
 type PriorityStatus = Literal["changed", "lost", "consumed", "unchanged"]
 #: How :meth:`SchedulingInterface.suspend` or :meth:`SchedulingInterface.resume` ended.
 type ControlStatus = Literal["done", "already", "ended", "no_room", "limit", "failed", "unsupported"]
+#: How :meth:`SchedulingInterface.set_gpu_mode` ended.
+type GpuModeStatus = Literal["changed", "unchanged"]
 #: How :meth:`SchedulingInterface.rebind` ended.
 type RebindStatus = Literal["applied", "ended", "unsupported"]
 #: Why a running attempt is being stopped; ``exiting`` when its runner already exited (its process group is reaped).
 type StopCause = Literal["cancel", "timeout", "drain", "scheduling", "exiting"]
 #: Whether an attempt is still being started (its runner has not run) or runs.
 type AttemptPhase = Literal["starting", "running"]
-#: How a GPU of a node that shares its GPUs may be placed: ``auto`` (whole or shared, the default), only ``whole``
-#: or only ``shared``; a whole node takes every GPU whatever its mode.
+#: How a GPU may be placed: ``auto`` (whole or shared, the default), only ``whole`` or only ``shared`` (on a node
+#: that shares its GPUs); a whole node takes every GPU whatever its mode. ``whole`` on a node that does not share
+#: its GPUs changes nothing.
 type GpuMode = Literal["auto", "whole", "shared"]
 #: Whether a GPU takes placements: ``ok`` (the default), ``unavailable`` (no GPU shares until a retry) or
 #: ``quarantined`` (neither whole nor shared placements until resolved).
 type GpuHealth = Literal["ok", "unavailable", "quarantined"]
+#: How a GPU is used now: ``idle`` (held by no placement), ``whole`` (held by a whole-GPU or whole-node placement)
+#: or ``shared`` (holding GPU shares).
+type GpuUse = Literal["idle", "whole", "shared"]
+#: The state of a GPU's MPS control daemon: ``starting``, ``running`` (ready for clients) or ``stopping``.
+type GpuDaemonState = Literal["starting", "running", "stopping"]
 #: Why a ready job is not this manager's work: ``(kind, name)``, as in the manager's work census; for example
 #: ``("gpu_sharing", reason)`` for a ``gpu_share`` the manager cannot place (``off``, ``no_inventory``,
-#: ``confined`` or ``too_large``), or for GPU health that keeps a requirement fitting idle nodes from fitting
-#: (``unavailable`` or ``quarantined``).
+#: ``confined`` or ``too_large``) or whose stored value is invalid (``invalid``), or for GPU health that keeps a
+#: requirement fitting idle nodes from fitting (``unavailable`` or ``quarantined``).
 type Blocker = tuple[str, str]
 
 _EMPTY: Mapping[str, str] = MappingProxyType({})
@@ -221,6 +234,28 @@ class ManagerView:
 
 
 @dataclass(frozen=True)
+class GpuView:
+    """One GPU of a node of the manager's inventory.
+
+    :param gpu_id: The device id.
+    :param uuid: The full UUID, on the node that shares its GPUs; otherwise ``None``.
+    :param mode: How it may be placed (see :meth:`SchedulingInterface.set_gpu_mode`).
+    :param use: How it is used now.
+    :param share_used: The sum of the GPU shares it holds, in percent.
+    :param health: Whether it takes placements.
+    :param daemon: The state of its MPS control daemon, or ``None`` without one.
+    """
+
+    gpu_id: str
+    uuid: str | None
+    mode: GpuMode
+    use: GpuUse
+    share_used: int
+    health: GpuHealth
+    daemon: GpuDaemonState | None
+
+
+@dataclass(frozen=True)
 class NodeView:
     """One node of the manager's inventory.
 
@@ -237,6 +272,10 @@ class NodeView:
     :param free_cpu_slots: The cpulists of the free processor slots, when known.
     :param holders: How many attempts hold part of it.
     :param whole: Whether one attempt holds it whole.
+    :param shares_gpus: Whether it places GPU shares (``gpu_share``) on its GPUs.
+    :param step_exclusive: Whether its scheduler steps choose GPUs themselves: GPU shares and whole-GPU placements
+        are then never on it at the same time, and whole-GPU placements also wait for every MPS daemon on it to end.
+    :param gpu_devices: Its GPUs in allocation order, held or not, when it knows their ids; otherwise empty.
     """
 
     host: str
@@ -252,6 +291,9 @@ class NodeView:
     free_cpu_slots: tuple[str, ...] | None
     holders: int
     whole: bool
+    shares_gpus: bool = False
+    step_exclusive: bool = False
+    gpu_devices: tuple[GpuView, ...] = ()
 
 
 @dataclass(frozen=True, eq=False)
@@ -447,6 +489,18 @@ class ControlResult:
     """
 
     status: ControlStatus
+    detail: str | None = None
+
+
+@dataclass(frozen=True)
+class GpuModeResult:
+    """The result of :meth:`SchedulingInterface.set_gpu_mode`.
+
+    :param status: Whether the mode changed.
+    :param detail: An explanation, when there is one.
+    """
+
+    status: GpuModeStatus
     detail: str | None = None
 
 
@@ -735,6 +789,37 @@ class SchedulingInterface(ABC):
         :return: How it ended.
         :raises ValueError: For a binding that differs from the attempt's in more than those slots, or whose slots
             are not as many distinct slots of the node as the share has processors.
+        :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.
+        """
+
+    @abstractmethod
+    def set_gpu_mode(self, host: str, gpu_id: str, mode: GpuMode) -> GpuModeResult:
+        """Set how a GPU may be placed: ``whole`` (no GPU shares), ``shared`` (only GPU shares) or ``auto`` (both,
+        the default).
+
+        The mode governs future placements only: running attempts are never moved or stopped. :class:`NodeView`
+        and :class:`GpuView` objects returned earlier predate the change (call :meth:`nodes` again); :meth:`fits`,
+        :meth:`admissible` and :meth:`default_binding` answer with the new mode at once. With ``whole``, the GPU's
+        idle MPS daemon stops promptly once no share runs on it. With ``shared``, the GPU is unavailable to
+        whole-GPU placements; a whole-node placement still takes every GPU of an idle node whatever its mode.
+
+        A job that only modes keep from fitting stays ready and claimable (static eligibility ignores modes): when
+        deliberately keeping it waiting, declare :meth:`hold`, but only when nothing else explains the wait (no MPS
+        daemon on the node and every GPU's health ``ok``); otherwise the manager may go idle while a daemon would
+        stop, or hide a GPU health problem. GPU health that the modes leave no way around blocks a job as usual.
+        An algorithm that reserves for a waiting job (like ``aging``) must not protect a job its own modes exclude:
+        such a job stays eligible but never fits.
+
+        Modes cannot be set in :meth:`SchedulingAlgorithm.attach`; set them in every pass (an ``unchanged`` call
+        is free and silent), before listing its jobs: :meth:`ready_jobs` and :meth:`blocked_jobs` assess with the
+        modes at listing time. A mode lasts for the manager's lifetime; it is not kept across restarts.
+
+        :param host: The node's host name.
+        :param gpu_id: The GPU's device id.
+        :param mode: The mode.
+        :return: Whether the mode changed.
+        :raises ValueError: For an unknown host or GPU id, a mode that is not a :data:`GpuMode`, or ``shared`` on a
+            node that does not share its GPUs.
         :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.
         """
 

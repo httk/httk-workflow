@@ -19,19 +19,17 @@ import shlex
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, Self
+from typing import Any, Self
 
 from ._allocation import Allocation, Node, format_cpulist, parse_cpulist
 from ._scheduler import scheduler_for
-from .scheduling import GpuHealth, GpuMode
+from .scheduling import GpuDaemonState, GpuHealth, GpuMode
 
 #: The requirement labels an inventory places, checked in this order when
 #: reporting which one can never fit.
 INVENTORY_LABELS = ("nodes", "procs", "gpus", "mem")
 _PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _ARGUMENTS = "{launch_arguments}"
-#: The state of a GPU's MPS daemon; a GPU without one has none.
-type _DaemonState = Literal["starting", "running", "stopping"]
 
 
 @dataclass(frozen=True)
@@ -94,7 +92,7 @@ class _Free:
     share_used: dict[str, int] = field(default_factory=dict[str, int])
     gpu_mode: dict[str, GpuMode] = field(default_factory=dict[str, GpuMode])
     gpu_health: dict[str, GpuHealth] = field(default_factory=dict[str, GpuHealth])
-    daemons: dict[str, _DaemonState] = field(default_factory=dict[str, _DaemonState])
+    daemons: dict[str, GpuDaemonState] = field(default_factory=dict[str, GpuDaemonState])
     whole_gpu_holders: int = 0
 
     @classmethod
@@ -296,11 +294,12 @@ class Inventory:
             free.shares_gpus = free.node.host == sharing_host and bool(free.node.gpu_ids)
         return cls(frees, labels)
 
-    def empty(self, *, health: Collection[GpuHealth] = ()) -> Self:
+    def empty(self, *, health: Collection[GpuHealth] = (), modes: bool = False) -> Self:
         """Return a clean copy of this inventory: nothing reserved, no GPU modes, health or MPS daemons (whether a
         node shares its GPUs and whether it is step-exclusive are kept).
 
         :param health: The GPU health values that are kept.
+        :param modes: Whether the GPU modes are kept.
         :return: The copy.
         """
 
@@ -311,6 +310,7 @@ class Inventory:
                     shares_gpus=free.shares_gpus,
                     step_exclusive=free.step_exclusive,
                     gpu_health={gpu: value for gpu, value in free.gpu_health.items() if value in health},
+                    gpu_mode=dict(free.gpu_mode) if modes else {},
                 )
                 for free in self.nodes
             ],
@@ -792,11 +792,13 @@ def can_assign(inventory: Inventory, requirement: Mapping[str, int]) -> bool:
     return _plan(inventory, requirement) is not None
 
 
-def fits(inventory: Inventory, requirement: Mapping[str, int], *, health: Collection[GpuHealth] = ()) -> bool:
+def fits(
+    inventory: Inventory, requirement: Mapping[str, int], *, health: Collection[GpuHealth] = (), modes: bool = False
+) -> bool:
     """Return whether *requirement* fits the inventory once nothing else is running, on clean nodes (no GPU modes,
-    health or MPS daemons) but for the GPU *health* values kept."""
+    health or MPS daemons) but for the GPU *health* values kept and, with *modes*, the GPU modes."""
 
-    return _plan(inventory.empty(health=health), requirement) is not None
+    return _plan(inventory.empty(health=health, modes=modes), requirement) is not None
 
 
 def nodefile_lines(placement: Placement) -> list[str]:

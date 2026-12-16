@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args
 
 from . import _confine, _kernel, _manager_scheduling
 from ._allocation import bind_cpus_setting, format_cpulist
@@ -22,6 +22,7 @@ from ._manager_binding import (
     Inventory,
     NodeShare,
     Placement,
+    _Free,
     _plan,
     gpu_variable,
     release,
@@ -36,6 +37,9 @@ from .scheduling import (
     BlockedJob,
     Blocker,
     ControlResult,
+    GpuMode,
+    GpuModeResult,
+    GpuView,
     LaunchOptions,
     LaunchVeto,
     LiveAttempt,
@@ -567,7 +571,8 @@ class ManagerSchedulingInterface(SchedulingInterface):
         return self._guarded(self._node_views)
 
     def _node_views(self) -> tuple[NodeView, ...]:
-        inventory = self._manager._inventory
+        manager = self._manager
+        inventory = manager._inventory
         if inventory is None:
             return ()
         return tuple(
@@ -585,6 +590,9 @@ class ManagerSchedulingInterface(SchedulingInterface):
                 free_cpu_slots=None if free.cpu_slots is None else tuple(free.cpu_slots),
                 holders=free.holders,
                 whole=free.whole,
+                shares_gpus=free.shares_gpus,
+                step_exclusive=free.step_exclusive,
+                gpu_devices=_gpu_views(free, manager._gpu_uuids if free.shares_gpus else {}),
             )
             for free in inventory.nodes
         )
@@ -1101,6 +1109,55 @@ class ManagerSchedulingInterface(SchedulingInterface):
         self._what_ifs.clear()
         return ControlResult("done")
 
+    def set_gpu_mode(self, host: str, gpu_id: str, mode: GpuMode) -> GpuModeResult:
+        """Set how a GPU may be placed (``auto``, ``whole`` or ``shared``), for future placements only and for the
+        manager's lifetime.
+
+        :param host: The node's host name.
+        :param gpu_id: The GPU's device id.
+        :param mode: The mode.
+        :return: Whether the mode changed.
+        :raises ValueError: For an unknown host or GPU id, an unknown mode, or ``shared`` on a node that does not
+            share its GPUs.
+        :raises httk.workflow.scheduling.SchedulingError: Outside the algorithm's ``schedule``.
+        """
+
+        self._mutating("set_gpu_mode")
+        if mode not in get_args(GpuMode.__value__):
+            raise ValueError(f"a GPU mode must be auto, whole or shared: {mode!r}")
+        inventory = self._manager._inventory
+        if inventory is None:
+            raise ValueError("the manager has no node inventory")
+        free = next((node for node in inventory.nodes if node.node.host == host), None)
+        if free is None:
+            raise ValueError(f"the manager has no node {host!r}")
+        if gpu_id not in (free.node.gpu_ids or ()):
+            raise ValueError(f"host {host!r} has no GPU {gpu_id!r}")
+        if mode == "shared" and not free.shares_gpus:
+            raise ValueError(f"host {host!r} does not share its GPUs")
+        old = free.gpu_mode.get(gpu_id, "auto")
+        if old == mode:
+            return GpuModeResult("unchanged")
+        if mode == "auto":
+            del free.gpu_mode[gpu_id]
+        else:
+            free.gpu_mode[gpu_id] = mode
+        self._fit_memo.clear()
+        self._what_ifs.clear()
+        name = self._manager.scheduling_name
+        _LOGGER.info(
+            "scheduling algorithm %s set GPU %s of %s from %s to %s",
+            name,
+            gpu_id,
+            host,
+            old,
+            mode,
+            extra=self._manager._event(
+                "gpu_mode_changed", algorithm=name, host=host, gpu_id=gpu_id, old=old, new=mode, context="gpu_sharing"
+            ),
+        )
+        return GpuModeResult("changed")
+
     def rebind(self, attempt: LiveAttempt, cpus: frozenset[int]) -> RebindResult:
         """Move a running attempt to other CPUs (legal in a pass and in the hooks).
 
@@ -1164,6 +1221,23 @@ def _resumed_share(manager: "TaskManager", local: "RunningAttempt", placement: P
     if len(slots) != held.procs or len(set(slots)) != len(slots) or not set(slots) <= set(known):
         return f"{share.host}: cpu_slots must be {held.procs} distinct ones of the node's"
     return share
+
+
+def _gpu_views(free: _Free, uuids: Mapping[str, str]) -> tuple[GpuView, ...]:
+    # Every GPU of the node in allocation order: free ones are in gpu_ids, shared ones in share_used, the rest held.
+    unheld = free.gpu_ids or ()
+    return tuple(
+        GpuView(
+            gpu_id=gpu,
+            uuid=uuids.get(gpu),
+            mode=free.gpu_mode.get(gpu, "auto"),
+            use="shared" if gpu in free.share_used else "idle" if gpu in unheld else "whole",
+            share_used=free.share_used.get(gpu, 0),
+            health=free.gpu_health.get(gpu, "ok"),
+            daemon=free.daemons.get(gpu),
+        )
+        for gpu in free.node.gpu_ids or ()
+    )
 
 
 def _stop_cause(local: "RunningAttempt") -> StopCause | None:
