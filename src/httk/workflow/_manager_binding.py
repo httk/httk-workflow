@@ -167,6 +167,9 @@ class _Free:
             return "is kept for whole use"
         if (daemon := self.daemons.get(gpu, "running")) != "running":
             return f"has its MPS daemon {daemon}"
+        if gpu not in self.daemons and "starting" in self.daemons.values():
+            # One daemon starts at a time: a share waiting for it is not sent on to start another.
+            return "waits for the MPS daemon starting on its node"
         if self.step_exclusive and self.whole_gpu_holders:
             return "is on a node whose scheduler steps hold GPUs"
         if gpu in self.share_used:

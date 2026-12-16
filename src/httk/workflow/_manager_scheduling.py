@@ -314,6 +314,9 @@ def assess(
     left = time_left(manager)
     if left is not None and requirement.get("mintime", 0) > left:
         return None, ("time", "drain_point" if left <= 0 else "mintime")
+    if share and manager._mps is not None and waits_for_room(manager, requirement):
+        # A share job this manager could run waits for room: its MPS daemons are not idle.
+        manager._mps.note_demand()
     return requirement, None
 
 
@@ -482,6 +485,18 @@ def has_room(manager: "TaskManager") -> bool:
         return False
     available = manager._available_resources()
     return not any(name in manager.resources and available[name] == 0 for name in ("procs", "mem"))
+
+
+def waits_for_room(manager: "TaskManager", requirement: Mapping[str, int]) -> bool:
+    """Return whether an eligible *requirement* cannot start now for want of room: no free worker slot or
+    ``procs``/``mem``, or it does not fit what is free (a share whose daemon is starting included).
+
+    :param manager: The manager.
+    :param requirement: The requirement.
+    :return: Whether it waits for room.
+    """
+
+    return not has_room(manager) or not fits_now(manager, requirement)
 
 
 def fits_now(manager: "TaskManager", requirement: Mapping[str, int]) -> bool:

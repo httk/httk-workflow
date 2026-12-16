@@ -20,7 +20,7 @@ from httk.workflow.workflow_cli import _manager, build_parser, command
 
 _KEYS = (
     "manager.confine, manager.confine.block_mpi_spawn, manager.launch_template, manager.launch_mpi, "
-    "manager.bind_cpus or confine.*"
+    "manager.bind_cpus, manager.gpu_sharing or confine.*"
 )
 
 
@@ -46,6 +46,8 @@ def test_allowed_keys_parse_and_the_last_occurrence_wins(tmp_path: Path, leaf: l
             "--setting",
             "manager.launch_mpi=pmi2",
             "--setting",
+            "manager.gpu_sharing=mps",
+            "--setting",
             "confine.environment.OMPI_MCA_x=a=b",
             "--setting",
             "manager.confine=none",
@@ -58,6 +60,7 @@ def test_allowed_keys_parse_and_the_last_occurrence_wins(tmp_path: Path, leaf: l
         "manager.launch_template": "srun --mpi=pmix {command}",
         "manager.bind_cpus": "true",
         "manager.launch_mpi": "pmi2",
+        "manager.gpu_sharing": "mps",
         "confine.environment.OMPI_MCA_x": "a=b",
     }
     assert _manager._pinned_settings(_parser(tmp_path).parse_args(leaf)) == {}
@@ -78,6 +81,7 @@ def test_allowed_keys_parse_and_the_last_occurrence_wins(tmp_path: Path, leaf: l
         ("manager.launch_template=a\0b", "NUL"),
         ("manager.launch_mpi=PMI2", "manager.launch_mpi must be 1-32 lowercase"),
         ("manager.confine.block_mpi_spawn=maybe", "manager.confine.block_mpi_spawn must be on, off or auto"),
+        ("manager.gpu_sharing=on", "manager.gpu_sharing must be off or mps"),
     ],
 )
 def test_other_keys_and_bad_values_are_usage_errors(

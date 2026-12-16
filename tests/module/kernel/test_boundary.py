@@ -101,8 +101,10 @@ RUNNER_SIDE = frozenset(
     }
 )
 #: Node-local state outside every workspace: a launch's rank helpers coordinate its namespace keeper in
-#: ``<confine.shm_root>/httk-<token>/ns/`` with their own rename and FIFO protocol.
-NODE_LOCAL = frozenset({"_confine_keeper.py"})
+#: ``<confine.shm_root>/httk-<token>/ns/`` with their own rename and FIFO protocol; an MPS keeper owns its
+#: generation directory in the manager's private ``/tmp/httk-mps-*`` tree and removes it after a clean stop; the
+#: manager side creates that tree and removes it, and a generation kept for a quarantine.
+NODE_LOCAL = frozenset({"_confine_keeper.py", "_mps_helper.py", "_mps.py"})
 #: Modules whose only raw operations are pathlib-style calls on entries private to one actor.
 METHOD_RAW = frozenset(
     {
@@ -161,6 +163,8 @@ TEMPFILE_CALLERS = frozenset(
         "workflow_cli/_job.py",
         # write_json_atomic itself, whose own callers are listed in UTIL_JSON_CALLERS.
         "_util.py",
+        # The manager's private MPS tree in /tmp (node-local, never in a workspace) and the UUID probe's.
+        "_mps.py",
     }
 )
 #: Who may copy by name with ``shutil``; every destination is private to one actor until it is moved through ``_fs``.

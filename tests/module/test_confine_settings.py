@@ -228,6 +228,7 @@ def test_override_keys_are_the_manager_launch_keys_and_every_confine_key() -> No
         "manager.launch_template",
         "manager.launch_mpi",
         "manager.bind_cpus",
+        "manager.gpu_sharing",
     }
     for key in (*CONFINE_OVERRIDE_KEYS, "confine.readonly_paths", "confine.environment.X", "confine.unknown"):
         assert is_override_key(key)

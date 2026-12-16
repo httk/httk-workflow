@@ -18,6 +18,7 @@ from .._allocation import (
     Allocation,
     argv_allocation,
     bind_cpus_setting,
+    gpu_sharing_setting,
     parse_allocation_spec,
     probe_allocation,
     split_allocation,
@@ -38,7 +39,7 @@ from ..launchers import (
     start_managers,
     validate_launcher_bundle,
 )
-from ..manager import NotIdleError, TaskManager
+from ..manager import _HEALTH_REASONS, NotIdleError, TaskManager, WorkCensus
 from ..models import LOGS_DIRECTORY, validate_capacity
 from ..registry import WorkspaceBinding
 from ..workspace import Workspace, _validate_setting_key, _validate_setting_value
@@ -64,7 +65,8 @@ _ALLOCATION_HELP = (
 _WORKER_RESOURCE_HELP = "advertise COUNT units of resource NAME to the scheduler (repeatable; procs and mem are shared fairly among --workers)"
 _SETTING_KEYS = (
     "manager.confine, manager.confine.block_mpi_spawn, manager.launch_template, manager.launch_mpi, "
-    "manager.bind_cpus or confine.*, or manager.scheduling and its manager.scheduling.NAME.OPTION options"
+    "manager.bind_cpus, manager.gpu_sharing or confine.*, or manager.scheduling and its manager.scheduling.NAME.OPTION "
+    "options"
 )
 _SCHEDULING_NAME = re.compile(r"[a-z][a-z0-9_]*")
 _SCHEDULING_HELP = (
@@ -286,6 +288,8 @@ def _setting_override(text: str) -> str:
             confine_settings({key: value})
         if key == "manager.launch_mpi":
             launch_mpi_setting({key: value})
+        if key == "manager.gpu_sharing":
+            gpu_sharing_setting({key: value})
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
     return text
@@ -810,12 +814,27 @@ def _run_in_process_manager(
                     file=sys.stderr,
                 )
                 return 2
+            elif health := _gpu_health_blocked(census):
+                # Not idle either: GPUs of this manager did not become usable while it waited.
+                print(
+                    f"stopped: {sum(health.values())} ready job(s) of this manager's pools did not start for GPU "
+                    f"health ({', '.join(sorted(health))}); the manager log names the GPUs",
+                    file=sys.stderr,
+                )
+                return 2
             else:
                 print(census.summary_line(), file=sys.stderr)
             advice = census.time_advice()
             if advice is not None:
                 print(advice, file=sys.stderr)
     return 0
+
+
+def _gpu_health_blocked(census: WorkCensus) -> dict[str, int]:
+    """Return the ready jobs a returned manager left blocked for GPU health, by ``gpu_sharing`` reason."""
+
+    blocked = census.ready_blocked.get("gpu_sharing", {})
+    return {reason: count for reason, count in blocked.items() if reason in _HEALTH_REASONS}
 
 
 def _slurm_time_limit(

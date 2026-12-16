@@ -46,6 +46,7 @@ CONFINE_OVERRIDE_KEYS = frozenset(
         "manager.launch_template",
         "manager.launch_mpi",
         "manager.bind_cpus",
+        "manager.gpu_sharing",
     }
 )
 #: Every key with this prefix is a confinement setting, and may also be pinned.

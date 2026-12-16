@@ -26,7 +26,8 @@ def zz_code(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_engine_keys_are_recognized_at_their_layers() -> None:
-    for key in ("slurm.account", "manager.workers", "confine.bwrap", "environment.prelude", "confine.environment.FOO"):
+    keys = ("slurm.account", "manager.workers", "manager.gpu_sharing", "confine.bwrap", "environment.prelude")
+    for key in (*keys, "confine.environment.FOO"):
         for layer in ("workspace", "launcher"):
             status = classify_setting(key, "x", layer=layer)
             assert (status.state, status.readers) == ("recognized", ("httk-workflow",)), (key, layer)

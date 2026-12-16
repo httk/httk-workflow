@@ -6,6 +6,7 @@ No GPU is needed: the MPS control program is a stand-in written at run time and 
 import json
 import logging
 import os
+import signal
 import sys
 import time
 from collections.abc import Iterator
@@ -18,6 +19,7 @@ from test_manager_scheduling import _drive_until, _post
 from test_scheduling_actions import _pass, _Scripted, _start_first
 
 import v3_helpers as h
+from fake_mps_control import write_tool
 from httk.workflow import TaskManager, Workspace, _kernel, _manager_scheduling, _mps
 from httk.workflow._allocation import Allocation, Node
 from httk.workflow._logging import reset_logging
@@ -62,17 +64,41 @@ def _isolated_logging() -> Iterator[None]:
 
 
 @pytest.fixture
-def tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Put a stand-in ``nvidia-cuda-mps-control`` on ``PATH``; resolve GPU ids to :data:`UUIDS`."""
+def tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Put a stand-in ``nvidia-cuda-mps-control`` on ``PATH``; resolve GPU ids to :data:`UUIDS`; kill what the
+    stand-in left running."""
 
     directory = tmp_path / "bin"
     directory.mkdir()
-    program = directory / _mps.MPS_CONTROL
-    program.write_text("#!/bin/sh\nexit 0\n")
-    program.chmod(0o755)
+    program = write_tool(directory / _mps.MPS_CONTROL)
+    pids = tmp_path / "fake-mps-pids"
     monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("FAKE_MPS_PIDS", str(pids))
     monkeypatch.setattr(_mps, "_resolve_gpu_uuids", lambda ids: {gpu: UUIDS[gpu] for gpu in ids})
-    return program
+    yield program
+    kill_fakes(pids)
+
+
+def kill_fakes(pids: Path) -> None:
+    """Kill every process the stand-in recorded in *pids* that still runs it."""
+
+    for word in pids.read_text().split() if pids.exists() else ():
+        try:
+            if b"fake_mps_control" in Path(f"/proc/{word}/cmdline").read_bytes():
+                os.kill(int(word), signal.SIGKILL)
+        except (OSError, ValueError):
+            continue
+
+
+def warm(manager: TaskManager, gpu: str = "0") -> None:
+    """Tick until the MPS daemon of *gpu* is ready."""
+
+    assert manager._inventory is not None
+    deadline = time.monotonic() + 15.0
+    while manager._inventory.nodes[0].daemons.get(gpu) != "running":
+        assert time.monotonic() < deadline, f"the MPS daemon of GPU {gpu} never became ready"
+        manager.tick()
+        time.sleep(0.02)
 
 
 def _allocation(kind: str = "host") -> Allocation:
@@ -316,7 +342,14 @@ def test_a_default_binding_of_a_share_starts_it_explicitly(tmp_path: Path) -> No
     algorithm = _DefaultBinding({})
     with _manager(ws, scheduling=algorithm) as manager:
         manager.tick()
-        ((binding, status, attempt),) = algorithm.results
+        # The first launch starts the GPU's MPS daemon; the job starts once it is ready.
+        assert [status for _, status, _ in algorithm.results] == ["held"]
+        deadline = time.monotonic() + 15.0
+        while algorithm.results[-1][1] != "started":
+            assert time.monotonic() < deadline, f"never started: {algorithm.results}"
+            manager.tick()
+            time.sleep(0.02)
+        (binding, status, attempt) = algorithm.results[-1]
         assert binding is not None and status == "started" and attempt is not None
         (node,) = binding.nodes
         assert (node.gpu_share, node.gpus, node.gpu_ids, binding.gpu_variable) == (25, 0, ("0",), CUDA)
@@ -324,13 +357,12 @@ def test_a_default_binding_of_a_share_starts_it_explicitly(tmp_path: Path) -> No
         assert manager._inventory is not None and manager._inventory.nodes[0].share_used == {"0": 25}
         # A what-if copy as if the share had ended: its MPS daemons stop too, the modes and health stay.
         live = manager._inventory.nodes[0]
-        live.daemons["0"], live.gpu_mode["1"] = "running", "whole"
+        live.gpu_mode["1"] = "whole"
         _, copied = manager._scheduling_interface._what_if(frozenset({attempt.attempt_id}))
         assert copied is not None
         (free,) = copied.nodes
         assert (free.daemons, free.gpu_mode, free.share_used, free.gpu_ids) == ({}, {"1": "whole"}, {}, ["0", "1"])
         assert live.daemons == {"0": "running"}
-        live.daemons.clear()
         live.gpu_mode.clear()
         manager.run_until_idle(timeout=30.0)
         (free,) = manager._inventory.nodes
@@ -352,15 +384,15 @@ def test_shares_run_side_by_side_on_one_gpu_that_they_still_see(
         (free,) = manager._inventory.nodes
         assert (free.share_used, free.holders, free.gpu_ids) == ({"0": 100}, 2, ["1"])
         for one in seen:
-            # Not hidden by an empty mask; the MPS client environment is not exported yet.
-            assert one["gpu"] == "inherited"
+            # Not hidden by an empty mask: an MPS client of the GPU, by its UUID.
+            assert one["gpu"] == UUIDS["0"]
             assert one["binding"]["nodes"] == [{"host": HOST, "procs": 1, "gpus": 0, "gpu_share": 50}]
             assert one["file"]["nodes"][0]["gpu_ids"] == ["0"] and one["file"]["nodes"][0]["gpu_share"] == 50
         campaign.finish(manager, "a", "b")
         assert (free.share_used, free.gpu_ids) == ({}, ["0", "1"])
-        # The whole-GPU baseline is unchanged on a sharing node.
+        # The whole-GPU baseline is unchanged on a sharing node, but for the GPU whose MPS daemon still runs.
         campaign.submit("whole", gpus=1, procs=1)
-        assert campaign.seen(manager, "whole")["gpu"] == "0"
+        assert campaign.seen(manager, "whole")["gpu"] == "1"
         campaign.finish(manager, "whole")
 
 
@@ -371,6 +403,8 @@ def test_a_suspended_share_keeps_its_gpu_until_it_ends(tmp_path: Path) -> None:
     campaign.submit("a", gpu_share=25, procs=1)
     algorithm = _Scripted({})
     with _manager(campaign.workspace, scheduling=algorithm) as manager:
+        assert _pass(manager, algorithm, _start_first) == StartResult("held", detail="starting MPS for GPU 0")
+        warm(manager)
         assert _pass(manager, algorithm, _start_first).status == "started"
         campaign.seen(manager, "a")
         assert manager._inventory is not None

@@ -654,7 +654,7 @@ class TaskManager:
             if not isinstance(key, str) or not _confine.is_override_key(key) or not isinstance(value, str):
                 raise ValueError(
                     "a pinned setting must be manager.confine, manager.confine.block_mpi_spawn, "
-                    "manager.launch_template, manager.launch_mpi, manager.bind_cpus, confine.*, "
+                    "manager.launch_template, manager.launch_mpi, manager.bind_cpus, manager.gpu_sharing, confine.*, "
                     f"manager.scheduling or manager.scheduling.* with a string value: {key!r}"
                 )
         self.workspace = workspace
@@ -698,6 +698,11 @@ class TaskManager:
             sharing_host=self._sharing_host,
             step_exclusive=allocation is not None and scheduler_for(allocation.kind) is not None,
         )
+        # The MPS daemons of the node that shares its GPUs, started as shares land on its GPUs.
+        self._mps: _mps.MpsDaemons | None = None
+        sharing = None if self._inventory is None else next((f for f in self._inventory.nodes if f.shares_gpus), None)
+        if found is not None and sharing is not None:
+            self._mps = _mps.MpsDaemons(self, sharing, self._gpu_uuids, found[2])
         # Set by job debug, which runs a gpu_share job as if it asked for none.
         self._debugging = False
         if self._inventory is None and allocation is not None and allocation.nodes:
@@ -858,6 +863,8 @@ class TaskManager:
             return
         self._closed = True
         if self._lost:
+            if self._mps is not None:
+                self._mps.fail_stop()
             _SERVING.pop(id(self._scheduling), None)
             return
         try:
@@ -871,6 +878,8 @@ class TaskManager:
         finally:
             # Whatever is still recorded (an attempt that could not be reaped) is continued by the guard.
             self._stop_guard()
+            if self._mps is not None:
+                self._mps.close()
             for local in list(self._running.values()):
                 ending = AttemptEnding(True, local.process.poll(), None, True)
                 self._scheduling_interface.attempt_ended(local, ending, quiet=True)
@@ -955,6 +964,9 @@ class TaskManager:
             changed |= self._requests_pass()
             changed |= self._joins_pass()
             changed |= self._supervise()
+            if self._mps is not None:
+                # Before the claims, so a daemon that became ready (or failed) counts in this tick's placements.
+                self._mps.poll()
             self._check_suspensions()
             if not self._draining:
                 # Also while confinement is unavailable: the algorithm then sees no room, and every start is held.
@@ -964,6 +976,9 @@ class TaskManager:
             else:
                 # A hold expires with the pass that declared it: a skipped pass declares none.
                 self._scheduling_interface.last_hold = None
+            if self._mps is not None:
+                # After the claims: a share that could start this tick was started, not taken for idle.
+                self._mps.stop_idle()
             if changed and self._exchange is not None:
                 # A job may just have finished: the next pass looks for finished exchange trees at once.
                 self._exchange.invalidate()
@@ -1007,6 +1022,9 @@ class TaskManager:
         self._wait_running(5.0)
         # Suspension records stay: the guard continues what is left of the suspended scopes, as after a crash.
         self._stop_guard()
+        if self._mps is not None:
+            # The keepers stop their MPS daemons once their command pipes close.
+            self._mps.fail_stop()
         for local in self._running.values():
             # Best effort: the algorithm hears of every attempt it saw start; nothing it does stops the fail-stop.
             self._scheduling_interface.attempt_ended(
@@ -2135,15 +2153,6 @@ class TaskManager:
             if placement is None:
                 self._release(owned, doc, Release(owned.from_state, owned.from_priority))
                 return "no_room", None
-        elif requirement.get("gpu_share", 0):
-            # Defensive: assess never admits a share without an inventory.
-            _LOGGER.warning(
-                "not starting %s: a GPU share without a placement",
-                owned.job_key,
-                extra=self._event("gpu_share_unplaced", owned),
-            )
-            self._release(owned, doc, Release(owned.from_state, owned.from_priority))
-            return "held", "GPU share without a placement"
             if (
                 steering is not None
                 and steering.cpus is not None
@@ -2154,7 +2163,27 @@ class TaskManager:
                 self._release_placement(placement)
                 self._release(owned, doc, Release(owned.from_state, owned.from_priority))
                 return "stale", None
+        elif requirement.get("gpu_share", 0):
+            # Defensive: assess never admits a share without an inventory.
+            _LOGGER.warning(
+                "not starting %s: a GPU share without a placement",
+                owned.job_key,
+                extra=self._event("gpu_share_unplaced", owned),
+            )
+            self._release(owned, doc, Release(owned.from_state, owned.from_priority))
+            return "held", "GPU share without a placement"
         try:
+            gpu = self._mps_gpu(placement)
+            if gpu is not None:
+                assert self._mps is not None
+                # Its GPU has no MPS daemon yet (one starting or stopping takes no share): start one, and wait
+                # unclaimed until it is ready. Nothing is charged.
+                failure = None if self._mps.has_daemon(gpu) else self._mps.start(gpu)
+                waiting = self._release(owned, doc, Release(owned.from_state, owned.from_priority))
+                if failure is not None:
+                    return "held", f"GPU {gpu}: {failure}"
+                self._mps.held(owned.job_id, waiting.path, requirement)
+                return "held", f"starting MPS for GPU {gpu}"
             return self._start_attempt(owned, job, doc, requirement, settings, checked, placement, steering), None
         finally:
             # From before its gate opens an attempt's record owns the placement, released when it is reaped.
@@ -2808,6 +2837,16 @@ class TaskManager:
 
     # -- binding --------------------------------------------------------------------------------------------------------
 
+    def _mps_gpu(self, placement: Placement | None) -> str | None:
+        """Return the GPU of a placement's share whose MPS daemon is not running, else ``None``."""
+
+        if placement is None or (local := self._local_share(placement)) is None or not local[0].gpu_share:
+            return None
+        # Only a node that shares its GPUs, which has the daemons, places shares.
+        assert self._mps is not None and local[0].gpu_ids is not None
+        gpu = local[0].gpu_ids[0]
+        return None if self._mps.running(gpu) else gpu
+
     def _local_share(self, placement: Placement) -> tuple[NodeShare, Node] | None:
         """Return a placement's only share and its node when that is this manager's host, else ``None``."""
 
@@ -2849,21 +2888,25 @@ class TaskManager:
         except ValueError as exc:
             raise FormatError(f"workspace setting manager.launch_mpi: {exc}") from exc
         assert self.allocation is not None
-        try:
-            launch = render_launch(
-                placement,
-                kind=self.allocation.kind,
-                template=template,
-                nodefile=str(nodefile),
-                gpus_present=self.resources.get("gpus", 0) > 0,
-                cpus_per_proc=self.allocation.cpus_per_proc,
-                mem=mem,
-                mpi=mpi,
-                launch_arguments=launch_arguments,
-            )
-        except ValueError as exc:
-            source = "workspace setting manager.launch_template" if template is not None else "scheduler launch"
-            raise FormatError(f"{source}: {exc}") from exc
+        launch = None
+        if not (any(share.gpu_share for share in placement.nodes) and scheduler_for(self.allocation.kind) is not None):
+            # A GPU share in a scheduler allocation runs its command directly in the batch step: a step would
+            # choose its own GPUs, template or not.
+            try:
+                launch = render_launch(
+                    placement,
+                    kind=self.allocation.kind,
+                    template=template,
+                    nodefile=str(nodefile),
+                    gpus_present=self.resources.get("gpus", 0) > 0,
+                    cpus_per_proc=self.allocation.cpus_per_proc,
+                    mem=mem,
+                    mpi=mpi,
+                    launch_arguments=launch_arguments,
+                )
+            except ValueError as exc:
+                source = "workspace setting manager.launch_template" if template is not None else "scheduler launch"
+                raise FormatError(f"{source}: {exc}") from exc
         nodes = describe(placement)
         full: dict[str, Any] = {"nodes": nodes, "nodefile": str(nodefile)}
         if launch is not None:
@@ -2886,7 +2929,10 @@ class TaskManager:
         pin: set[int] | None = None
         if local is not None:
             share, node = local
-            if share.gpus and share.gpu_ids and placement.gpu_variable:
+            if share.gpu_share and share.gpu_ids and self._mps is not None:
+                # An MPS client: its GPU by full UUID, the daemon's directories, and its share of the GPU.
+                environment.update(self._mps.client_environment(share.gpu_ids[0], share.gpu_share))
+            elif share.gpus and share.gpu_ids and placement.gpu_variable:
                 environment[placement.gpu_variable] = ",".join(share.gpu_ids)
             elif not share.gpus and not share.gpu_share and node.gpu_ids and node.gpu_variable in GPU_HIDING_VARIABLES:
                 # An attempt given no GPUs must not see those given to others; a GPU share is not hidden from its GPU.
@@ -3030,7 +3076,9 @@ class TaskManager:
         being written or adopted elsewhere is not missed. A manager whose ready
         jobs wait for unavailable confinement is held by the grace as well,
         re-probing, and then returns a census naming them under
-        ``confinement``. The grace ends with the timeout at the latest. A
+        ``confinement``. The grace ends with the timeout at the latest. While ready jobs wait for GPU health
+        (``manager.gpu_sharing``) that will change by itself, a GPU waiting to retry its MPS daemon or a quarantine
+        resolving, it is held until the timeout. A
         ``SIGTERM`` or the allocation's drain start drains the manager as
         :meth:`serve` does and then returns.
 
@@ -3083,7 +3131,15 @@ class TaskManager:
                 held = "confinement" in census.ready_blocked or (
                     self._exchange is not None and EXCHANGE_EXTENSION in self.workspace.extensions
                 )
-                if quiet_passes >= 2 and (not held or time.monotonic() >= grace_end):
+                # Ready jobs waiting for GPU health that will change by itself hold it until the timeout; a starting
+                # daemon keeps its jobs claimable.
+                blocked = census.ready_blocked.get("gpu_sharing", {})
+                pending = (
+                    self._mps is not None
+                    and any(reason in _HEALTH_REASONS for reason in blocked)
+                    and self._mps.pending()
+                )
+                if quiet_passes >= 2 and not pending and (not held or time.monotonic() >= grace_end):
                     return census
                 time.sleep(self._next_sleep(poll_interval))
         finally:
