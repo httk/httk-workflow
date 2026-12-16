@@ -164,14 +164,15 @@ def _print_line(line: str) -> None:
 
 
 def _debug_capacity(job: JobDefinition, dynamic: Mapping[str, object] | None = None) -> dict[str, int]:
-    """Return capacity sufficient for every declared consumable requirement of *job*."""
+    """Return capacity sufficient for every declared consumable requirement of *job*; ``gpu_share`` is treated as
+    absent."""
 
     capacity: dict[str, int] = {}
     for requirement in (job.resources, *job.step_resources.values(), dynamic or {}):
         if not isinstance(requirement, Mapping):
             continue
         for name, value in requirement.items():
-            if name not in TIME_RESOURCES and isinstance(value, int):
+            if name not in TIME_RESOURCES and name != "gpu_share" and isinstance(value, int):
                 capacity[name] = max(capacity.get(name, 0), max(1, value))
     return capacity
 
@@ -230,6 +231,8 @@ def _drive(
         # Never a plugin: this manager claims exactly the debugged job itself (it changes its capacity directly).
         scheduling=GreedyScheduling({}),
     ) as manager:
+        # A gpu_share job runs as if it asked for none: without MPS, in the caller's environment.
+        manager._debugging = True
         while True:
             manager.owner.check_alive()
             current = _kernel.locate(workspace, ref.job_id, placement_hint=job.placement, settle=True)

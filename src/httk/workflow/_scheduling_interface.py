@@ -23,6 +23,7 @@ from ._manager_binding import (
     NodeShare,
     Placement,
     _plan,
+    gpu_variable,
     release,
     swap_slots,
     validate_placement,
@@ -181,22 +182,18 @@ def _placement_of(inventory: Inventory, binding: ResourceBinding) -> Placement:
             or not isinstance(node.whole, bool)
             or not all(
                 isinstance(count, int) and not isinstance(count, bool)
-                for count in (node.procs, node.gpus, 0 if node.mem is None else node.mem)
+                for count in (node.procs, node.gpus, node.gpu_share, 0 if node.mem is None else node.mem)
             )
         ):
             raise ValueError(f"a node share needs a host, integer counts and a whole flag: {node!r}")
         gpu_ids, cpu_slots = _identities(node.gpu_ids), _identities(node.cpu_slots)
-        shares.append(NodeShare(node.host, node.procs, node.mem, node.gpus, gpu_ids, cpu_slots, node.whole))
-    nodes = {free.node.host: free.node for free in inventory.nodes}
-    variable = next(
-        (
-            nodes[share.host].gpu_variable
-            for share in shares
-            if share.gpus and share.host in nodes and nodes[share.host].gpu_variable
-        ),
-        None,
+        shares.append(
+            NodeShare(node.host, node.procs, node.mem, node.gpus, gpu_ids, cpu_slots, node.whole, node.gpu_share)
+        )
+    frees = {free.node.host: free for free in inventory.nodes}
+    return Placement(
+        tuple(shares), gpu_variable([(frees[share.host], share) for share in shares if share.host in frees])
     )
-    return Placement(tuple(shares), variable)
 
 
 def _marker(local: "RunningAttempt") -> tuple[str, str]:
@@ -213,7 +210,16 @@ def resource_binding(placement: Placement) -> ResourceBinding:
 
     return ResourceBinding(
         tuple(
-            NodeBinding(share.host, share.procs, share.mem, share.gpus, share.gpu_ids, share.cpu_slots, share.whole)
+            NodeBinding(
+                share.host,
+                share.procs,
+                share.mem,
+                share.gpus,
+                share.gpu_ids,
+                share.cpu_slots,
+                share.whole,
+                share.gpu_share,
+            )
             for share in placement.nodes
         ),
         placement.gpu_variable,
@@ -225,8 +231,7 @@ def _planned(inventory: Inventory | None, requirement: Mapping[str, int]) -> Res
     shares = None if inventory is None else _plan(inventory, requirement)
     if shares is None:
         return None
-    variable = next((free.node.gpu_variable for free, share in shares if share.gpus and free.node.gpu_variable), None)
-    return resource_binding(Placement(tuple(share for _, share in shares), variable))
+    return resource_binding(Placement(tuple(share for _, share in shares), gpu_variable(shares)))
 
 
 class ManagerSchedulingInterface(SchedulingInterface):
@@ -730,6 +735,9 @@ class ManagerSchedulingInterface(SchedulingInterface):
         if released in self._what_ifs:
             return self._what_ifs[released]
         inventory = None if manager._inventory is None else copy.deepcopy(manager._inventory)
+        for free in () if inventory is None else inventory.nodes:
+            # As if the released attempts had ended, their MPS daemons stop too (modes and health stay).
+            free.daemons.clear()
         kept: list[RunningAttempt] = []
         for local in manager._running.values():
             if local.attempt_id not in released:
@@ -937,10 +945,10 @@ class ManagerSchedulingInterface(SchedulingInterface):
         self._fit_memo.clear()
         self._what_ifs.clear()
         before = set(manager._running)
-        status = manager._claim_and_start(ref, steering)
+        status, detail = manager._claim_and_start(ref, steering)
         self._changed |= status != "lost"
         if status != "started":
-            return StartResult(status)
+            return StartResult(status, detail=detail)
         (attempt_id,) = set(manager._running) - before
         return StartResult(status, attempt=self._live(manager._running[attempt_id]))
 

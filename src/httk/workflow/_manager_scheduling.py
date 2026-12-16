@@ -1,6 +1,7 @@
 """Private scheduling decisions used by :mod:`httk.workflow.manager`: eligibility, resources and the census."""
 
 import functools
+import logging
 import os
 import time
 from collections import Counter
@@ -16,6 +17,7 @@ from ._job import JobDefinition
 from ._manager_binding import INVENTORY_LABELS, Inventory, can_assign, fits
 from ._state import StateDoc, read_state_unowned
 from .errors import FormatError
+from .scheduling import GpuHealth
 
 if TYPE_CHECKING:
     from .manager import TaskManager, WorkCensus
@@ -112,6 +114,7 @@ def effective_requirement(
     maximum_workers: int,
     *,
     whole_nodes: bool = False,
+    keep_gpu_share: bool = True,
 ) -> dict[str, int]:
     """Return the resource requirement selected for the job's next attempt.
 
@@ -120,19 +123,23 @@ def effective_requirement(
     share of ``procs`` and ``mem``; a mapping that names only time labels leaves
     that choice to the next level. The time labels resolve one label at a time
     through the same precedence. With *whole_nodes* (a manager placing on a node
-    inventory), a requirement of ``nodes`` gets no fair share.
+    inventory), a requirement of ``nodes`` gets no fair share. A ``gpu_share``
+    of 0 is no share and is left out; it never gets a fair share.
 
     :param job: The job.
     :param doc: Its ``state.json``, or ``None``.
     :param capacity: The manager's capacity.
     :param maximum_workers: The manager's worker count.
     :param whole_nodes: Whether nodes are given whole.
+    :param keep_gpu_share: Whether a ``gpu_share`` is kept (``job debug`` treats it as absent).
     :return: The requirement.
     """
 
     levels = _levels(job, doc)
     selected = next(mapping for mapping in (*levels, {}) if not mapping or mapping.keys() - TIME_RESOURCES)
     requirement = consumable(selected)
+    if not keep_gpu_share or requirement.get("gpu_share") == 0:
+        requirement.pop("gpu_share", None)
     for name in ("procs", "mem"):
         if whole_nodes and requirement.get("nodes", 0) >= 1:
             break
@@ -169,7 +176,8 @@ def consumable(requirement: Mapping[str, int]) -> dict[str, int]:
 
 
 def unfit_resource(requirement: Mapping[str, int], capacity: Mapping[str, int]) -> str | None:
-    """Return the first sorted consumable resource key that cannot fit the capacity.
+    """Return the first sorted consumable resource key that cannot fit the capacity (``gpu_share`` is placed, never
+    counted).
 
     :param requirement: A requirement.
     :param capacity: A capacity.
@@ -178,7 +186,7 @@ def unfit_resource(requirement: Mapping[str, int], capacity: Mapping[str, int]) 
 
     for name in sorted(consumable(requirement)):
         value = requirement[name]
-        if name not in capacity or capacity[name] <= 0 or value > capacity[name]:
+        if name != "gpu_share" and (name not in capacity or capacity[name] <= 0 or value > capacity[name]):
             return name
     return None
 
@@ -188,7 +196,8 @@ def unplaceable_resource(manager: "TaskManager", requirement: Mapping[str, int])
 
     Beyond :func:`unfit_resource`, a manager with a node inventory also needs the
     labels it places to fit its nodes; the first of ``nodes``, ``procs``, ``gpus``,
-    ``mem`` whose addition makes them not fit is reported.
+    ``mem`` whose addition makes them not fit is reported (a ``gpu_share`` is
+    checked by :func:`gpu_sharing_blocker` first).
 
     :param manager: The manager.
     :param requirement: A requirement.
@@ -242,7 +251,10 @@ def assess(
     The checks run in a fixed order, so a job this manager cannot run is
     attributed to exactly one blocker: pool, capability, the installed workflow
     and its call closure, the job's call slot bindings and theirs (``calls``), the installed manifest's ``requires``,
-    resources, and ``mintime`` against the drain point.
+    an invalid stored ``gpu_share`` (``gpu_sharing``: ``invalid``), a ``gpu_share`` this manager cannot place
+    (``gpu_sharing``, see :func:`gpu_sharing_blocker`), resources, GPU
+    health that keeps a requirement fitting clean nodes from fitting now (``gpu_sharing``: ``unavailable`` or
+    ``quarantined``), and ``mintime`` against the drain point.
 
     :param manager: The manager.
     :param job: The job.
@@ -276,14 +288,101 @@ def assess(
     if unmet:
         return None, ("requirements", unmet[0])
     requirement = effective_requirement(
-        job, doc, manager.resources, manager.maximum_workers, whole_nodes=manager._inventory is not None
+        job,
+        doc,
+        manager.resources,
+        manager.maximum_workers,
+        whole_nodes=manager._inventory is not None,
+        keep_gpu_share=not manager._debugging,
     )
+    share = requirement.get("gpu_share", 0)
+    if "gpu_share" in requirement and (
+        # State.json resources are opaque: a stored share is checked here, before anything plans it.
+        type(share) is not int or not 1 <= share <= 100 or requirement.get("gpus") or requirement.get("nodes")
+    ):
+        report_gpu_sharing(manager, "invalid")
+        return None, ("gpu_sharing", "invalid")
+    if share and (reason := gpu_sharing_blocker(manager, requirement)) is not None:
+        report_gpu_sharing(manager, reason)
+        return None, ("gpu_sharing", reason)
     if (resource := unplaceable_resource(manager, requirement)) is not None:
         return None, ("resources", resource)
+    inventory = manager._inventory
+    if inventory is not None and (reason := health_blocker(inventory, requirement)) is not None:
+        report_gpu_sharing(manager, reason)
+        return None, ("gpu_sharing", reason)
     left = time_left(manager)
     if left is not None and requirement.get("mintime", 0) > left:
         return None, ("time", "drain_point" if left <= 0 else "mintime")
     return requirement, None
+
+
+def gpu_sharing_blocker(manager: "TaskManager", requirement: Mapping[str, int]) -> str | None:
+    """Return why this manager cannot place a ``gpu_share`` requirement, or ``None``.
+
+    The reasons are ``off`` (``manager.gpu_sharing`` is off, or no node of the manager shares its GPUs),
+    ``no_inventory``, ``confined`` (the effective ``manager.confine`` is ``bwrap``, as read this tick) and
+    ``too_large`` (the share with its ``procs`` and ``mem`` does not fit the sharing node even when it is idle).
+
+    :param manager: The manager.
+    :param requirement: The requirement, with a positive ``gpu_share``.
+    :return: The reason, or ``None``.
+    """
+
+    inventory = manager._inventory
+    if manager._gpu_sharing == "off":
+        return "off"
+    if inventory is None:
+        return "no_inventory"
+    if not any(free.shares_gpus for free in inventory.nodes):
+        return "off"
+    if manager._attempts_confined:
+        return "confined"
+    return None if fits(inventory, requirement) else "too_large"
+
+
+def health_blocker(inventory: Inventory, requirement: Mapping[str, int]) -> str | None:
+    """Return why GPU health keeps a requirement that fits clean nodes from fitting the inventory, or ``None``.
+
+    :param inventory: The inventory.
+    :param requirement: A requirement that fits its clean nodes.
+    :return: ``quarantined`` when the quarantined GPUs alone keep it from fitting, ``unavailable`` when the GPUs
+        unavailable for shares do too, or ``None``.
+    """
+
+    if not any(requirement.get(name, 0) > 0 for name in ("gpus", "nodes", "gpu_share")):
+        # Health only affects GPUs, held whole, as a share or with a whole node.
+        return None
+    unhealthy: tuple[GpuHealth, ...] = ("unavailable", "quarantined")
+    if not any(free.gpu_health for free in inventory.nodes) or fits(inventory, requirement, health=unhealthy):
+        return None
+    return "unavailable" if fits(inventory, requirement, health=unhealthy[1:]) else "quarantined"
+
+
+_SHARING_REASONS = {
+    "invalid": "the job's stored resources carry an invalid gpu_share",
+    "off": "GPU sharing is off (manager.gpu_sharing, or no node of this manager shares its GPUs)",
+    "no_inventory": "GPU sharing is unavailable without a node inventory",
+    "confined": "GPU sharing is unavailable to confined attempts (manager.confine=bwrap)",
+    "too_large": "a GPU share with its procs and mem must fit on the node that shares GPUs",
+    "unavailable": "GPUs this needs are unavailable for GPU shares",
+    "quarantined": "GPUs this needs are quarantined",
+}
+
+
+def report_gpu_sharing(manager: "TaskManager", reason: str) -> None:
+    """Report a ``gpu_sharing`` blocker reason, loudly once per reason.
+
+    :param manager: The manager.
+    :param reason: The reason.
+    """
+
+    manager._report_anomaly(
+        f"gpu_sharing:{reason}",
+        f"not starting jobs that need GPU sharing or healthy GPUs: {_SHARING_REASONS[reason]}",
+        manager._event("gpu_sharing_blocked", reason=reason),
+        level=logging.WARNING,
+    )
 
 
 def read_ready(manager: "TaskManager", ref: _kernel.JobRef) -> tuple[JobDefinition, StateDoc | None] | None:
@@ -399,17 +498,18 @@ def fits_now(manager: "TaskManager", requirement: Mapping[str, int]) -> bool:
 def fits_free(available: Mapping[str, int], inventory: Inventory | None, requirement: Mapping[str, int]) -> bool:
     """Return whether *requirement* fits the given free counts and node inventory.
 
+    The labels the inventory places are planned on it instead of counted; ``gpu_share`` is never counted (without an
+    inventory, it is an explicit placement's, checked against the inventory by
+    :func:`~httk.workflow._manager_binding.validate_placement`).
+
     :param available: The free counts.
     :param inventory: The free part of the nodes, or ``None`` without an inventory.
     :param requirement: The requirement.
     :return: Whether it fits.
     """
 
-    if any(
-        value > available.get(name, 0)
-        for name, value in consumable(requirement).items()
-        if inventory is None or name not in inventory.labels
-    ):
+    placed = {"gpu_share", *(() if inventory is None else inventory.labels)}
+    if any(value > available.get(name, 0) for name, value in consumable(requirement).items() if name not in placed):
         return False
     return inventory is None or can_assign(inventory, requirement)
 
@@ -435,6 +535,8 @@ def work_census(manager: "TaskManager") -> "WorkCensus":
     }
     blocked: dict[str, Counter[str]] = {}
     claimable = 0
+    # Read whether attempts are confined now, as a tick does first.
+    manager._confinement_blocked()
     for ref in _kernel.list_jobs(workspace, "ready", prefixes=prefixes):
         loaded = read_ready(manager, ref)
         if loaded is None:

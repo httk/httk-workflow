@@ -21,7 +21,7 @@ import socket
 import subprocess
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from .errors import FormatError
 from .models import validate_capacity, validate_label
@@ -143,6 +143,22 @@ def bind_cpus_setting(settings: Mapping[str, object]) -> bool:
     value = settings.get("manager.bind_cpus")
     # ``True == 1``, so the integer test covers both.
     return (isinstance(value, int) and value == 1) or (isinstance(value, str) and value.lower() in _TRUE)
+
+
+def gpu_sharing_setting(settings: Mapping[str, object]) -> Literal["off", "mps"]:
+    """Return the workspace setting ``manager.gpu_sharing``: how a manager places ``gpu_share`` requirements.
+
+    :param settings: Effective settings: workspace settings with the manager's pinned overrides applied.
+    :return: ``off`` (the default) or ``mps``.
+    :raises ValueError: If the value is neither.
+    """
+
+    value = settings.get("manager.gpu_sharing", "off")
+    if value == "off":
+        return "off"
+    if value == "mps":
+        return "mps"
+    raise ValueError(f"setting manager.gpu_sharing must be off or mps: {value!r}")
 
 
 def format_cpulist(cpus: Iterable[int]) -> str:

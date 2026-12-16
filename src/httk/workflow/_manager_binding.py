@@ -3,25 +3,35 @@
 An :class:`Inventory` tracks what is free on every node of the allocation; it is
 in-memory only, so a replacement manager re-derives it from its own probe.
 :func:`assign` reserves one attempt's ``procs``, ``gpus``, ``mem`` and ``nodes``
-and returns the :class:`Placement` the attempt is told about; :func:`release`
-returns it.
+(or its ``gpu_share`` of one GPU) and returns the :class:`Placement` the attempt
+is told about; :func:`release` returns it.
+
+GPU sharing: a node that shares GPUs (``shares_gpus``) places a ``gpu_share``
+requirement on one of its GPUs, with the attempt's ``procs`` and ``mem``. A GPU
+is used whole or shared, never both at once: it leaves the free ``gpu_ids`` when
+its first share lands and returns when its last share ends. Modes
+(``gpu_mode``), health (``gpu_health``) and MPS daemons (``daemons``) govern
+only placements made now: the static fit of :func:`fits` plans on a clean node.
 """
 
 import re
 import shlex
 from collections import Counter
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
-from typing import Any, Self
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal, Self
 
 from ._allocation import Allocation, Node, format_cpulist, parse_cpulist
 from ._scheduler import scheduler_for
+from .scheduling import GpuHealth, GpuMode
 
 #: The requirement labels an inventory places, checked in this order when
 #: reporting which one can never fit.
 INVENTORY_LABELS = ("nodes", "procs", "gpus", "mem")
 _PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _ARGUMENTS = "{launch_arguments}"
+#: The state of a GPU's MPS daemon; a GPU without one has none.
+type _DaemonState = Literal["starting", "running", "stopping"]
 
 
 @dataclass(frozen=True)
@@ -35,6 +45,7 @@ class NodeShare:
     :param gpu_ids: The device ids of those GPUs, when the node knows them.
     :param cpu_slots: The cpulists of those processor slots, when the node knows them.
     :param whole: Whether the attempt has the whole node to itself.
+    :param gpu_share: The percentage of the one GPU in *gpu_ids* given, sharing it (*gpus* is then 0); 0 for none.
     """
 
     host: str
@@ -44,6 +55,7 @@ class NodeShare:
     gpu_ids: tuple[str, ...] | None
     cpu_slots: tuple[str, ...] | None
     whole: bool
+    gpu_share: int = 0
 
 
 @dataclass(frozen=True)
@@ -60,7 +72,14 @@ class Placement:
 
 @dataclass
 class _Free:
-    """The unreserved part of one node and how many placements hold part of it."""
+    """The unreserved part of one node and how many placements hold part of it.
+
+    ``gpus``/``gpu_ids`` are the GPUs no placement holds. The GPU sharing members: whether the node shares its GPUs
+    and whether its scheduler steps choose GPUs themselves (``step_exclusive``: shares and whole-GPU placements,
+    or MPS daemons, are then never on the node at the same time), the live share sum per shared GPU, the modes and
+    health set per GPU, the state of each GPU's MPS daemon (``starting``, ``running`` or ``stopping``; absent for
+    none), and the count of held non-whole-node placements with GPUs.
+    """
 
     node: Node
     procs: int
@@ -70,6 +89,13 @@ class _Free:
     cpu_slots: list[str] | None
     holders: int = 0
     whole: bool = False
+    shares_gpus: bool = False
+    step_exclusive: bool = False
+    share_used: dict[str, int] = field(default_factory=dict[str, int])
+    gpu_mode: dict[str, GpuMode] = field(default_factory=dict[str, GpuMode])
+    gpu_health: dict[str, GpuHealth] = field(default_factory=dict[str, GpuHealth])
+    daemons: dict[str, _DaemonState] = field(default_factory=dict[str, _DaemonState])
+    whole_gpu_holders: int = 0
 
     @classmethod
     def of(cls, node: Node) -> Self:
@@ -87,22 +113,101 @@ class _Free:
         return self.holders == 0 and not self.whole
 
     def share(self, procs: int, gpus: int, mem: int | None, *, whole: bool = False) -> NodeShare:
-        """Return the share taking the first free slots and ids, without reserving it."""
+        """Return the share taking the first free slots and placeable ids, without reserving it."""
 
         slots = None if self.cpu_slots is None else tuple(self.cpu_slots[:procs])
-        ids = None if self.gpu_ids is None else tuple(self.gpu_ids[:gpus])
+        free_ids = self.gpu_ids if whole else self.whole_gpu_ids()
+        ids = None if free_ids is None else tuple(free_ids[:gpus])
         return NodeShare(self.node.host, procs, mem, gpus, ids, slots, whole)
+
+    def whole_refusal(self, gpu: str) -> str | None:
+        """Return why a free GPU cannot be placed whole now, or ``None``."""
+
+        if self.gpu_health.get(gpu) == "quarantined":
+            return "is quarantined"
+        if self.gpu_mode.get(gpu) == "shared":
+            return "is kept for shared use"
+        if gpu in self.daemons:
+            return "has an MPS daemon"
+        return None
+
+    def whole_gpu_ids(self) -> list[str] | None:
+        """Return the free GPU ids a non-whole-node placement may take now, ``None`` when the node does not know them."""
+
+        if self.gpu_ids is None:
+            return None
+        if self.step_exclusive and (self.share_used or self.daemons):
+            return []
+        if not (self.gpu_health or self.gpu_mode or self.daemons):
+            return self.gpu_ids
+        return [gpu for gpu in self.gpu_ids if self.whole_refusal(gpu) is None]
+
+    def whole_gpus(self) -> int:
+        """Return how many GPUs a non-whole-node placement may take now."""
+
+        ids = self.whole_gpu_ids()
+        return self.gpus if ids is None else len(ids)
+
+    def node_refusal(self) -> str | None:
+        """Return why the node, idle, cannot be placed whole now, or ``None``."""
+
+        if any(health == "quarantined" for health in self.gpu_health.values()):
+            return "has a quarantined GPU"
+        if self.daemons:
+            return "has an MPS daemon"
+        return None
+
+    def share_refusal(self, gpu: str, share: int) -> str | None:
+        """Return why a *share* percent of one of the node's GPUs cannot be placed now, or ``None``."""
+
+        health = self.gpu_health.get(gpu, "ok")
+        if health != "ok":
+            return f"is {health}"
+        if self.gpu_mode.get(gpu) == "whole":
+            return "is kept for whole use"
+        if (daemon := self.daemons.get(gpu, "running")) != "running":
+            return f"has its MPS daemon {daemon}"
+        if self.step_exclusive and self.whole_gpu_holders:
+            return "is on a node whose scheduler steps hold GPUs"
+        if gpu in self.share_used:
+            used = self.share_used[gpu]
+            return None if used + share <= 100 else f"is full ({used}% shared)"
+        return None if gpu in (self.gpu_ids or ()) else "is in whole use"
+
+    def share_gpu(self, share: int) -> str | None:
+        """Return the GPU a *share* goes on now, or ``None``: the shared one with the least room that fits, then an
+        idle one whose MPS daemon runs, then an idle one kept for shared use, then an idle one in allocation order."""
+
+        if not self.shares_gpus:
+            return None
+        placeable = [gpu for gpu in self.node.gpu_ids or () if self.share_refusal(gpu, share) is None]
+        active = [gpu for gpu in placeable if gpu in self.share_used]
+        if active:
+            return max(active, key=lambda gpu: self.share_used[gpu])
+        running = [gpu for gpu in placeable if gpu in self.daemons]
+        kept = [gpu for gpu in placeable if self.gpu_mode.get(gpu) == "shared"]
+        return next(iter(running or kept or placeable), None)
 
     def reserve(self, share: NodeShare) -> None:
         # By identity: the share names the slots and ids it takes.
         if self.cpu_slots is not None:
             for slot in share.cpu_slots or ():
                 self.cpu_slots.remove(slot)
-        if self.gpu_ids is not None:
-            for gpu in share.gpu_ids or ():
+        if share.gpu_share:
+            assert share.gpu_ids is not None and self.gpu_ids is not None
+            gpu = share.gpu_ids[0]
+            if gpu not in self.share_used:
                 self.gpu_ids.remove(gpu)
+                self.gpus -= 1
+            self.share_used[gpu] = self.share_used.get(gpu, 0) + share.gpu_share
+        else:
+            if self.gpu_ids is not None:
+                for gpu in share.gpu_ids or ():
+                    self.gpu_ids.remove(gpu)
+            self.gpus -= share.gpus
+            if share.gpus and not share.whole:
+                self.whole_gpu_holders += 1
         self.procs -= share.procs
-        self.gpus -= share.gpus
         if self.mem is not None and share.mem is not None:
             self.mem -= share.mem
         self.holders += 1
@@ -122,7 +227,14 @@ class Inventory:
     labels: frozenset[str]
 
     @classmethod
-    def from_allocation(cls, allocation: Allocation | None, capacity: Mapping[str, int]) -> Self | None:
+    def from_allocation(
+        cls,
+        allocation: Allocation | None,
+        capacity: Mapping[str, int],
+        *,
+        sharing_host: str | None = None,
+        step_exclusive: bool = False,
+    ) -> Self | None:
         """Build the empty inventory of an allocation, cut down to the manager's capacity.
 
         A capacity of a placed label that differs from the allocation's own sum
@@ -130,9 +242,12 @@ class Inventory:
         the excess from the last nodes backwards; a larger one cannot be placed,
         so there is no inventory. ``mem`` is placed only when every node knows
         it; otherwise it is left to the manager's counters, override or not.
+        The GPUs of the *sharing_host* node that survive those cuts are shared.
 
         :param allocation: The manager's allocation.
         :param capacity: The manager's validated capacity.
+        :param sharing_host: The host of the node that shares its GPUs, or ``None``.
+        :param step_exclusive: Whether the allocation's scheduler steps choose their GPUs themselves.
         :return: The inventory, or ``None`` without an allocation, without nodes,
             or when the capacity exceeds the nodes.
         """
@@ -172,12 +287,32 @@ class Inventory:
                     nodes[index] = replace(node, gpus=keep, gpu_ids=ids)
                 else:
                     nodes[index] = replace(node, mem=keep)
-        return cls([_Free.of(node) for node in nodes], labels)
+        frees = [_Free.of(node) for node in nodes]
+        for free in frees:
+            free.step_exclusive = step_exclusive
+            free.shares_gpus = free.node.host == sharing_host and bool(free.node.gpu_ids)
+        return cls(frees, labels)
 
-    def empty(self) -> Self:
-        """Return a copy of this inventory with nothing reserved."""
+    def empty(self, *, health: Collection[GpuHealth] = ()) -> Self:
+        """Return a clean copy of this inventory: nothing reserved, no GPU modes, health or MPS daemons (whether a
+        node shares its GPUs and whether it is step-exclusive are kept).
 
-        return type(self)([_Free.of(free.node) for free in self.nodes], self.labels)
+        :param health: The GPU health values that are kept.
+        :return: The copy.
+        """
+
+        return type(self)(
+            [
+                replace(
+                    _Free.of(free.node),
+                    shares_gpus=free.shares_gpus,
+                    step_exclusive=free.step_exclusive,
+                    gpu_health={gpu: value for gpu, value in free.gpu_health.items() if value in health},
+                )
+                for free in self.nodes
+            ],
+            self.labels,
+        )
 
     def free(self) -> dict[str, int]:
         """Return the free amount of every placed label; ``nodes`` counts idle nodes."""
@@ -291,9 +426,18 @@ def _plan(inventory: Inventory, requirement: Mapping[str, int]) -> list[tuple[_F
     procs, gpus, count = (requirement.get(name, 0) for name in ("procs", "gpus", "nodes"))
     mem = requirement.get("mem") if "mem" in inventory.labels else None
     candidates = [free for free in inventory.nodes if not free.whole]
+    if gpu_share := requirement.get("gpu_share", 0):
+        # One GPU of a sharing node, with all of the attempt's procs and mem on that node.
+        for free in candidates:
+            if free.procs < procs or (mem is not None and (free.mem or 0) < mem):
+                continue
+            if (gpu := free.share_gpu(gpu_share)) is not None:
+                slots = None if free.cpu_slots is None else tuple(free.cpu_slots[:procs])
+                return [(free, NodeShare(free.node.host, procs, mem, 0, (gpu,), slots, False, gpu_share))]
+        return None
     if count >= 1:
         idle = sorted(
-            (free for free in candidates if free.idle),
+            (free for free in candidates if free.idle and free.node_refusal() is None),
             key=lambda free: (free.node.procs, free.node.gpus, free.node.mem or 0),
         )
         for start in range(len(idle) - count + 1):
@@ -315,10 +459,12 @@ def _plan(inventory: Inventory, requirement: Mapping[str, int]) -> list[tuple[_F
             return None
         best = max(candidates, key=lambda free: free.procs)
         return [(best, best.share(0, 0, mem))]
+    # The GPUs each node may give a placement now (all its free ones unless sharing or modes keep some).
+    usable = [free.whole_gpus() for free in candidates]
     fitting = [
         free
-        for free in candidates
-        if free.procs >= procs and free.gpus >= gpus and (mem is None or (free.mem or 0) >= mem)
+        for free, free_gpus in zip(candidates, usable, strict=True)
+        if free.procs >= procs and free_gpus >= gpus and (mem is None or (free.mem or 0) >= mem)
     ]
     if fitting:
         best = min(fitting, key=lambda free: free.procs)
@@ -328,7 +474,7 @@ def _plan(inventory: Inventory, requirement: Mapping[str, int]) -> list[tuple[_F
         # should declare the procs that come with the memory.
         return None
     need = procs or gpus
-    limits = [free.procs if procs else free.gpus for free in candidates]
+    limits = [free.procs if procs else free_gpus for free, free_gpus in zip(candidates, usable, strict=True)]
     caps = [
         limit if not mem else min(limit, (free.mem or 0) * need // mem)
         for free, limit in zip(candidates, limits, strict=True)
@@ -337,11 +483,11 @@ def _plan(inventory: Inventory, requirement: Mapping[str, int]) -> list[tuple[_F
     taken_procs, taken_gpus = [0] * len(candidates), [0] * len(candidates)
     left = gpus if procs else 0
     if left:
-        gpu_nodes = [index for index in eligible if candidates[index].gpus]
-        for index in sorted(gpu_nodes, key=lambda index: (-candidates[index].gpus, -caps[index])):
+        gpu_nodes = [index for index in eligible if usable[index]]
+        for index in sorted(gpu_nodes, key=lambda index: (-usable[index], -caps[index])):
             if not left:
                 break
-            taken_gpus[index] = min(candidates[index].gpus, left)
+            taken_gpus[index] = min(usable[index], left)
             taken_procs[index] = 1
             left -= taken_gpus[index]
     filled = taken_procs if procs else taken_gpus
@@ -383,7 +529,9 @@ def assign(inventory: Inventory, requirement: Mapping[str, int]) -> Placement | 
     prefers few nodes without guaranteeing the fewest, and finds a placement
     whenever one exists under that rule. An attempt needing none of them gets
     no ``procs`` on the node with the most free ones. ``mem`` counts only when
-    the inventory places it.
+    the inventory places it. A ``gpu_share`` goes with all ``procs`` and ``mem``
+    on one GPU of a node that shares GPUs: the shared GPU with the least room
+    that holds it, else an idle one kept for shared use, else the first idle one.
 
     :param inventory: The inventory, changed only when the attempt is placed.
     :param requirement: The attempt's effective requirement; other labels are ignored.
@@ -395,8 +543,24 @@ def assign(inventory: Inventory, requirement: Mapping[str, int]) -> Placement | 
         return None
     for free, share in shares:
         free.reserve(share)
-    variable = next((free.node.gpu_variable for free, share in shares if share.gpus and free.node.gpu_variable), None)
-    return Placement(tuple(share for _, share in shares), variable)
+    return Placement(tuple(share for _, share in shares), gpu_variable(shares))
+
+
+def gpu_variable(shares: Sequence[tuple[_Free, NodeShare]]) -> str | None:
+    """Return the GPU visibility variable of planned shares: their first node's that gives GPUs or a GPU share.
+
+    :param shares: The planned node shares.
+    :return: The variable, or ``None``.
+    """
+
+    return next(
+        (
+            free.node.gpu_variable
+            for free, share in shares
+            if (share.gpus or share.gpu_share) and free.node.gpu_variable
+        ),
+        None,
+    )
 
 
 def validate_placement(inventory: Inventory, requirement: Mapping[str, int], placement: Placement) -> str | None:
@@ -408,8 +572,10 @@ def validate_placement(inventory: Inventory, requirement: Mapping[str, int], pla
     attempt's memory is not placed (the inventory places it only when every node knows its memory) or missing
     where it is, whole shares that are not the node's full ``procs``, ``gpus`` and ``mem`` or whose number is
     not the requirement's ``nodes``, GPUs on a node without processor slots when the requirement has ``procs``,
-    and totals that differ from the requirement (whole shares: that fall short of it). Resources that are taken
-    now are reported instead.
+    and totals that differ from the requirement (whole shares: that fall short of it). A ``gpu_share``
+    requirement takes exactly one non-whole share with that ``gpu_share``, no ``gpus`` and one GPU id the node
+    shares, on a node that shares GPUs; a share without that requirement raises too. Resources that are taken
+    now, and GPUs whose mode or health refuses the placement, are reported instead.
 
     :param inventory: The inventory.
     :param requirement: The attempt's effective requirement.
@@ -421,6 +587,7 @@ def validate_placement(inventory: Inventory, requirement: Mapping[str, int], pla
     by_host = {free.node.host: free for free in inventory.nodes}
     procs, gpus, count = (requirement.get(name, 0) for name in ("procs", "gpus", "nodes"))
     mem = requirement.get("mem") if "mem" in inventory.labels else None
+    gpu_share = requirement.get("gpu_share", 0)
     shares = placement.nodes
     hosts = [share.host for share in shares]
     if not shares:
@@ -429,6 +596,13 @@ def validate_placement(inventory: Inventory, requirement: Mapping[str, int], pla
         raise ValueError(f"a binding names a host more than once: {', '.join(hosts)}")
     if sum(share.whole for share in shares) != count or (count and len(shares) != count):
         raise ValueError(f"a requirement of nodes={count} takes exactly {count} whole node shares and no others")
+    if (gpu_share or any(share.gpu_share for share in shares)) and (
+        len(shares) != 1 or shares[0].whole or shares[0].gpus or shares[0].gpu_share != gpu_share
+    ):
+        raise ValueError(
+            f"a requirement of gpu_share={gpu_share} takes exactly one node share of gpu_share={gpu_share}, "
+            "not whole, with gpus=0"
+        )
     problems: list[str] = []
     for share in shares:
         free = by_host.get(share.host)
@@ -445,10 +619,17 @@ def validate_placement(inventory: Inventory, requirement: Mapping[str, int], pla
             raise ValueError(f"{host}: a whole share takes the node's full procs, gpus and mem")
         if procs and share.gpus and not share.procs:
             raise ValueError(f"{host}: GPUs go only on nodes that also get processor slots")
-        for label, ids, known, wanted, available in (
-            ("cpu_slots", share.cpu_slots, node.cpu_slots, share.procs, free.cpu_slots),
-            ("gpu_ids", share.gpu_ids, node.gpu_ids, share.gpus, free.gpu_ids),
-        ):
+        checks = [("cpu_slots", share.cpu_slots, node.cpu_slots, share.procs, free.cpu_slots)]
+        if gpu_share:
+            # One GPU the node shares, checked by its share use, never as a free whole GPU.
+            shared = share.gpu_ids
+            if shared is None or len(shared) != 1 or not free.shares_gpus or shared[0] not in (node.gpu_ids or ()):
+                raise ValueError(f"{host}: a GPU share takes one GPU id of a node that shares GPUs")
+            if (refusal := free.share_refusal(shared[0], gpu_share)) is not None:
+                problems.append(f"{host}: GPU {shared[0]} {refusal}")
+        else:
+            checks.append(("gpu_ids", share.gpu_ids, node.gpu_ids, share.gpus, free.gpu_ids))
+        for label, ids, known, wanted, available in checks:
             if (ids is None) != (known is None):
                 raise ValueError(f"{host}: {label} are given exactly when the node knows them")
             if ids is None or known is None or available is None:
@@ -457,8 +638,15 @@ def validate_placement(inventory: Inventory, requirement: Mapping[str, int], pla
                 raise ValueError(f"{host}: {label} must be {wanted} distinct ones of the node's")
             if taken := [item for item in ids if item not in available]:
                 problems.append(f"{host}: {label} {', '.join(taken)} are taken")
+            if label == "gpu_ids" and not share.whole:
+                refused = [(gpu, free.whole_refusal(gpu)) for gpu in ids if gpu in available]
+                problems += [f"{host}: GPU {gpu} {refusal}" for gpu, refusal in refused if refusal is not None]
+                if ids and free.step_exclusive and (free.share_used or free.daemons):
+                    problems.append(f"{host} holds GPU shares or MPS daemons, which its scheduler steps cannot see")
         if share.whole and not free.idle:
             problems.append(f"{host} is not idle")
+        elif share.whole and (refusal := free.node_refusal()) is not None:
+            problems.append(f"{host} {refusal}")
         elif not share.whole and (
             free.whole or share.procs > free.procs or share.gpus > free.gpus or (share.mem or 0) > (free.mem or 0)
         ):
@@ -545,10 +733,22 @@ def release(inventory: Inventory, placement: Placement) -> None:
         if share.whole:
             free.whole = False
         free.procs += share.procs
-        free.gpus += share.gpus
         if free.mem is not None and share.mem is not None:
             free.mem += share.mem
         free.cpu_slots = _restore(free.node.cpu_slots, free.cpu_slots, share.cpu_slots)
+        if share.gpu_share:
+            assert share.gpu_ids is not None
+            gpu = share.gpu_ids[0]
+            free.share_used[gpu] -= share.gpu_share
+            if free.share_used[gpu]:
+                continue
+            # Its last share ended (every share is at least 1%): the GPU is free again, whole or shared.
+            del free.share_used[gpu]
+            free.gpus += 1
+        else:
+            free.gpus += share.gpus
+            if share.gpus and not share.whole:
+                free.whole_gpu_holders -= 1
         free.gpu_ids = _restore(free.node.gpu_ids, free.gpu_ids, share.gpu_ids)
 
 
@@ -589,10 +789,11 @@ def can_assign(inventory: Inventory, requirement: Mapping[str, int]) -> bool:
     return _plan(inventory, requirement) is not None
 
 
-def fits(inventory: Inventory, requirement: Mapping[str, int]) -> bool:
-    """Return whether *requirement* fits the inventory once nothing else is running."""
+def fits(inventory: Inventory, requirement: Mapping[str, int], *, health: Collection[GpuHealth] = ()) -> bool:
+    """Return whether *requirement* fits the inventory once nothing else is running, on clean nodes (no GPU modes,
+    health or MPS daemons) but for the GPU *health* values kept."""
 
-    return _plan(inventory.empty(), requirement) is not None
+    return _plan(inventory.empty(health=health), requirement) is not None
 
 
 def nodefile_lines(placement: Placement) -> list[str]:
@@ -611,6 +812,8 @@ def describe(placement: Placement) -> list[dict[str, Any]]:
     nodes: list[dict[str, Any]] = []
     for share in placement.nodes:
         item: dict[str, Any] = {"host": share.host, "procs": share.procs, "gpus": share.gpus}
+        if share.gpu_share:
+            item["gpu_share"] = share.gpu_share
         if share.mem is not None:
             item["mem"] = share.mem
         if share.gpu_ids is not None:

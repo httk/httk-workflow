@@ -30,6 +30,8 @@ __all__ = [
     "Blocker",
     "ControlResult",
     "ControlStatus",
+    "GpuHealth",
+    "GpuMode",
     "LaunchOptions",
     "LaunchVeto",
     "LiveAttempt",
@@ -77,7 +79,16 @@ type RebindStatus = Literal["applied", "ended", "unsupported"]
 type StopCause = Literal["cancel", "timeout", "drain", "scheduling", "exiting"]
 #: Whether an attempt is still being started (its runner has not run) or runs.
 type AttemptPhase = Literal["starting", "running"]
-#: Why a ready job is not this manager's work: ``(kind, name)``, as in the manager's work census.
+#: How a GPU of a node that shares its GPUs may be placed: ``auto`` (whole or shared, the default), only ``whole``
+#: or only ``shared``; a whole node takes every GPU whatever its mode.
+type GpuMode = Literal["auto", "whole", "shared"]
+#: Whether a GPU takes placements: ``ok`` (the default), ``unavailable`` (no GPU shares until a retry) or
+#: ``quarantined`` (neither whole nor shared placements until resolved).
+type GpuHealth = Literal["ok", "unavailable", "quarantined"]
+#: Why a ready job is not this manager's work: ``(kind, name)``, as in the manager's work census; for example
+#: ``("gpu_sharing", reason)`` for a ``gpu_share`` the manager cannot place (``off``, ``no_inventory``,
+#: ``confined`` or ``too_large``), or for GPU health that keeps a requirement fitting idle nodes from fitting
+#: (``unavailable`` or ``quarantined``).
 type Blocker = tuple[str, str]
 
 _EMPTY: Mapping[str, str] = MappingProxyType({})
@@ -102,6 +113,8 @@ class NodeBinding:
     :param gpu_ids: The device ids of those GPUs, when the node knows them.
     :param cpu_slots: The Linux cpulists of those processor slots, when the node knows them.
     :param whole: Whether the attempt has the whole node to itself.
+    :param gpu_share: The percentage of the one GPU in *gpu_ids* that the attempt shares (*gpus* is then 0), as its
+        ``gpu_share`` requirement asks; 0 for none.
     """
 
     host: str
@@ -111,6 +124,7 @@ class NodeBinding:
     gpu_ids: tuple[str, ...] | None
     cpu_slots: tuple[str, ...] | None
     whole: bool
+    gpu_share: int = 0
 
 
 @dataclass(frozen=True)

@@ -177,8 +177,10 @@ def validate_resources(value: object, name: str = "resources") -> dict[str, int]
     Resource names are protocol labels and values are opaque non-negative
     integers, except the reserved time labels ``maxtime``, ``mintime`` and
     ``warntime``, which are seconds: ``maxtime`` is at least 1 and ``mintime``
-    is at most ``maxtime`` when one mapping holds both.  The protocol assigns no units or
-    meanings to other names.
+    is at most ``maxtime`` when one mapping holds both; and the reserved label
+    ``gpu_share``, the percentage of one GPU from 0 (none) to 100, which a
+    positive value makes exclusive of a positive ``gpus`` or ``nodes``.  The
+    protocol assigns no units or meanings to other names.
 
     :param value: The resource mapping to validate.
     :param name: The field name used in validation errors.
@@ -199,6 +201,11 @@ def validate_resources(value: object, name: str = "resources") -> dict[str, int]
         raise FormatError(f"{name}.maxtime must be at least 1 second")
     if "maxtime" in result and result.get("mintime", 0) > result["maxtime"]:
         raise FormatError(f"{name}.mintime must not exceed {name}.maxtime")
+    share = result.get("gpu_share", 0)
+    if share > 100:
+        raise FormatError(f"{name}.gpu_share must be a percentage from 0 to 100")
+    if share and (result.get("gpus", 0) or result.get("nodes", 0)):
+        raise FormatError(f"{name}: gpu_share is a share of one GPU; it excludes gpus and nodes")
     return result
 
 
@@ -234,9 +241,11 @@ def validate_capacity(value: object, name: str) -> dict[str, int]:
     :param value: The capacity mapping to validate.
     :param name: The field name used in validation errors.
     :return: The validated capacity mapping.
-    :raises httk.workflow.errors.FormatError: If the mapping is invalid or names a time label.
+    :raises httk.workflow.errors.FormatError: If the mapping is invalid or names a time label or ``gpu_share``.
     """
 
+    if isinstance(value, Mapping) and "gpu_share" in value:
+        raise FormatError(f"{name}.gpu_share is a job requirement, not a manager capacity")
     result = validate_resources(value, name)
     reserved = sorted(TIME_RESOURCES & result.keys())
     if reserved:

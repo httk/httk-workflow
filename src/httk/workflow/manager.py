@@ -38,6 +38,7 @@ from . import (
     _kernel,
     _manager_launches,
     _manager_scheduling,
+    _mps,
     _requests,
     _store,
     gc,
@@ -51,6 +52,7 @@ from ._allocation import (
     RecordedAllocation,
     bind_cpus_setting,
     format_cpulist,
+    gpu_sharing_setting,
     parse_cpulist,
 )
 from ._attempt_env import attempt_context, runner_environment
@@ -91,6 +93,7 @@ from ._manager_commit import (
 )
 from ._manager_launches import AttemptLaunches, LaunchContext
 from ._sandbox import BWRAP_USERNS_BLOCK, PreparedSandbox
+from ._scheduler import scheduler_for
 from ._scheduling_config import resolve_scheduling
 from ._scheduling_interface import ManagerSchedulingInterface, Steering, _marker, confined_environment_problem
 from ._state import StateDoc, salvage_state
@@ -138,6 +141,20 @@ _PROBES_PER_TICK = 3
 _GIVE_BACK_AFTER = 5
 #: How much of the end of ``logs/runlog.jsonl`` a commit replay reads for the lines already written.
 _RUNLOG_TAIL_BYTES = 1 << 16
+#: The ``gpu_sharing`` blocker reasons that are GPU health, which blocks any job using GPUs, not only shares.
+_HEALTH_REASONS = frozenset({"unavailable", "quarantined"})
+#: The remedy for each ``gpu_sharing`` blocker reason, in advice order.
+_SHARING_REMEDIES = {
+    "invalid": "fix the jobs whose stored resources carry an invalid gpu_share",
+    "off": "serve gpu_share jobs with an unconfined manager.gpu_sharing=mps manager on a node with "
+    "nvidia-cuda-mps-control",
+    "no_inventory": "run the manager inside an allocation with GPU ids and manager.gpu_sharing=mps",
+    "confined": "serve gpu_share jobs with a manager whose attempts are not confined (manager.confine=none)",
+    "too_large": "give gpu_share jobs procs and mem that fit on the node that shares GPUs",
+    "unavailable": "restore the health of the GPUs the jobs need",
+    "quarantined": "restore the health of the GPUs the jobs need",
+}
+
 _ENROLLED_MESSAGE = (
     "this workspace has the exchange extension enabled (WORKSPACE/exchange is written by clients), so every "
     "manager on it must confine its attempts: set manager.confine=bwrap as a workspace setting or pin it with "
@@ -187,7 +204,11 @@ class WorkCensus:
     requirement it lacks — ``pool``, ``capability``, ``calls`` (the workflow or
     a workflow it calls is not installed or not built here), ``requirements``
     (an unmet ``requires`` of the installed workflow, checked in this manager's
-    environment), ``resources``, ``time`` (a ``mintime`` beyond the time left
+    environment), ``gpu_sharing`` (a ``gpu_share`` this manager cannot place:
+    ``off``, ``no_inventory``, ``confined`` or ``too_large``; or GPU health that
+    keeps a requirement fitting idle nodes from fitting: ``unavailable`` or
+    ``quarantined``),
+    ``resources``, ``time`` (a ``mintime`` beyond the time left
     before this manager's drain start, or ``drain_point`` once it has passed),
     ``confinement``, or ``scheduling`` (the scheduling algorithm withholds them,
     by the reason it declared, while nothing runs) — mapping each requirement to
@@ -237,9 +258,11 @@ class WorkCensus:
 
     def _blocked_groups(self) -> list[str]:
         groups: list[str] = []
-        for kind in ("pool", "capability", "requirements", "calls", "resources", "time", "confinement", "scheduling"):
+        kinds = ("pool", "capability", "requirements", "calls", "gpu_sharing", "resources", "time", "confinement")
+        for kind in (*kinds, "scheduling"):
             for name, count in sorted(self.ready_blocked.get(kind, {}).items()):
                 label = {
+                    "gpu_sharing": f"GPU {'health' if name in _HEALTH_REASONS else 'sharing'} {name}",
                     "resources": f"resource={name}",
                     "requirements": f"requires {name}",
                     "calls": name,
@@ -300,11 +323,12 @@ class WorkCensus:
         resources = sorted(self.ready_blocked.get("resources", {}))
         requirements = sorted(self.ready_blocked.get("requirements", {}))
         calls = sorted(self.ready_blocked.get("calls", {}))
+        sharing = sorted(self.ready_blocked.get("gpu_sharing", {}))
         time_advice = self.time_advice()
         timed = time_advice is not None
-        if not (pools or capabilities or resources or requirements or calls):
+        if not (pools or capabilities or resources or requirements or calls or sharing):
             return time_advice
-        if resources and not (pools or capabilities or requirements or calls or timed):
+        if resources and not (pools or capabilities or requirements or calls or sharing or timed):
             count = sum(self.ready_blocked["resources"].values())
             names = ", ".join(f"`{name}`" for name in resources)
             resource_flags = " ".join(f"--worker-resource {name} COUNT" for name in resources)
@@ -334,6 +358,12 @@ class WorkCensus:
         if calls:
             lacks.append("the workflow(s) " + "; ".join(calls))
             remedies.append("install or build the workflows in the workspace as each problem says")
+        health = [name for name in sharing if name in _HEALTH_REASONS]
+        if shares := [name for name in sharing if name not in _HEALTH_REASONS]:
+            lacks.append("GPU sharing (" + ", ".join(shares) + ")")
+        if health:
+            lacks.append("GPU health (" + ", ".join(health) + ")")
+        remedies += [text for name, text in _SHARING_REMEDIES.items() if name in sharing]
         remedy = "; ".join(remedies) if remedies else "start a manager that serves them"
         advice = (
             f"{self.ready_blocked_total - sum(self.ready_blocked.get('time', {}).values())} job(s) cannot be "
@@ -566,8 +596,8 @@ class TaskManager:
         built-in or registered algorithm name; or ``None`` for the effective setting ``manager.scheduling``
         (default ``greedy``). A named algorithm takes its options from the effective settings
         ``manager.scheduling.<name>.<option>``. Its ``attach`` runs once the owner is registered.
-    :raises ValueError: If a manager limit, a pinned setting, the effective confinement settings or the scheduling
-        algorithm are invalid.
+    :raises ValueError: If a manager limit, a pinned setting, the effective confinement settings, the scheduling
+        algorithm or the effective ``manager.gpu_sharing`` are invalid.
     :raises httk.workflow.errors.ConfinementUnavailableError: If the effective ``manager.confine`` is ``bwrap``
         and Bubblewrap cannot build the attempt sandbox here, or the workspace has the exchange extension and
         attempts are not confined.
@@ -631,17 +661,22 @@ class TaskManager:
         #: Pinned settings that win over the workspace settings for this manager's lifetime.
         self.setting_overrides: dict[str, str] = overrides
         # Resolved once, before the owner registers: an unknown algorithm refuses the start without a trace.
-        resolved = resolve_scheduling(scheduling, self._effective_settings())
+        settings = self._effective_settings()
+        resolved = resolve_scheduling(scheduling, settings)
         #: The scheduling algorithm's name and options, frozen for this manager's lifetime.
         self.scheduling_name: str = resolved[0]
         self.scheduling_options: Mapping[str, str] = resolved[1]
         self._scheduling = resolved[2]
         if (serving := _SERVING.get(id(self._scheduling))) is not None and serving._scheduling is self._scheduling:
             raise ValueError(f"the scheduling algorithm instance {self._scheduling!r} already serves a manager")
+        # Read once, like the algorithm: how this manager places gpu_share requirements.
+        self._gpu_sharing = gpu_sharing_setting(settings)
         # The functional Bubblewrap probe per probed sandbox, and the confinement settings last validated.
         self._bwrap_probes: dict[tuple[Path, bool, tuple[str, ...]], tuple[bool | str, float]] = {}
         self._confine_checked: tuple[tuple[tuple[str, str], ...], _confine.ConfineSettings | str] | None = None
-        self._confinement(self._effective_settings(), at_start=True)
+        # Whether attempts started now are confined, as the last confinement check read it (GPU shares never are).
+        self._attempts_confined = False
+        self._confinement(settings, at_start=True)
         self.uid = os.getuid()
         self.hostname = socket.gethostname()
         self.pools = frozenset(pools)
@@ -651,7 +686,20 @@ class TaskManager:
         self.end_time = end_time
         self.allocation = allocation
         # Per-node free capacity when the allocation lists its nodes; the placed labels are then scheduled by it.
-        self._inventory = Inventory.from_allocation(allocation, validated_resources)
+        # The node of this manager's host that shares its GPUs, and the full UUID of each of its GPU ids.
+        found = None
+        if self._gpu_sharing == "mps" and allocation is not None:
+            found = _mps.local_sharing(allocation.nodes, self.hostname)
+        self._sharing_host: str | None = None if found is None else found[0]
+        self._gpu_uuids: dict[str, str] = {} if found is None else found[1]
+        self._inventory = Inventory.from_allocation(
+            allocation,
+            validated_resources,
+            sharing_host=self._sharing_host,
+            step_exclusive=allocation is not None and scheduler_for(allocation.kind) is not None,
+        )
+        # Set by job debug, which runs a gpu_share job as if it asked for none.
+        self._debugging = False
         if self._inventory is None and allocation is not None and allocation.nodes:
             _LOGGER.warning(
                 "the manager capacity exceeds the allocation's nodes; scheduling by counts only, without placement"
@@ -1950,10 +1998,11 @@ class TaskManager:
         Returns whether the claim was won (and so the job changed).
         """
 
-        return self._claim_and_start(ref) != "lost"
+        return self._claim_and_start(ref)[0] != "lost"
 
-    def _claim_and_start(self, ref: _kernel.JobRef, steering: Steering | None = None) -> StartStatus:
-        """Claim one ready job, reconcile it and launch its attempt while it is still eligible, saying how it ended.
+    def _claim_and_start(self, ref: _kernel.JobRef, steering: Steering | None = None) -> tuple[StartStatus, str | None]:
+        """Claim one ready job, reconcile it and launch its attempt while it is still eligible, saying how it ended
+        (and why, when there is a detail).
 
         With *steering* (an explicit binding or launch options, decided for the requirement and ``job.json`` digest
         it expects), an owned job whose effective requirement or digest differs is released untouched (``stale``).
@@ -1964,11 +2013,11 @@ class TaskManager:
         try:
             owned = _kernel.claim(self.workspace, self.owner, ref)
             if owned is None:
-                return "lost"
+                return "lost", None
             owned.append_log("claimed", **{"from": ref.state, "to": _kernel.OWNED})
             reconciled = self._reconcile_guarded(owned)
             if reconciled is None:
-                return "consumed"
+                return "consumed", None
             job, doc = reconciled
             requirement, blocker = _manager_scheduling.assess(self, job, doc)
             status: StartStatus | None = (
@@ -1989,7 +2038,7 @@ class TaskManager:
             if status is not None:
                 _LOGGER.debug("returning %s: no longer eligible here (%s)", owned.job_key, blocker or status)
                 self._release(owned, doc, Release(owned.from_state, owned.from_priority))
-                return status
+                return status, None
             assert requirement is not None
             return self._launch(owned, job, doc, requirement, steering)
         except _kernel.OwnerLost:
@@ -2001,7 +2050,7 @@ class TaskManager:
             self._report_anomaly(
                 f"claim:{ref.job_key}", f"cannot claim or launch {ref.job_key}: {exc}", {"event": "claim_error"}
             )
-        return "consumed"
+        return "consumed", None
 
     def _claim_and_reprioritize(
         self, ref: _kernel.JobRef, priority: int
@@ -2036,8 +2085,8 @@ class TaskManager:
         doc: StateDoc,
         requirement: Mapping[str, int],
         steering: Steering | None = None,
-    ) -> StartStatus:
-        """Launch the job's next attempt, or return the job when a host condition holds it back.
+    ) -> tuple[StartStatus, str | None]:
+        """Launch the job's next attempt, or return the job when a host condition holds it back (with a detail).
 
         Steering that no longer applies (its placement no longer matches the requirement, or confinement now
         drops its environment) returns the job untouched (``stale``); an explicit placement whose resources are
@@ -2051,7 +2100,12 @@ class TaskManager:
         except _ConfinementBlocked as exc:
             self._report_confinement_blocked(str(exc))
             self._release(owned, doc, Release(owned.from_state, owned.from_priority))
-            return "held"
+            return "held", None
+        if requirement.get("gpu_share", 0) and checked.settings is not None:
+            # Confinement was turned on since the tick read it: GPU shares are never confined.
+            _manager_scheduling.report_gpu_sharing(self, "confined")
+            self._release(owned, doc, Release(owned.from_state, owned.from_priority))
+            return "held", "GPU shares are not offered under manager.confine=bwrap"
         explicit = None if steering is None else steering.placement
         status: StartStatus | None = None
         if (
@@ -2070,7 +2124,7 @@ class TaskManager:
                 status = "stale"
         if status is not None:
             self._release(owned, doc, Release(owned.from_state, owned.from_priority))
-            return status
+            return status, None
         placement = None
         if self._inventory is not None:
             if explicit is not None:
@@ -2080,7 +2134,16 @@ class TaskManager:
                 placement = assign(self._inventory, requirement)
             if placement is None:
                 self._release(owned, doc, Release(owned.from_state, owned.from_priority))
-                return "no_room"
+                return "no_room", None
+        elif requirement.get("gpu_share", 0):
+            # Defensive: assess never admits a share without an inventory.
+            _LOGGER.warning(
+                "not starting %s: a GPU share without a placement",
+                owned.job_key,
+                extra=self._event("gpu_share_unplaced", owned),
+            )
+            self._release(owned, doc, Release(owned.from_state, owned.from_priority))
+            return "held", "GPU share without a placement"
             if (
                 steering is not None
                 and steering.cpus is not None
@@ -2090,9 +2153,9 @@ class TaskManager:
                 # The cpus option was checked against the placement planned before the claim; this one has slots.
                 self._release_placement(placement)
                 self._release(owned, doc, Release(owned.from_state, owned.from_priority))
-                return "stale"
+                return "stale", None
         try:
-            return self._start_attempt(owned, job, doc, requirement, settings, checked, placement, steering)
+            return self._start_attempt(owned, job, doc, requirement, settings, checked, placement, steering), None
         finally:
             # From before its gate opens an attempt's record owns the placement, released when it is reaped.
             if all(local.placement is not placement for local in self._running.values()):
@@ -2825,8 +2888,8 @@ class TaskManager:
             share, node = local
             if share.gpus and share.gpu_ids and placement.gpu_variable:
                 environment[placement.gpu_variable] = ",".join(share.gpu_ids)
-            elif not share.gpus and node.gpu_ids and node.gpu_variable in GPU_HIDING_VARIABLES:
-                # An attempt given no GPUs must not see those given to others.
+            elif not share.gpus and not share.gpu_share and node.gpu_ids and node.gpu_variable in GPU_HIDING_VARIABLES:
+                # An attempt given no GPUs must not see those given to others; a GPU share is not hidden from its GPU.
                 environment[node.gpu_variable] = ""
             if share.cpu_slots and (explicit or bind_cpus_setting(settings)):
                 pin = set[int]().union(*(parse_cpulist(slot) for slot in share.cpu_slots))
@@ -3101,6 +3164,7 @@ class TaskManager:
             if at_start:
                 raise
             raise _ConfinementBlocked(f"invalid confinement setting: {exc}") from exc
+        self._attempts_confined = mode == "bwrap"
         if mode == "none":
             if EXCHANGE_EXTENSION in self.workspace.extensions:
                 if at_start:
