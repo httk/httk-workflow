@@ -157,7 +157,7 @@ copied into the bundle. The settings fall into four groups:
   command;
 - the manager's pinned settings `manager.confine`, `manager.launch_template`,
   `manager.launch_mpi`, `manager.confine.block_mpi_spawn`, `manager.bind_cpus`,
-  `confine.*`, `manager.scheduling` and `manager.scheduling.*`, which the
+  `manager.gpu_sharing`, `confine.*`, `manager.scheduling` and `manager.scheduling.*`, which the
   manager itself reads (see [confinement](launchers.md#confinement) and
   [scheduling algorithms](taskmanager.md#scheduling-algorithms));
 - `environment.prelude`, shell setup such as module loads.
@@ -336,7 +336,7 @@ stdout:
 | `nodes[].gpu_ids` | no | One non-empty device id per GPU, `gpus` entries |
 | `nodes[].gpu_variable` | with `gpu_ids` | The environment variable the ids belong in, such as `CUDA_VISIBLE_DEVICES` |
 | `nodes[].local` | no | Whether this is the manager's host, default `false`; at most one node may set it to `true` |
-| `resources` | no | Extra non-negative integer capacities; not `procs`, `mem`, `gpus`, `nodes`, `maxtime`, `mintime` or `warntime` |
+| `resources` | no | Extra non-negative integer capacities; not `procs`, `mem`, `gpus`, `nodes`, `maxtime`, `mintime`, `warntime` or `gpu_share` |
 
 CPU sets of different slots on one node must be disjoint, and GPU IDs on that
 node must be unique. The same CPU numbers or GPU IDs may occur on different

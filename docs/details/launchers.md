@@ -78,6 +78,7 @@ $ httk run --count 4 --workspace default
 | `manager.launch_mpi` | Slurm MPI plugin appended as `--mpi=<name>` to the built-in Slurm launch step (for example `pmi2` for Intel MPI); ignored when `manager.launch_template` is set. |
 | `manager.confine.block_mpi_spawn` | Under `manager.confine=bwrap`: `on` (default) relays confined ranks' Slurm PMI-1 and refuses `MPI_Comm_spawn`, `auto` does so only when Slurm sets `PMI_FD`, `off` passes Slurm's PMI through; see [PMI-2 launches](workspace_daemon.md#pmi-2-launches-intel-mpi). |
 | `manager.bind_cpus` | `true`, `1` or `yes` pins locally executed attempts to the CPUs of their processor slots; off by default. |
+| `manager.gpu_sharing` | `off` (default) or `mps`: run `gpu_share` jobs on slices of the manager's own GPUs through NVIDIA MPS; read once at manager start. See [sharing GPUs](taskmanager.md#sharing-gpus-nvidia-mps). |
 | `manager.scheduling` | The managers' scheduling algorithm: `greedy` (default), `aging`, or an installed one; see [scheduling algorithms](taskmanager.md#scheduling-algorithms). |
 | `manager.scheduling.<name>.<option>` | An option of scheduling algorithm `<name>`, such as `manager.scheduling.aging.interval`; an option the algorithm does not declare refuses its managers' start. |
 | `manager.confine`, `confine.*` | Attempt confinement; see [Confinement](#confinement). |
@@ -253,7 +254,7 @@ reason until it is available again.
 
 A `slurm` launcher pins its own values of `manager.confine`,
 `manager.launch_template`, `manager.launch_mpi`, `manager.confine.block_mpi_spawn`, `manager.bind_cpus`,
-`manager.scheduling`, every `manager.scheduling.*` option and every `confine.*` key on each manager it starts: they are passed as `--setting KEY=VALUE`, appended after any
+`manager.gpu_sharing`, `manager.scheduling`, every `manager.scheduling.*` option and every `confine.*` key on each manager it starts: they are passed as `--setting KEY=VALUE`, appended after any
 `--setting` given on the command line, and the last occurrence of a key wins.
 Pinned values override the workspace setting of the same key and stay fixed
 for the manager's lifetime. Every other workspace setting, and any of these

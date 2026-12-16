@@ -1482,7 +1482,7 @@ It follows the binding: a local workspace uses its `manager.launch` setting
 same command on its owner. It also takes `--setting KEY=VALUE` (repeatable, not
 shown in `--help`), which pins `manager.confine`, `manager.launch_template`,
 `manager.launch_mpi`, `manager.confine.block_mpi_spawn`, `manager.bind_cpus`,
-`manager.scheduling`, a `manager.scheduling.*` option or a `confine.*` key on
+`manager.gpu_sharing`, `manager.scheduling`, a `manager.scheduling.*` option or a `confine.*` key on
 the managers for their lifetime; any other key is refused.
 
 `--scheduling NAME` selects the managers' scheduling algorithm (`greedy`, the
@@ -1524,7 +1524,8 @@ Without `--keep-running`, such a manager does not exit as idle within `--idle-gr
 seconds of starting (default 120), nor while it can still adopt an inbox entry
 or return a finished exchange tree of its pools. The grace also holds any
 manager whose ready jobs wait for unavailable confinement; still blocked after
-it, the manager exits with status 2. See {doc}`taskmanager`.
+it, the manager exits with status 2. So does a manager that ends with ready
+jobs waiting for GPU health ([sharing GPUs](taskmanager.md#sharing-gpus-nvidia-mps)). See {doc}`taskmanager`.
 
 ### `precheck`: readiness before an attempt
 

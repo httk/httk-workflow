@@ -34,7 +34,8 @@ quick, and give system commands timeouts. Mutating actions
 {py:meth}`~httk.workflow.scheduling.SchedulingInterface.set_priority`,
 {py:meth}`~httk.workflow.scheduling.SchedulingInterface.suspend`,
 {py:meth}`~httk.workflow.scheduling.SchedulingInterface.resume`,
-{py:meth}`~httk.workflow.scheduling.SchedulingInterface.hold`) are legal only
+{py:meth}`~httk.workflow.scheduling.SchedulingInterface.hold`,
+{py:meth}`~httk.workflow.scheduling.SchedulingInterface.set_gpu_mode`) are legal only
 inside `schedule` and never inside an attempt hook, even one that runs during
 a pass; listing the window
 ({py:meth}`~httk.workflow.scheduling.SchedulingInterface.ready_jobs`,
@@ -62,7 +63,8 @@ The queries:
   {py:meth}`~httk.workflow.scheduling.SchedulingInterface.suspended_count` and
   {py:meth}`~httk.workflow.scheduling.SchedulingInterface.nodes` (one
   {py:class}`~httk.workflow.scheduling.NodeView` per inventory node, with free
-  processor slots, GPU ids and CPU slots; empty without an inventory).
+  processor slots, GPU ids and CPU slots, and its GPUs as described in
+  [GPU sharing](#gpu-sharing); empty without an inventory).
 - `ready_jobs()`: the eligible jobs of the manager's current discovery window
   (at most `discovery_budget` jobs, resumed from a cursor next pass), as
   {py:class}`~httk.workflow.scheduling.ReadyJob` views in `(priority,
@@ -250,7 +252,7 @@ statuses:
 | `stale` | with an explicit binding or options only: the job's requirement or `job.json` digest changed, or they no longer validate; released untouched |
 | `ineligible` | a blocker appeared once owned; released |
 | `no_room` | no worker slot or resources, checked before the claim and again after reconciliation; released or never claimed |
-| `held` | confinement is unavailable; released |
+| `held` | confinement is unavailable, or a GPU share waits for its MPS daemon ([GPU sharing](#gpu-sharing)); released |
 | `budget_exhausted` | failed by the job's retry budget |
 | `launch_failed` | the launch failed and was committed as such (which may retry the job) |
 | `vetoed` | `attempt_starting` raised: back in `ready`, no attempt charged, and its next launch reuses the attempt id |
@@ -390,6 +392,140 @@ values.
 starting (steer it through `start` instead), one with a rendered
 parallel-launch prefix or confined launches, and one not solely on this host.
 
+## GPU sharing
+
+A manager with `manager.gpu_sharing=mps` places `gpu_share` jobs on the GPUs of
+its own node (see [Sharing GPUs](taskmanager.md#sharing-gpus-nvidia-mps) for
+the feature and its placement rules). An algorithm sees every GPU and can keep
+GPUs for one kind of use.
+
+### The GPUs of a node
+
+`NodeView.shares_gpus` says whether the node places GPU shares, and
+`NodeView.gpu_devices` lists its GPUs in allocation order, held or not, as
+{py:class}`~httk.workflow.scheduling.GpuView`s (empty when the node does not
+know its GPU ids):
+
+| Field | Meaning |
+| --- | --- |
+| `gpu_id` | the device id, as in `free_gpu_ids` and bindings |
+| `uuid` | the full UUID on the node that shares its GPUs, else `None` |
+| `use` | `idle` (held by no placement), `whole` (held by a whole-GPU or whole-node placement) or `shared` (holding GPU shares) |
+| `share_used` | the sum of the shares it holds, in percent (0 unless `shared`) |
+| `mode` | `auto`, `whole` or `shared`, set by the algorithm (below) |
+| `health` | `ok`, `unavailable` (no shares until a retry) or `quarantined` (no placements until resolved) |
+| `daemon` | the state of its MPS control daemon (`starting`, `running`, `stopping`), or `None` |
+
+`free_gpu_ids` keeps its meaning, the GPUs held by no placement: a GPU leaves
+it with its first share and returns after its last. A free GPU can still refuse
+a whole-GPU placement, because it is kept `shared`, has an MPS daemon or is
+quarantined; its `GpuView` says which. On a node with `NodeView.step_exclusive`
+(in a scheduler allocation, where launch steps choose their own GPUs), a
+whole-GPU placement also waits for every MPS daemon on the node to end. Every
+`nodes()` call reads the current state.
+
+### GPU modes
+
+{py:meth}`~httk.workflow.scheduling.SchedulingInterface.set_gpu_mode` sets how
+one GPU may be placed: `whole` (no GPU shares), `shared` (only GPU shares, on
+a node that shares its GPUs) or `auto` (both, the default). It is a mutating
+action and returns a
+{py:class}`~httk.workflow.scheduling.GpuModeResult` whose `status` is `changed`
+or `unchanged`; an unknown host or GPU id, an unknown mode, `shared` on a
+node that does not share its GPUs, or a manager without a node inventory raises
+`ValueError`. Modes cannot be set in `attach`: set them in every pass, where a
+call that changes nothing returns `unchanged` and costs nothing (only changes
+are logged). `greedy` and `aging` never set modes.
+
+A mode governs future placements only:
+
+- Nothing running is moved or stopped: shares on a GPU set to `whole`, or a
+  whole-GPU attempt on a GPU set to `shared`, run to their end. Once a `whole`
+  GPU holds no share, its MPS daemon stops at the end of the tick, even while
+  shares wait.
+- `fits`, `admissible` and `default_binding` answer with the new mode at once.
+  Views taken before the change predate it; call `nodes()` again. `fits` and
+  `default_binding` with `released=` keep modes and health and assume no MPS
+  daemons, so under
+  `auto` they are optimistic about a daemon's idle stop: to free a GPU for a
+  whole-GPU job by stopping its shares, set it `whole` in the same pass.
+- Static eligibility ignores modes: a job that only modes keep from fitting
+  stays in `ready_jobs()`, `refresh` returns it as ready, and the census counts
+  it as claimable. GPU health is planned with the modes kept: a job whose only
+  GPUs left by the modes are unhealthy is blocked (below).
+- Set modes before `ready_jobs()` or `blocked_jobs()`: the window is assessed
+  (GPU health included) with the modes at listing time.
+- An algorithm that reserves capacity for a waiting job, as `aging` does, must
+  not protect a job its own modes exclude: it stays eligible but never fits,
+  and everything else waits behind it.
+- Explain a wait the modes cause with a [hold](#holding), but only while the
+  node has no MPS daemon (`daemon` is `None` for every GPU) and every GPU's
+  `health` is `ok`. Otherwise a job may be waiting for a daemon to start or
+  stop, or for GPU health, and a hold declared while nothing runs would let
+  `httk run` end idle with runnable work. The cost is that an idle exit can
+  wait for a daemon's idle stop, up to about 60 seconds.
+- A whole-node placement takes every GPU of an idle node whatever its modes.
+  Among idle GPUs, a share prefers one whose daemon runs, then one kept
+  `shared`.
+
+This algorithm keeps the first GPU of the sharing node for shares and the
+others for whole-GPU jobs, and otherwise schedules like `greedy`:
+
+```python
+# src/site_scheduling/split_gpus.py
+from typing import ClassVar
+
+from httk.workflow.scheduling import SchedulingInterface
+from httk.workflow.scheduling_algorithms import GreedyScheduling
+
+
+class SplitGpusScheduling(GreedyScheduling):
+    """Keep the first GPU of the sharing node for GPU shares and the others whole, then schedule like greedy."""
+
+    name: ClassVar[str] = "split_gpus"
+
+    def schedule(self, interface: SchedulingInterface) -> None:
+        """Pin the GPU modes, then start the fitting jobs.
+
+        :param interface: The manager's interface.
+        """
+
+        # Before the window is listed, which assesses it with the modes of that moment.
+        sharing = [node for node in interface.nodes() if node.shares_gpus]
+        for node in sharing:
+            for index, gpu in enumerate(node.gpu_devices):
+                interface.set_gpu_mode(node.host, gpu.gpu_id, "shared" if index == 0 else "whole")
+        super().schedule(interface)
+        # Jobs the modes keep waiting stay ready: name the wait, but only when no daemon or GPU health explains it.
+        gpus = [gpu for node in interface.nodes() if node.shares_gpus for gpu in node.gpu_devices]
+        if sharing and all(gpu.daemon is None and gpu.health == "ok" for gpu in gpus):
+            interface.hold("the first GPU is kept for GPU shares")
+```
+
+### Starting GPU shares
+
+An explicit `binding=` for a `gpu_share` job is one
+{py:class}`~httk.workflow.scheduling.NodeBinding` on the sharing node, not
+`whole`, with `gpus` 0, the job's `gpu_share`, the one GPU in `gpu_ids`, and
+its `procs`, `mem` and CPU slots, as `default_binding` returns it; any other
+shape raises `ValueError`. A binding whose GPU refuses the placement now (its
+mode, health or daemon, or a full GPU) gives `no_room` with the reason in
+`detail`, as does a whole-GPU binding naming a GPU kept `shared` or one with an
+MPS daemon.
+
+When a share's GPU has no MPS daemon yet, `start` starts one and returns `held`
+with the detail `starting MPS for GPU <id>` (or `GPU <id>: <why>` when the
+daemon cannot start). The job is released, nothing is charged, and it
+stays ready; it fits again once the daemon runs. Treat `held` as a transient
+refusal, as `aging` does for its protected job.
+
+`blocked_jobs()` and `refresh` report the jobs the manager cannot serve with
+the blocker `("gpu_sharing", reason)`, with the reasons listed under
+[Sharing GPUs](taskmanager.md#sharing-gpus-nvidia-mps): `off`, `no_inventory`,
+`confined`, `too_large` and `invalid` for shares, and `unavailable` and
+`quarantined` for any job needing GPUs that GPU health, with the current modes
+kept, keeps from fitting idle nodes.
+
 ## Errors
 
 | What raises | What happens |
@@ -425,6 +561,6 @@ receive in their settings snapshot, so they must not carry secrets.
   the runner's process tree. The ranks of a confined attempt's parallel
   launches, started later by the manager, are steered only through
   `launch_arguments`.
-- Each manager schedules alone: reservations and waiting ages live in its
-  memory, and nothing coordinates algorithms across managers or survives a
-  manager restart.
+- Each manager schedules alone: reservations, GPU modes and waiting ages live
+  in its memory, and nothing coordinates algorithms across managers or
+  survives a manager restart.
