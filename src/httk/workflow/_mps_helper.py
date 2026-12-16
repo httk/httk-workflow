@@ -37,8 +37,9 @@ It is run by path, ``sys.executable -I <this file> MODE ...``, and never imports
         stopped server-alive <pid>             shutdown complete but the last server survives; GEN_DIR is kept
 
     A tail is the last 5 lines of that log, joined by `` / ``. A deadline names what was missing at the end:
-    ``no ACTIVE server`` (the server was listed and its state answered), or ``no answer to get_server_list`` or
-    ``no answer to get_server_status <pid>`` (that command failed or timed out). Every run that started the daemon ends with
+    ``no ACTIVE server`` (the server was listed and its state answered), ``no server: start_server keeps exiting
+    <rc>`` (no server was listed and the last ``start_server`` exited nonzero), or ``no answer to get_server_list``
+    or ``no answer to get_server_status <pid>`` (that command failed or timed out). Every run that started the daemon ends with
     exactly one ``stopped`` line. Shutdown sends ``quit`` (at most 5 s), waits up to 5 s for the daemon to exit,
     SIGKILLs the daemon's process group and allows the last server to be gone, all within 14 s. Exit status: 0
     requested stop (EOF or signal, also before ready), 3 failure or ``died``, 4 tool unusable, 2 usage error
@@ -317,15 +318,23 @@ class _Keeper:
         # once get_server_list exits 0; a start_server that exited 0 is given time before it is asked again.
         deadline = time.monotonic() + _READY_SECONDS
         asked = -float("inf")
+        # The status of the last start_server while no server was listed, when it was nonzero.
+        refused: int | None = None
         while True:
             if self.wait(0):
                 return f"exited {self._exit_status()}"
             if time.monotonic() >= deadline:
                 what = "no ACTIVE server" if self.failing is None else f"no answer to {self.failing}"
+                if self.failing is None and refused is not None:
+                    what = f"no server: start_server keeps exiting {refused}"
                 return f"deadline {what} after {_READY_SECONDS:g} s"
             current = self._server_state()
+            if current is not None and current[0] is not None:
+                refused = None
             if current is not None and current[0] is None and time.monotonic() - asked >= _RESTART_SECONDS:
                 started = self.control(f"start_server -uid {os.getuid()}", 10)
+                if started is not None:
+                    refused = started[0] or None
                 if started is not None and started[0] == 0:
                     asked = time.monotonic()
             elif current is not None and current[1] == "ACTIVE":

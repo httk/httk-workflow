@@ -439,6 +439,8 @@ class RunningAttempt:
         slot and, unless its share is a whole node, none of its processor slots.
     :param stopped: The processes of its scope the suspension stopped, with their start ticks.
     :param suspension_checks: How many ticks checked the suspended scope (it is rescanned every tenth).
+    :param mps_frozen: The processes of its scope a stop stopped to detach its GPU share's MPS clients, with their
+        start ticks, until the stop signal has been sent.
     """
 
     owned: OwnedJob
@@ -466,6 +468,7 @@ class RunningAttempt:
     suspended: bool = False
     stopped: Recorded = ()
     suspension_checks: int = 0
+    mps_frozen: Recorded = ()
 
     def __repr__(self) -> str:
         return f"RunningAttempt(attempt_id={self.attempt_id!r}, pid={self.process.pid})"
@@ -1546,12 +1549,15 @@ class TaskManager:
         """Stop a running attempt for a ``cancel`` request: ``SIGTERM``, then ``SIGKILL`` after the grace."""
 
         local.cancel = request
-        kill_at = time.monotonic() + self.cancel_grace_seconds
         # A stop already under way (maxtime, the scheduling algorithm) keeps its earlier kill deadline.
-        local.timeout_kill_at = kill_at if local.timeout_kill_at is None else min(local.timeout_kill_at, kill_at)
+        earlier = local.timeout_kill_at
+        # Provisional, so the kill stays due should the stop fail midway; the grace counts from the signal, after
+        # the MPS detach.
+        local.timeout_kill_at = self._kill_deadline(earlier)
         self._wake_to_stop(local)
-        _attempt_process.terminate_process(local.process.pid)
+        self._signal_stopping(local)
         _manager_launches.stop_all(self, local, "the job is being cancelled")
+        local.timeout_kill_at = self._kill_deadline(earlier)
         _LOGGER.info(
             "cancelling attempt %s of %s (request %s)",
             local.attempt_id,
@@ -1565,10 +1571,12 @@ class TaskManager:
         the cancel grace; without an outcome it commits ``owner_lost``, unclean."""
 
         local.preempted = reason
-        local.timeout_kill_at = time.monotonic() + self.cancel_grace_seconds
+        # Provisional, then counted from the signal (as for a cancel).
+        local.timeout_kill_at = self._kill_deadline()
         self._wake_to_stop(local)
-        _attempt_process.terminate_process(local.process.pid)
+        self._signal_stopping(local)
         _manager_launches.stop_all(self, local, "the scheduling algorithm stopped the attempt")
+        local.timeout_kill_at = self._kill_deadline()
         _LOGGER.info(
             "scheduling algorithm %s stops attempt %s of %s: %s",
             self.scheduling_name,
@@ -1612,6 +1620,9 @@ class TaskManager:
 
     def _ensure_guard(self) -> None:
         """Make sure the suspension guard runs (see :mod:`httk.workflow._suspension_guard`); start or respawn it.
+
+        Its records also list the processes a stop froze to detach their MPS clients, which it continues should
+        this manager die before it does.
 
         A guard that died (killed from outside) is reaped and replaced, with a warning: the records it acts on are
         in the launch directories, so nothing is rewritten. The write end of its pipe is close-on-exec and passed
@@ -1803,25 +1814,114 @@ class TaskManager:
         signal_pids(self._scope(local), signal.SIGCONT)
         signal_recorded(local.stopped)
 
-    def _wake_to_stop(self, local: RunningAttempt) -> None:
-        """Prepare a suspended attempt for a stop (cancel, maxtime, preemption, drain, close).
+    def _wake_to_stop(self, *attempts: RunningAttempt) -> None:
+        """Prepare attempts for a stop (cancel, maxtime, preemption, drain, close); the caller signals each next with
+        :meth:`_signal_stopping`.
 
-        When its processor slots are still free it is resumed (without needing a worker slot) and the stop
-        proceeds with the normal ``SIGTERM`` grace. Otherwise they went to another attempt: its scope is killed at
-        once, so it cannot run a ``SIGTERM`` handler.
+        A suspended attempt whose processor slots are still free is resumed (without needing a worker slot) and
+        the stop proceeds with the normal ``SIGTERM`` grace. Otherwise they went to another attempt: its scope is
+        killed at once, so it cannot run a ``SIGTERM`` handler. Before that kill and the caller's signal, the
+        attempts holding a GPU share are quiesced together (:meth:`_quiesce_shares`).
         """
 
-        if not local.suspended or self._resume_attempt(local, worker=False, stopping=True) is None:
+        taken: list[RunningAttempt] = []
+        for local in attempts:
+            if local.suspended and self._resume_attempt(local, worker=False, stopping=True) is not None:
+                taken.append(local)
+        self._quiesce_shares(attempts)
+        for local in taken:
+            signal_pids(self._scope(local), signal.SIGKILL)
+            signal_recorded(local.stopped, signal.SIGKILL)
+            _attempt_process.terminate_process(local.process.pid, signal.SIGKILL)
+            _LOGGER.warning(
+                "attempt %s of %s is stopped while suspended and its processor slots are in use: killed without grace",
+                local.attempt_id,
+                local.owned.job_key,
+                extra=self._event("attempt_suspended_killed", local.owned, attempt_id=local.attempt_id),
+            )
+
+    def _quiesce_shares(self, attempts: Sequence[RunningAttempt]) -> None:
+        """Freeze the scope of each attempt holding a GPU share on this node and detach its MPS clients, all in one
+        :meth:`~httk.workflow._mps.MpsDaemons.quiesce`, before the caller signals them (plan 4.6).
+
+        A signal to an MPS client with GPU work outstanding is undefined behaviour that can take the server, and
+        every share on its GPU, with it. The frozen processes are recorded by identity, also for the suspension
+        guard, and stay stopped until the caller's :meth:`_signal_stopping` sent its signal and continued them, so
+        the runner cannot react to its ended GPU work before it is told to stop.
+        """
+
+        if self._mps is None:
             return
-        signal_pids(self._scope(local), signal.SIGKILL)
-        signal_recorded(local.stopped, signal.SIGKILL)
-        _attempt_process.terminate_process(local.process.pid, signal.SIGKILL)
-        _LOGGER.warning(
-            "attempt %s of %s is stopped while suspended and its processor slots are in use: killed without grace",
-            local.attempt_id,
-            local.owned.job_key,
-            extra=self._event("attempt_suspended_killed", local.owned, attempt_id=local.attempt_id),
-        )
+        targets: dict[str, list[tuple[int, ...]]] = {}
+        frozen: list[RunningAttempt] = []
+        try:
+            for local in attempts:
+                found = None if local.placement is None else self._local_share(local.placement)
+                if found is None or not found[0].gpu_share or not found[0].gpu_ids:
+                    continue
+                scope = self._scope(local)
+                if not scope:
+                    # Nothing left that could be an MPS client.
+                    continue
+                known = {pid for pid, _ in local.mps_frozen}
+                recorded = local.mps_frozen + identify(pid for pid in scope if pid not in known)
+                # Recorded before the stop, so the guard continues them should this manager die meanwhile; without
+                # a guard or record the stop goes on unguarded.
+                try:
+                    self._ensure_guard()
+                    self._write_suspension(local, local.stopped + recorded)
+                except (WorkflowError, OSError) as exc:
+                    _LOGGER.warning("cannot record the stop of attempt %s: %s", local.attempt_id, exc)
+                signal_pids(scope, signal.SIGSTOP)
+                local.mps_frozen = recorded
+                frozen.append(local)
+                targets.setdefault(found[0].gpu_ids[0], []).append(scope)
+            if targets:
+                self._mps.quiesce(targets)
+        except BaseException:
+            # Never leave a scope stopped that no stop signal follows.
+            for local in frozen:
+                self._continue_frozen(local)
+            raise
+
+    def _signal_stopping(self, local: RunningAttempt, signal_number: int = signal.SIGTERM) -> None:
+        """Signal a stopping attempt's process group, then continue what :meth:`_quiesce_shares` froze, so the
+        signal is delivered."""
+
+        try:
+            # Also after the leader exited: the rest of its group may still be stopping.
+            _attempt_process.terminate_process(local.process.pid, signal_number)
+        finally:
+            self._continue_frozen(local)
+
+    def _kill_deadline(self, earlier: float | None = None) -> float:
+        """Return when a stop signalled now escalates to ``SIGKILL``: after the cancel grace, or *earlier*."""
+
+        kill_at = time.monotonic() + self.cancel_grace_seconds
+        return kill_at if earlier is None else min(earlier, kill_at)
+
+    def _continue_frozen(self, local: RunningAttempt) -> None:
+        """Continue the processes :meth:`_quiesce_shares` froze (by identity, also those that left the scope) and the
+        scope, and drop their record; those of a suspended attempt join its suspension instead."""
+
+        if not local.mps_frozen:
+            return
+        if local.suspended:
+            # Still suspended (killed, or a stop that failed midway): never woken here; its suspension keeps the
+            # frozen processes, so they are continued or killed with it.
+            known = {pid for pid, _ in local.stopped}
+            local.stopped += tuple(process for process in local.mps_frozen if process[0] not in known)
+        else:
+            signal_pids(self._scope(local), signal.SIGCONT)
+            signal_recorded(local.mps_frozen)
+        local.mps_frozen = ()
+        try:
+            if local.suspended:
+                self._write_suspension(local, local.stopped)
+            else:
+                self._remove_suspension(local)
+        except (WorkflowError, OSError) as exc:
+            _LOGGER.warning("cannot update the stop record of attempt %s: %s", local.attempt_id, exc)
 
     def _check_suspensions(self) -> None:
         """Keep every suspended scope stopped, once per tick.
@@ -2621,7 +2721,8 @@ class TaskManager:
                 # finishing it, e.g. a bridge stopping its supervised program: its kill deadline ends it.
                 stopping = local.timeout_kill_at is not None or (local.interrupted and self._drain_kill_at is not None)
                 if not stopping:
-                    _attempt_process.terminate_process(local.process.pid, signal.SIGKILL)
+                    self._quiesce_shares([local])
+                    self._signal_stopping(local, signal.SIGKILL)
                 continue
             try:
                 self._finish_attempt(local, return_code)
@@ -2797,7 +2898,8 @@ class TaskManager:
             if local.timeout_kill_at is not None and now >= local.timeout_kill_at:
                 # Also after the leader exited: the rest of its group may still be stopping.
                 local.timeout_kill_at = None
-                _attempt_process.terminate_process(local.process.pid, signal.SIGKILL)
+                self._quiesce_shares([local])
+                self._signal_stopping(local, signal.SIGKILL)
                 continue
             if local.process.poll() is not None:
                 continue
@@ -2807,11 +2909,13 @@ class TaskManager:
             if now < local.started + local.maxtime:
                 continue
             local.timed_out = True
-            local.timeout_kill_at = now + self.cancel_grace_seconds
+            # Provisional, then counted from the signal (as for a cancel).
+            local.timeout_kill_at = self._kill_deadline()
             # Wall-clock: a suspended attempt's maxtime counts the time it spent stopped.
             self._wake_to_stop(local)
-            _attempt_process.terminate_process(local.process.pid)
+            self._signal_stopping(local)
             _manager_launches.stop_all(self, local, "the attempt exceeded its maxtime")
+            local.timeout_kill_at = self._kill_deadline()
             _LOGGER.warning(
                 "attempt %s of %s exceeded its maxtime %s; terminating it",
                 local.attempt_id,
@@ -3010,7 +3114,6 @@ class TaskManager:
             self._drain_reason = self._drain_reason or "signal"
             now = time.monotonic()
             self._drain_deadline = now + drain_timeout
-            self._drain_kill_at = now + drain_grace_seconds
             _LOGGER.info(
                 "draining: terminating %d running attempt(s) with a %.0fs timeout",
                 len(self._running),
@@ -3018,6 +3121,8 @@ class TaskManager:
                 extra=self._event("drain_started", attempts=len(self._running), reason=self._drain_reason),
             )
             self._signal_running_attempts(signal.SIGTERM)
+            # The grace counts from the signal, after the MPS detach.
+            self._drain_kill_at = time.monotonic() + drain_grace_seconds
         return False
 
     def _drain_after_tick(self) -> bool:
@@ -3043,12 +3148,13 @@ class TaskManager:
         """Signal every local attempt's process group, marking it interrupted, and report how many."""
 
         signalled = 0
-        for local in self._running.values():
-            self._wake_to_stop(local)
-            _manager_launches.signal_all(self, local, signal_number, "the manager is stopping")
+        attempts = list(self._running.values())
+        # One MPS quiesce for all of them.
+        self._wake_to_stop(*attempts)
+        for local in attempts:
             exited = local.process.poll() is not None
-            # Also after the leader exited: the rest of its group may still be stopping.
-            _attempt_process.terminate_process(local.process.pid, signal_number)
+            self._signal_stopping(local, signal_number)
+            _manager_launches.signal_all(self, local, signal_number, "the manager is stopping")
             if exited:
                 continue
             # An attempt a drain stops without an outcome is lost to the manager, not failed by itself.

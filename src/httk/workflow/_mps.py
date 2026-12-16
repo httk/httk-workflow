@@ -24,7 +24,7 @@ import sys
 import tempfile
 import time
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -53,6 +53,10 @@ _IDLE_SECONDS = 60.0
 _CLOSE_SECONDS = 15.0
 #: Seconds the manager's own ``quit`` for the daemon of a keeper that died may take, with its processes' exit.
 _QUIT_SECONDS = 5.0
+#: Seconds one :meth:`MpsDaemons.quiesce` may take in all.
+_QUIESCE_SECONDS = 10.0
+#: Seconds one control command of :meth:`MpsDaemons.quiesce` may take at most.
+_QUIESCE_COMMAND_SECONDS = 5.0
 _CONTEXT = {"context": "gpu_sharing"}
 
 type _Identity = tuple[int, int]
@@ -60,6 +64,54 @@ type _Identity = tuple[int, int]
 
 def _tail(text: str) -> str:
     return " / ".join(text.strip().splitlines()[-5:])[-500:]
+
+
+def _digits(word: str) -> bool:
+    # A decimal number in ASCII digits only (str.isdigit alone accepts e.g. superscripts, which int() refuses).
+    return word.isascii() and word.isdigit()
+
+
+def _pids(output: str) -> list[int]:
+    # The pids a control command printed, one per word.
+    return [int(word) for word in output.split() if _digits(word)]
+
+
+def _run_control(tool: str, environment: Mapping[str, str], command: str, seconds: float) -> tuple[int, str] | None:
+    """Run one MPS control command in a session of its own: its status and output, or ``None`` when it could not
+    run or did not end within *seconds* (its process group is then killed, as the keeper does)."""
+
+    try:
+        client = subprocess.Popen(
+            [tool],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            env=environment,
+            cwd="/",
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError:
+        return None
+    try:
+        output, _ = client.communicate(command + "\n", timeout=seconds)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(client.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        client.wait()
+        # Not drained: a survivor outside the group may still hold the pipe.
+        for stream in (client.stdin, client.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        return None
+    return client.returncode, output
 
 
 def _resolve_gpu_uuids(gpu_ids: Sequence[str]) -> dict[str, str] | str:
@@ -236,6 +288,10 @@ class MpsDaemons:
         self._demand = -math.inf
         # The jobs released to wait for a daemon start, by job id: where they wait in ready, and their requirement.
         self._waiting: dict[str, tuple[Path, Mapping[str, int]]] = {}
+        # The GPUs whose clients could not be detached: quarantined, and not tried again until their keeper is reaped.
+        self._undetachable: set[str] = set()
+        # The clients detached so far, as (GPU, server pid, client (pid, start ticks)), until the client is gone.
+        self._detached: set[tuple[str, int, _Identity]] = set()
         self._closed = False
         _LIVE.add(self)
 
@@ -358,6 +414,95 @@ class MpsDaemons:
             ),
         )
         return None
+
+    def quiesce(self, targets: Mapping[str, Sequence[Collection[int]]]) -> None:
+        """Detach the given processes from their GPU's MPS server before the manager signals them.
+
+        Per GPU whose daemon runs (or stops), the processes among them that ``get_client_list`` lists for its
+        servers are ended with ``terminate_client``, after which NVIDIA documents a signal to them as safe; a
+        client detached before is not terminated again. A command that fails or times out still counts when a new
+        listing no longer shows the client. All GPUs share one deadline of :data:`_QUIESCE_SECONDS`. A GPU whose
+        clients could not all be detached is quarantined and reported; one whose commands failed is not tried again
+        until its keeper ends.
+
+        :param targets: Per GPU id, the processes of each attempt to stop on it.
+        """
+
+        deadline = time.monotonic() + _QUIESCE_SECONDS
+        self._detached = {entry for entry in self._detached if not _gone(entry[2])}
+        for gpu, scopes in targets.items():
+            keeper = self._keepers.get(gpu)
+            pids: set[int] = set().union(*scopes)
+            if keeper is None or self._free.daemons.get(gpu) not in ("running", "stopping") or not pids:
+                continue
+            if gpu in self._undetachable:
+                _LOGGER.debug("not detaching MPS clients of GPU %s: an earlier detach failed", gpu, extra=_CONTEXT)
+                continue
+            if time.monotonic() >= deadline:
+                problem: str | None = "not attempted by the deadline"
+            else:
+                problem = self._detach(gpu, keeper.gen, pids, deadline)
+                if problem is not None:
+                    # Its commands failed: not tried again (a GPU merely not reached is, next time).
+                    self._undetachable.add(gpu)
+            if problem is None:
+                continue
+            self._quarantined.add(gpu)
+            self._manager._report_anomaly(
+                f"mps-quiesce-{gpu}",
+                f"GPU {gpu} is quarantined: the MPS clients among stopping processes "
+                f"{', '.join(map(str, sorted(pids)))} were not all detached ({problem})",
+                self._manager._event("mps_quiesce_failed", gpu_id=gpu, pids=sorted(pids), context="gpu_sharing"),
+                level=logging.WARNING,
+            )
+        self._settle(time.monotonic())
+
+    def _detach(self, gpu: str, gen: Path, pids: set[int], deadline: float) -> str | None:
+        # terminate_client for every listed client among pids, as far as the deadline allows; the first problem
+        # (with how many followed), or None.
+        problems: list[str] = []
+        servers = self._control(gpu, gen, "get_server_list", deadline)
+        if servers is None:
+            return "get_server_list failed"
+        for server in _pids(servers):
+            listing = f"get_client_list {server}"
+            listed = self._control(gpu, gen, listing, deadline)
+            if listed is None:
+                problems.append(f"{listing} failed")
+                continue
+            for pid in sorted(pids.intersection(_pids(listed))):
+                client = _identity(pid)
+                if client is None or (gpu, server, client) in self._detached:
+                    continue
+                command = f"terminate_client {server} {pid}"
+                if self._control(gpu, gen, command, deadline) is None:
+                    again = self._control(gpu, gen, listing, deadline)
+                    if again is None or pid in _pids(again):
+                        problems.append(
+                            f"{command} failed" + (" by the deadline" if time.monotonic() >= deadline else "")
+                        )
+                        continue
+                self._detached.add((gpu, server, client))
+        if not problems:
+            return None
+        return problems[0] + (f" and {len(problems) - 1} more" if len(problems) > 1 else "")
+
+    def _control(self, gpu: str, gen: Path, command: str, deadline: float) -> str | None:
+        # One control command through the generation's pipe directory: its output when it exited 0 in time (by
+        # the deadline, and within _QUIESCE_COMMAND_SECONDS), else None.
+        seconds = min(_QUIESCE_COMMAND_SECONDS, deadline - time.monotonic())
+        done = None if seconds <= 0 else _run_control(self._tool, self._control_environment(gpu, gen), command, seconds)
+        return done[1] if done is not None and done[0] == 0 else None
+
+    def _control_environment(self, gpu: str, gen: Path) -> dict[str, str]:
+        # The manager's environment pointed at one generation of a GPU's daemon.
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("CUDA_MPS_")}
+        environment.update(
+            CUDA_VISIBLE_DEVICES=self._uuids[gpu],
+            CUDA_MPS_PIPE_DIRECTORY=str(gen / "pipe"),
+            CUDA_MPS_LOG_DIRECTORY=str(gen / "log"),
+        )
+        return environment
 
     def poll(self) -> None:
         """Apply what the keepers reported, reap the ended ones and settle the GPU health; never blocks (but for the
@@ -514,7 +659,7 @@ class MpsDaemons:
     def _apply(self, gpu: str, keeper: _Keeper, line: str) -> None:
         word, _, rest = line.partition(" ")
         words = rest.split()
-        numbers = len(words) == 2 and words[0].isdigit() and words[1].isdigit()
+        numbers = len(words) == 2 and _digits(words[0]) and _digits(words[1])
         if word == "daemon" and numbers:
             keeper.daemon = (int(words[0]), int(words[1]))
         elif word == "ready" and numbers:
@@ -526,7 +671,7 @@ class MpsDaemons:
             self._last_share[gpu] = time.monotonic()
             _LOGGER.debug("the MPS daemon of GPU %s is ready: server pid %s", gpu, words[0], extra=_CONTEXT)
         elif word == "server" and len(words) == 2:
-            self._add_server(gpu, _identity(int(words[0])) if words[0].isdigit() else None)
+            self._add_server(gpu, _identity(int(words[0])) if _digits(words[0]) else None)
             if words[1] == "FAULT":
                 self._quarantine(gpu, f"its MPS server {words[0]} reports FAULT")
         elif word == "died":
@@ -544,7 +689,7 @@ class MpsDaemons:
             self._fail(gpus, f"its MPS daemon failed to start: {rest}")
         elif word == "stopped":
             keeper.ended = True
-            if words[:1] == ["server-alive"] and len(words) == 2 and words[1].isdigit():
+            if words[:1] == ["server-alive"] and len(words) == 2 and _digits(words[1]):
                 pid = int(words[1])
                 known = [server for server in self._servers.get(gpu, set()) if server[0] == pid]
                 self._add_server(gpu, known[0] if known else _identity(pid))
@@ -560,6 +705,7 @@ class MpsDaemons:
         assert keeper.process.stdout is not None
         keeper.process.stdout.close()
         del self._keepers[gpu]
+        self._undetachable.discard(gpu)
         self._free.daemons.pop(gpu, None)
         what = (
             f"its MPS daemon died (status {keeper.died})"
@@ -618,25 +764,8 @@ class MpsDaemons:
         assert keeper.daemon is not None
         self._add_server(gpu, None)
         watched = {*self._servers[gpu], keeper.daemon}
-        environment = {key: value for key, value in os.environ.items() if not key.startswith("CUDA_MPS_")}
-        environment.update(
-            CUDA_VISIBLE_DEVICES=self._uuids[gpu],
-            CUDA_MPS_PIPE_DIRECTORY=str(keeper.gen / "pipe"),
-            CUDA_MPS_LOG_DIRECTORY=str(keeper.gen / "log"),
-        )
         end = time.monotonic() + _QUIT_SECONDS
-        try:
-            subprocess.run(
-                [self._tool],
-                input=b"quit\n",
-                env=environment,
-                cwd="/",
-                capture_output=True,
-                timeout=_QUIT_SECONDS,
-                check=False,
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+        _run_control(self._tool, self._control_environment(gpu, keeper.gen), "quit", _QUIT_SECONDS)
         while not all(map(_gone, watched)) and time.monotonic() < end:
             time.sleep(0.05)
         if _kill_group(keeper.daemon):

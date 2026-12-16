@@ -9,8 +9,10 @@ the suspension records ``<launches directory>/<attempt id>.0/suspended`` and
 sends ``SIGCONT`` to every recorded process that still runs with its recorded
 start ticks, then exits. A stopped process group would otherwise block the
 death proof of the manager for ever; the death proof itself stays a read-only
-oracle. A manager that closes normally resumes or stops its suspended
-attempts itself first, so the guard finds no record.
+oracle. A record also lists the processes a stop froze to detach their
+MPS clients (GPU sharing), which the guard likewise continues on the
+manager's death. A manager that closes normally resumes or stops its
+suspended attempts itself first, so the guard finds no record.
 """
 
 import json
