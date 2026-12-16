@@ -57,6 +57,33 @@ _REBUILD_TYPED = (
 )
 
 
+_RUN_TIMES = ("started_at", "finished_at", "last_modified")
+_FINISHED_AGAIN = (
+    "run metadata changed since it was stored: the job finished again with results identical to the stored ones; "
+    "only its run times differ ({times}). Pass --skip-identical (skip_identical=True) to keep the stored run"
+)
+
+
+def _changed_run_times(stored: Run, new: Run) -> str:
+    """Describe how the times of two equal-content runs differ, when the times are all that differs, else ``""``.
+
+    A stored run without a name or times predates them; that is another case (see ``_RUN_PREDATES_TIMING``).
+    """
+
+    if (
+        stored.name != new.name
+        or all(getattr(stored, name, None) is None for name in _RUN_TIMING)
+        # A missing new time (an unreadable run log) is not a job that finished again.
+        or any(getattr(new, name) is None for name in _RUN_TIMES)
+    ):
+        return ""
+    return ", ".join(
+        f"stored {name} {getattr(stored, name)}, now {getattr(new, name)}"
+        for name in _RUN_TIMES
+        if getattr(stored, name) != getattr(new, name)
+    )
+
+
 def _edge_counts(run: Run) -> dict[str, int]:
     return {side: len(getattr(run, side)) for side in ("inputs", "artifacts", "outputs")}
 
@@ -207,15 +234,15 @@ def _with_child_runs(
     item: CollectedJob,
     store: Any,
     run_ids_by_source: Mapping[str, str],
-    in_sweep: set[str],
     stored_cache: dict[str, str | None],
 ) -> Run:
     """Add a ``has_artifact`` edge from *run* to the run of each child *item* spawned.
 
-    A child counts when its run was stored earlier in this sweep, or, when it is
-    not part of this sweep at all, by an earlier one; a child of this sweep that
-    was not stored now (degraded, skipped, or failed) is left out rather than
-    linked to a stale run, as is a child never collected. The spawn label names
+    A child counts when its run was stored earlier in this sweep, or else by an
+    earlier one, also when it is part of this sweep but was not stored now
+    (degraded, skipped, or failed): the edge names the child run's entry id,
+    which all its revisions share, so a failed child store never drops the
+    edge. A child never stored is left out. The spawn label names
     the edge, or the child's run source id when the label would repeat one
     already on the artifact side.
     """
@@ -226,7 +253,7 @@ def _with_child_runs(
     edges = list(run.artifacts)
     for label, source in item.child_runs:
         child_run = run_ids_by_source.get(source)
-        if child_run is None and source not in in_sweep:
+        if child_run is None:
             if source not in stored_cache:
                 stored = _latest_stored_run(store, source)
                 stored_cache[source] = None if stored is None else stored.id
@@ -1056,6 +1083,7 @@ def store_collected(
     upgrade: bool = False,
     entry_records: Mapping[str, Sequence[str]] | None = None,
     validate: bool = False,
+    skip_identical: bool = False,
 ) -> list[dict[str, object]]:
     """Save one bounded collected sweep into a file-backed SQLite store.
 
@@ -1121,6 +1149,12 @@ def store_collected(
     existing entry of the job (its run, or one of its records) with a new
     revision.
 
+    A job that finished again with a run identical to its stored one except
+    for its times (``started_at``, ``finished_at``, ``last_modified``) is a
+    storage error, since stored metadata is never rewritten. With
+    *skip_identical* the stored run, and its times, are kept instead: nothing
+    is written for the run and the report carries ``"identical": true``.
+
     :param items: The collected jobs to store.
     :param path: The SQLite store file path.
     :param id_base: The entry-id namespace base.
@@ -1138,6 +1172,8 @@ def store_collected(
     :param validate: Run each stored record's class validators (``__httk_validate__``)
         before storing it; a refused record fails its job with ``"storage_error"``.
         Off by default: the store trusts its input.
+    :param skip_identical: Keep the stored run of a job whose run differs from it
+        only in its times, instead of failing the job.
     :return: One report mapping per collected job.
     :raises ValueError: If *httk-store* is unavailable, *entry_records* names an
         unknown entry type or record, a record outside its type's family, or an
@@ -1407,7 +1443,6 @@ def store_collected(
         # in the sweep has contributed to the shared remap. Children go first, so
         # a parent's run can name the runs of the children it spawned.
         run_ids_by_source: dict[str, str] = {}
-        in_sweep = {item.run.source_id for item in items if item.run.source_id is not None}
         stored_cache: dict[str, str | None] = {}
         for index in _children_first(items):
             item = items[index]
@@ -1419,7 +1454,7 @@ def store_collected(
             try:
                 with store.transaction():
                     pending_remap = {}
-                    revised = False
+                    revised = identical = False
                     for role, value in deferred_outputs.get(index, ()):
                         # The run's output edge names the record by its pre-rewrite
                         # content id, so that is the key the remap must carry.
@@ -1442,7 +1477,6 @@ def store_collected(
                         item,
                         store,
                         run_ids_by_source,
-                        in_sweep,
                         stored_cache,
                     )
                     rewritten_products = tuple(
@@ -1468,7 +1502,15 @@ def store_collected(
                         rewritten_run = replace(rewritten_run, id=predecessor.id)
                         try:
                             if content_id(predecessor) == content_id(rewritten_run):
-                                run_sid = store.save(rewritten_run)
+                                times = _changed_run_times(predecessor, rewritten_run)
+                                if times and skip_identical:
+                                    # Nothing is written: the stored run and its times stand.
+                                    run_sid = cast(int, store.sid_of(predecessor))
+                                    identical = True
+                                elif times:
+                                    raise ValueError(_FINISHED_AGAIN.format(times=times))
+                                else:
+                                    run_sid = store.save(rewritten_run)
                             else:
                                 before = store.sid_of(predecessor)
                                 run_sid = store.replace(predecessor, rewritten_run)
@@ -1515,6 +1557,8 @@ def store_collected(
                     stored["references_uncited"] = uncited
                 report["stored"] = stored
                 report["revised"] = bool(report["revised"]) or revised
+                if identical:
+                    report["identical"] = True
             except Exception as exc:
                 report["storage_error"] = f"could not store job {item.record.job_id}: {exc}"
     return reports

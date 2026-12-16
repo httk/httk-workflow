@@ -193,3 +193,34 @@ def test_an_incremental_collect_revises_a_parent_once_its_children_are_stored(
 
     _collect(tmp_path, workspace, store)
     assert summary()["already_collected"] == 3
+
+
+def test_a_child_that_fails_to_store_keeps_its_edge_on_the_parent(
+    tmp_path: Path, tree: tuple[Workspace, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    from test_collect_incremental import _finish_again
+
+    from httk.workflow import job_records
+
+    workspace, job = tree
+    store = tmp_path / "edges.sqlite"
+    _collect(tmp_path, workspace, store)
+    source = f"{workspace.workspace_id}:{job.job_id}"
+    (before,) = [run for run in _latest_runs(store) if run.source_id == source]
+    assert sorted(edge.label for edge in before.artifacts) == ["child-0", "child-1"]
+
+    # child-0 finished again with identical results: its store fails without --skip-identical.
+    parent = next(record for record in job_records(workspace) if record.job_id == job.job_id)
+    child = next(record for record in job_records(workspace) if record.job_id == parent.children["child-0"]["job_id"])
+    _finish_again(child)
+    capsys.readouterr()
+    context = CLIContext("httk", tmp_path)
+    argv = ["collect", str(workspace.root), "--into", str(store), "--id-base", "httk.probe", "--no-id-ledger"]
+    assert command([*argv, "--recollect"], context) == 1
+    *reports, _summary = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    by_job = {report["job_id"]: report for report in reports}
+    assert "--skip-identical" in by_job[child.job_id]["storage_error"]
+    # The parent still names both children's runs: it is not revised and keeps its edges.
+    assert by_job[job.job_id]["revised"] is False
+    (after,) = [run for run in _latest_runs(store) if run.source_id == source]
+    assert after.artifacts == before.artifacts and after.immutable_id == before.immutable_id

@@ -1580,7 +1580,7 @@ See {doc}`monitor` for the panes, keys, and read budget.
 | --- | --- |
 | `--state`, `--step`, `--placement`, `--job JOB` (repeatable; not with `--placement`), `--raw`, `--allow-job-collector`, `--force`, `--recollect`, `--postprocess SCRIPT`, `--rerun-postprocess` | a workspace only |
 | `--dry-run`, `--prefer NAME`, `--exclude PATTERN`, `--collector DIR` | a calculation tree only |
-| `--into PATH`, `--id-base BASE`, `--id-series SERIES`, `--no-id-ledger`, `--id-ledger PATH`, `--no-bare-runs`, `--upgrade`, `--records TYPE=NAME[,NAME...]`, `--validate`, `--degraded`, `--fail-fast`, `--batch-size N` | both |
+| `--into PATH`, `--id-base BASE`, `--id-series SERIES`, `--no-id-ledger`, `--id-ledger PATH`, `--no-bare-runs`, `--skip-identical`, `--upgrade`, `--records TYPE=NAME[,NAME...]`, `--validate`, `--degraded`, `--fail-fast`, `--batch-size N` | both |
 
 An option for the other kind of target is refused. For a workspace, `collect`
 streams one `CollectedJob` summary per finished job as JSON lines; `--raw`
@@ -1606,7 +1606,9 @@ it (through its registered collector; the runner copy's hook only with
 With `--into`, a workspace or campaign collect skips the jobs the store already
 holds with their latest finish time (counted `already_collected`);
 `--recollect` collects them again, for example after installing a collector
-they were first collected without.
+they were first collected without. A job that finished again with results
+identical to its stored run is a storage error; `--skip-identical` keeps the
+stored run instead (counted `identical`).
 
 `--postprocess SCRIPT` (repeatable; one workspace; requires `--into`) runs, after
 the job part, each script on every selected job whose output for it the store

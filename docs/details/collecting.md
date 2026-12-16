@@ -556,7 +556,8 @@ Every `collect` invocation ends with one JSONL summary line:
 
 A calculation-tree sweep adds `"unclaimed":N`, the directories a collector
 declined. A sweep with `--into` adds `"revised":N`, the jobs whose stored
-entries gained a revision, and, for a workspace or campaign,
+entries gained a revision, `"identical":N`, the jobs whose stored run
+`--skip-identical` kept, and, for a workspace or campaign,
 `"already_collected":N`, the jobs skipped because the store already holds
 them (see [Re-collecting into a store](#re-collecting-into-a-store)).
 
@@ -627,8 +628,9 @@ of each child it spawned or called, including detached children (detaching
 changes where a child may move, not who created it). The edge is labelled by
 the spawn label, or by the child's run source id if that label is taken on
 the artifact side. Children are stored before parents so their runs exist. A
-child collected but not stored in this sweep (degraded or skipped) is left
-out, as is one never collected; one stored by an earlier sweep is linked.
+child stored by an earlier sweep is linked, also when this sweep did not store
+it again (degraded, skipped or a storage error), since the edge names its run's
+entry id; a child whose run was never stored is left out.
 
 ### Revisions
 
@@ -689,10 +691,14 @@ holds: the store's latest run with the job's run source id
 check reads only the job record, so no collector runs for a skipped job, and
 the summary counts it as `already_collected`. A job that was reopened and
 finished again has a later time and is collected again: a changed result is
-stored as a revision, while an identical result with new times is currently
-reported as a storage error ("run metadata changed since it was stored") on
-each collect, a known limitation. A missing time on either side means it is
-collected. A job that released files to another job is
+stored as a revision, while an identical result whose run differs only in its
+times is a storage error ("the job finished again with results identical to
+the stored ones"), since stored metadata is never rewritten. `--skip-identical`
+(`store_collected(..., skip_identical=True)`) keeps the stored run and its
+times instead: nothing is written, the report carries `"identical": true` and
+the summary counts it under `identical`. Such a job keeps its stored times, so
+it is collected again on every sweep. A missing time on either side means it
+is collected. A job that released files to another job is
 always collected, so the stored files follow the move, and so is a job with a
 child whose run the store does not hold yet, so its run gains the edge to that
 child's run once the child is stored (see [Revisions](#revisions)). With

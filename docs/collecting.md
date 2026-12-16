@@ -30,9 +30,8 @@ beside the store keeps stable across rebuilds (see {doc}`provenance`).
 With `--into`, a job the store already holds is not collected again (no
 collector runs; the summary counts it as `already_collected`) unless it
 finished again since. Such a job is collected again: a changed result is stored
-as a revision, while an identical result with new times is currently a storage
-error ("run metadata changed since it was stored") on each collect, a known
-limitation. `--recollect` collects such jobs again, for example after
+as a revision, while an identical result with new times is a storage error
+that says so; `--skip-identical` keeps the stored run instead. `--recollect` collects such jobs again, for example after
 installing a collector they were first collected without; storing is
 deduplicated, so unchanged jobs change nothing.
 

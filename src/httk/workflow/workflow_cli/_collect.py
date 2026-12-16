@@ -134,6 +134,7 @@ def _emit_collect_summary(
     unclaimed: int | None = None,
     revised: int | None = None,
     already_collected: int | None = None,
+    identical: int | None = None,
 ) -> int:
     """Print the trailing collect-summary line and return the sweep exit code.
 
@@ -150,6 +151,8 @@ def _emit_collect_summary(
     :param revised: Count the jobs whose stored entries gained a revision, with ``--into``.
     :param already_collected: Count the jobs skipped because the store already
         holds their latest run, with ``--into`` on a workspace.
+    :param identical: Count the jobs whose stored run was kept because only its
+        times differed (``--skip-identical``), with ``--into``.
     :return: ``0`` on a fully clean sweep, ``1`` otherwise.
     """
 
@@ -168,6 +171,8 @@ def _emit_collect_summary(
         summary["revised"] = revised
     if already_collected is not None:
         summary["already_collected"] = already_collected
+    if identical is not None:
+        summary["identical"] = identical
     print(json.dumps(summary, sort_keys=True, separators=(",", ":")))
     return 0 if degraded == 0 and storage_errors == 0 and skipped_unreadable == 0 else 1
 
@@ -481,6 +486,8 @@ def handle_collect(arguments: argparse.Namespace, context: CLIContext) -> int:
         raise ValueError("--validate only applies with --into")
     if arguments.into is None and arguments.recollect:
         raise ValueError("--recollect only applies with --into")
+    if arguments.into is None and arguments.skip_identical:
+        raise ValueError("--skip-identical only applies with --into")
     if arguments.job and arguments.placement:
         raise ValueError("--job cannot be combined with --placement")
     if arguments.degraded and arguments.raw:
@@ -596,7 +603,7 @@ def handle_collect(arguments: argparse.Namespace, context: CLIContext) -> int:
             # A campaign's ledger is the project's: signed as a tree's, with the project's keys.
             return tree_ledger_keys(root) if arguments.campaign else default_workspace_keys(workspaces[0]).keys
 
-    collected = degraded = unfulfilled_roles = storage_errors = revised = 0
+    collected = degraded = unfulfilled_roles = storage_errors = revised = identical = 0
     changed: set[str] = set()
     ledger: tuple[str | None, Sequence[tuple[str, bytes]]] = (None, ())
     if arguments.into is not None:
@@ -615,6 +622,7 @@ def handle_collect(arguments: argparse.Namespace, context: CLIContext) -> int:
             upgrade=arguments.upgrade,
             entry_records=selection,
             validate=arguments.validate,
+            skip_identical=arguments.skip_identical,
         )
         for item, report in zip(items, reports):
             degraded += item.missing_collector is not None
@@ -622,6 +630,7 @@ def handle_collect(arguments: argparse.Namespace, context: CLIContext) -> int:
             unfulfilled_roles += len(item.unfulfilled)
             storage_errors += report.get("storage_error") is not None
             revised += bool(report.get("revised"))
+            identical += bool(report.get("identical"))
             source = f"{item.record.workspace_id}:{item.record.job_id}"
             if report.get("stored") is not None and (report.get("revised") or source not in stored_before):
                 changed.add(source)
@@ -643,6 +652,7 @@ def handle_collect(arguments: argparse.Namespace, context: CLIContext) -> int:
         unclaimed=unclaimed if tree else None,
         revised=revised if arguments.into is not None else None,
         already_collected=already_collected if arguments.into is not None and not tree else None,
+        identical=identical if arguments.into is not None else None,
     )
     if arguments.postprocess is not None:
         status = max(status, _postprocess_outputs(arguments, workspaces[0], jobs, stored_before, changed, ledger))
@@ -787,6 +797,11 @@ def build_collect_parser(
             "with --into, collect jobs already in the store again, e.g. after installing a collector they were "
             "first collected without (default: skip a job whose stored run has its latest finish time)"
         ),
+    )
+    parser.add_argument(
+        "--skip-identical",
+        action="store_true",
+        help="with --into, keep the stored run of a job that finished again with identical results (default: an error)",
     )
     parser.add_argument(
         "--no-bare-runs",

@@ -18,7 +18,7 @@ from httk.workflow import Workspace, _store, job_records
 from httk.workflow.collecting import _producing_workflow, collect
 from httk.workflow.packages import load_workflow_package
 from httk.workflow.scaffold import _WORKFLOW_PROVIDERS
-from httk.workflow.storing import _open_store, _storage_layout
+from httk.workflow.storing import _open_store, _storage_layout, store_collected
 from v3_helpers import RUNNER, cli_owner, run, submit
 
 _MARKED_COLLECT = """from pathlib import Path
@@ -89,6 +89,16 @@ def _other_workflow(tmp_path: Path, ws: Workspace) -> Any:
     return load_workflow_package(package, register=False)
 
 
+def _finish_again(record: Any) -> None:
+    """Move the job's attempt end to a later time, as if it had been reopened and finished again."""
+
+    log = record.payload / "logs" / "runlog.jsonl"
+    events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    ended = next(event for event in events if event.get("event") == "attempt_ended")
+    ended["at"] = "2099" + ended["at"][4:]
+    log.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+
+
 def _summary(lines: list[dict[str, Any]], script: str | None = None) -> dict[str, Any]:
     """Return the job summary, or the postprocess summary of *script*."""
 
@@ -117,11 +127,7 @@ def test_already_collected_jobs_are_skipped_until_they_finish_again_or_recollect
 
     # A job that finished again (a later attempt end in its timeline) is collected again, as a revision.
     record = next(job_records(ws))
-    log = record.payload / "logs" / "runlog.jsonl"
-    events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
-    ended = next(event for event in events if event.get("event") == "attempt_ended")
-    ended["at"] = "2099" + ended["at"][4:]
-    log.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+    _finish_again(record)
     assert _collect(ws, store, "--no-id-ledger") == 0
     report, summary = _lines(capsys)
     assert report["job_id"] == record.job_id and report["revised"] is True
@@ -258,3 +264,52 @@ def test_a_failed_rerun_keeps_the_earlier_output(tmp_path: Path, capsys: pytest.
     record = next(job_records(ws))
     output = ws.root.joinpath("postprocess", *record.placement.parts, record.job_key, "report", "report.json")
     assert output.read_text(encoding="utf-8") == "one"
+
+
+def test_a_job_finished_again_with_identical_results_fails_unless_skip_identical(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from dataclasses import replace
+
+    from httk.core import Run
+    from httk.store import Backend, SqlStore  # pyright: ignore[reportMissingImports]
+
+    def runs() -> list[Run]:
+        with Backend.sqlite(store) as database:
+            searcher = SqlStore(database).searcher()
+            return [row.run for row in searcher.results(run=searcher.variable(Run))]
+
+    _package_dir, _provider, ws = _setup(tmp_path)
+    store = tmp_path / "store.sqlite"
+    assert _collect(ws, store, "--no-id-ledger") == 0
+    capsys.readouterr()
+    (first,) = runs()
+    _finish_again(next(job_records(ws)))
+
+    # Identical results, new times: an error that says how to proceed, nothing written.
+    assert _collect(ws, store, "--no-id-ledger") == 1
+    report, summary = _lines(capsys)
+    assert "finished again with results identical" in report["storage_error"]
+    assert "--skip-identical" in report["storage_error"]
+    assert (summary["storage_errors"], summary["identical"]) == (1, 0)
+
+    # --skip-identical keeps the stored run and its times; no revision is written.
+    assert _collect(ws, store, "--no-id-ledger", "--skip-identical") == 0
+    report, summary = _lines(capsys)
+    assert report["identical"] is True and report["revised"] is False and report["stored"]["run"] == first.id
+    assert (summary["storage_errors"], summary["identical"], summary["revised"]) == (0, 1, 0)
+    (kept,) = runs()
+    assert kept.finished_at == first.finished_at and kept.immutable_id == first.immutable_id
+
+    # Any other metadata difference stays an error, also with skip_identical.
+    item = next(collect(ws, allow_job_collector=True))
+    renamed = replace(item, run=replace(item.run, name="renamed"))
+    (report,) = store_collected([renamed], str(store), id_base="httk.probe", skip_identical=True)
+    assert "run metadata changed since it was stored: metadata conflict" in report["storage_error"]
+    assert "--skip-identical" not in report["storage_error"]
+
+    # So does a run whose new times are missing (an unreadable run log): it did not finish again.
+    untimed = replace(item, run=replace(item.run, finished_at=None, last_modified=None))
+    (report,) = store_collected([untimed], str(store), id_base="httk.probe", skip_identical=True)
+    assert "run metadata changed since it was stored: metadata conflict" in report["storage_error"]
+    assert "identical" not in report
