@@ -25,6 +25,7 @@ from conftest import time_limit
 from fake_mps_control import write_tool
 from httk.workflow import TaskManager, _manager_scheduling, _mps
 from httk.workflow._allocation import Allocation, probe_allocation
+from httk.workflow._logging import reset_logging
 from httk.workflow.scheduling import SchedulingAlgorithm, SchedulingInterface, StartResult
 from httk.workflow.scheduling_algorithms import AgingScheduling
 from httk.workflow.workflow_cli import command
@@ -733,6 +734,30 @@ def test_the_run_command_stops_with_status_2_for_gpu_health(
     assert "stopped: 1 ready job(s) of this manager's pools did not start for GPU health (unavailable)" in error
     assert campaign.kind("a") == "ready"
     assert _fakes_gone(pids)
+
+
+def test_the_manager_log_names_the_shared_gpus_or_why_none_are(tmp_path: Path, pids: Path) -> None:
+    campaign = _Shares(tmp_path)
+    campaign.workspace.set_setting("manager.gpu_sharing", "mps")
+    arguments = [
+        *("run", "--by-path", "--workspace", str(campaign.workspace.root), "--inline"),
+        *("--poll-interval", "0.1", "--idle-timeout", "0.5"),
+    ]
+    logs = {}
+    try:
+        for allocation in ("host", "none"):
+            log = tmp_path / f"{allocation}.log"
+            assert (
+                command([*arguments, "--allocation", allocation, "--log-file", str(log)], CLIContext("httk", tmp_path))
+                == 0
+            )
+            logs[allocation] = log.read_text()
+    finally:
+        reset_logging()
+    assert f"sharing GPUs 0, 1 of {HOST} through NVIDIA MPS ({UUIDS['0']}, {UUIDS['1']})" in logs["host"]
+    assert "does not share" not in logs["host"]
+    assert "manager.gpu_sharing=mps, but this manager does not share GPUs: it has no allocation" in logs["none"]
+    assert "sharing GPUs" not in logs["none"]
 
 
 def test_an_unusable_tool_makes_every_gpu_unavailable(

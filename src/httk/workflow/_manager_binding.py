@@ -130,7 +130,8 @@ class _Free:
         return None
 
     def whole_gpu_ids(self) -> list[str] | None:
-        """Return the free GPU ids a non-whole-node placement may take now, ``None`` when the node does not know them."""
+        """Return the free GPU ids a non-whole-node placement may take now, ``None`` when the node does not know
+        them."""
 
         if self.gpu_ids is None:
             return None
@@ -534,7 +535,8 @@ def assign(inventory: Inventory, requirement: Mapping[str, int]) -> Placement | 
     no ``procs`` on the node with the most free ones. ``mem`` counts only when
     the inventory places it. A ``gpu_share`` goes with all ``procs`` and ``mem``
     on one GPU of a node that shares GPUs: the shared GPU with the least room
-    that holds it, else an idle one kept for shared use, else the first idle one.
+    that holds it, else an idle one whose MPS daemon runs, else an idle one kept
+    for shared use, else the first idle one.
 
     :param inventory: The inventory, changed only when the attempt is placed.
     :param requirement: The attempt's effective requirement; other labels are ignored.

@@ -139,10 +139,10 @@ def test_a_node_shares_only_with_the_tool_and_distinct_uuids(
     # mps without the tool: warned once, and nothing shares.
     _without_tool(monkeypatch)
     path = os.environ["PATH"]
-    with caplog.at_level(logging.WARNING, logger="httk.workflow._mps"), _manager(ws) as manager:
+    with caplog.at_level(logging.WARNING, logger="httk.workflow.manager"), _manager(ws) as manager:
         assert manager._inventory is not None and not manager._inventory.nodes[0].shares_gpus
-    assert [record.getMessage() for record in caplog.records if record.name == "httk.workflow._mps"] == [
-        "manager.gpu_sharing=mps, but this node does not share its GPUs: nvidia-cuda-mps-control is not on PATH"
+    assert [r.getMessage() for r in caplog.records if getattr(r, "event", None) == "gpu_sharing_unavailable"] == [
+        "manager.gpu_sharing=mps, but this manager does not share GPUs: nvidia-cuda-mps-control is not on PATH"
     ]
     caplog.clear()
     tool_dir = tmp_path / "bin"
@@ -153,7 +153,7 @@ def test_a_node_shares_only_with_the_tool_and_distinct_uuids(
     # The tool, but no resolution (the stub), duplicate UUIDs, or missing ids: still no sharing.
     for resolved in (None, {"0": "GPU-x", "1": "GPU-x"}, {"0": "GPU-x"}):
         monkeypatch.setattr(_mps, "_resolve_gpu_uuids", lambda ids, resolved=resolved: resolved)
-        with caplog.at_level(logging.WARNING, logger="httk.workflow._mps"), _manager(ws) as manager:
+        with caplog.at_level(logging.WARNING, logger="httk.workflow.manager"), _manager(ws) as manager:
             assert manager._inventory is not None and not manager._inventory.nodes[0].shares_gpus
         assert "do not resolve to distinct UUIDs" in caplog.text
         caplog.clear()

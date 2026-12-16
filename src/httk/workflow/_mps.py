@@ -155,37 +155,34 @@ def _resolve_gpu_uuids(gpu_ids: Sequence[str]) -> dict[str, str] | str:
     return dict(zip(gpu_ids, lines, strict=True))
 
 
-def local_sharing(nodes: Sequence[Node], hostname: str) -> tuple[str, dict[str, str], str] | None:
+def local_sharing(nodes: Sequence[Node], hostname: str) -> tuple[str, dict[str, str], str] | str:
     """Return the host of the manager's own node, the UUID of each of its GPU ids and the MPS control program, when
-    the node can share its GPUs.
+    the node can share its GPUs, else why it cannot.
 
-    The node shares when its CUDA device ids are known, :data:`MPS_CONTROL` is on ``PATH`` and the ids resolve to
-    as many distinct UUIDs. Otherwise a node with GPUs gets one warning naming why.
+    The node shares when it has GPUs, their CUDA device ids are known, :data:`MPS_CONTROL` is on ``PATH`` and the
+    ids resolve to as many distinct UUIDs.
 
     :param nodes: The allocation's nodes.
     :param hostname: The manager's host name.
-    :return: ``(host, {gpu_id: uuid}, absolute path of the control program)``, or ``None`` when the node does not
-        share.
+    :return: ``(host, {gpu_id: uuid}, absolute path of the control program)``, or why the node does not share.
     """
 
     node = next((node for node in nodes if on_host(node, hostname)), None)
-    if node is None or not node.gpus:
-        return None
+    if node is None:
+        return "the allocation has no node on this host"
+    if not node.gpus:
+        return "the node on this host announces no GPUs"
     ids = node.gpu_ids
-    tool = shutil.which(MPS_CONTROL)
     if not ids or node.gpu_variable != "CUDA_VISIBLE_DEVICES":
-        reason = "its CUDA device ids (CUDA_VISIBLE_DEVICES) are not known"
-    elif tool is None:
-        reason = f"{MPS_CONTROL} is not on PATH"
-    else:
-        uuids = _resolve_gpu_uuids(ids)
-        if isinstance(uuids, dict) and set(uuids) == set(ids) and len(set(uuids.values())) == len(ids):
-            return node.host, dict(uuids), os.path.abspath(tool)
-        reason = "its GPU ids do not resolve to distinct UUIDs"
-        if isinstance(uuids, str):
-            reason += f": {uuids}"
-    _LOGGER.warning("manager.gpu_sharing=mps, but this node does not share its GPUs: %s", reason, extra=_CONTEXT)
-    return None
+        return "the CUDA device ids (CUDA_VISIBLE_DEVICES) of this host's GPUs are not known"
+    tool = shutil.which(MPS_CONTROL)
+    if tool is None:
+        return f"{MPS_CONTROL} is not on PATH"
+    uuids = _resolve_gpu_uuids(ids)
+    if isinstance(uuids, dict) and set(uuids) == set(ids) and len(set(uuids.values())) == len(ids):
+        return node.host, dict(uuids), os.path.abspath(tool)
+    reason = "this host's GPU ids do not resolve to distinct UUIDs"
+    return f"{reason}: {uuids}" if isinstance(uuids, str) else reason
 
 
 @dataclass
@@ -793,7 +790,10 @@ class MpsDaemons:
                 share.host == host and share.gpu_share and share.gpu_ids == (gpu,) for share in local.placement.nodes
             )
         )
-        return f"running shares, which go on uncapped: {', '.join(jobs) or '-'}"
+        return (
+            f"running shares ({', '.join(jobs) or '-'}), whose GPU work may fail; processes they start afterwards "
+            "run without MPS"
+        )
 
     def _quarantine(self, gpu: str, why: str) -> None:
         if gpu not in self._quarantined:

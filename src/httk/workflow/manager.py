@@ -205,7 +205,8 @@ class WorkCensus:
     a workflow it calls is not installed or not built here), ``requirements``
     (an unmet ``requires`` of the installed workflow, checked in this manager's
     environment), ``gpu_sharing`` (a ``gpu_share`` this manager cannot place:
-    ``off``, ``no_inventory``, ``confined`` or ``too_large``; or GPU health that
+    ``off``, ``no_inventory``, ``confined`` or ``too_large``, or ``invalid`` for an
+    invalid stored ``gpu_share``; or GPU health that
     keeps a requirement fitting idle nodes from fitting: ``unavailable`` or
     ``quarantined``),
     ``resources``, ``time`` (a ``mintime`` beyond the time left
@@ -690,9 +691,10 @@ class TaskManager:
         self.allocation = allocation
         # Per-node free capacity when the allocation lists its nodes; the placed labels are then scheduled by it.
         # The node of this manager's host that shares its GPUs, and the full UUID of each of its GPU ids.
-        found = None
+        sharing_found: tuple[str, dict[str, str], str] | str = "it has no allocation"
         if self._gpu_sharing == "mps" and allocation is not None:
-            found = _mps.local_sharing(allocation.nodes, self.hostname)
+            sharing_found = _mps.local_sharing(allocation.nodes, self.hostname)
+        found = sharing_found if isinstance(sharing_found, tuple) else None
         self._sharing_host: str | None = None if found is None else found[0]
         self._gpu_uuids: dict[str, str] = {} if found is None else found[1]
         self._inventory = Inventory.from_allocation(
@@ -706,6 +708,16 @@ class TaskManager:
         sharing = None if self._inventory is None else next((f for f in self._inventory.nodes if f.shares_gpus), None)
         if found is not None and sharing is not None:
             self._mps = _mps.MpsDaemons(self, sharing, self._gpu_uuids, found[2])
+        # Logged once the manager log is attached: why manager.gpu_sharing=mps shares no GPU, or None.
+        self._no_sharing: str | None = None
+        if self._gpu_sharing == "mps" and self._mps is None:
+            self._no_sharing = (
+                sharing_found
+                if isinstance(sharing_found, str)
+                else "it schedules by counts only, without a node inventory"
+                if self._inventory is None
+                else "its capacity leaves no GPU of this host's node"
+            )
         # Set by job debug, which runs a gpu_share job as if it asked for none.
         self._debugging = False
         if self._inventory is None and allocation is not None and allocation.nodes:
@@ -798,6 +810,7 @@ class TaskManager:
             self.scheduling_name,
             extra=self._event("manager_started", workspace=str(workspace.root), scheduling=self.scheduling_name),
         )
+        self._log_gpu_sharing()
         if self.drain_start is not None and self.drain_start <= time.time():
             _LOGGER.warning(
                 "the allocation's drain point passed %.0f s before this manager started; it will claim nothing",
@@ -915,6 +928,26 @@ class TaskManager:
         if force or now - self._last_heartbeat >= self.heartbeat_interval:
             self.owner.heartbeat()
             self._last_heartbeat = now
+
+    def _log_gpu_sharing(self) -> None:
+        """Log which GPUs ``manager.gpu_sharing=mps`` shares, or why it shares none; nothing with the setting off."""
+
+        if self._no_sharing is not None:
+            _LOGGER.warning(
+                "manager.gpu_sharing=mps, but this manager does not share GPUs: %s",
+                self._no_sharing,
+                extra=self._event("gpu_sharing_unavailable", reason=self._no_sharing, context="gpu_sharing"),
+            )
+        elif self._mps is not None and self._inventory is not None:
+            node = next(free.node for free in self._inventory.nodes if free.shares_gpus)
+            ids = list(node.gpu_ids or ())
+            _LOGGER.info(
+                "sharing GPUs %s of %s through NVIDIA MPS (%s)",
+                ", ".join(ids),
+                node.host,
+                ", ".join(self._gpu_uuids[gpu] for gpu in ids),
+                extra=self._event("gpu_sharing_started", host=node.host, gpu_ids=ids, context="gpu_sharing"),
+            )
 
     def _event(self, event: str, owned: OwnedJob | None = None, **fields: object) -> dict[str, object]:
         """Return structured logging fields describing one manager event."""
