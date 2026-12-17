@@ -12,17 +12,23 @@ is used whole or shared, never both at once: it leaves the free ``gpu_ids`` when
 its first share lands and returns when its last share ends. Modes
 (``gpu_mode``), health (``gpu_health``) and MPS daemons (``daemons``) govern
 only placements made now: the static fit of :func:`fits` plans on a clean node.
+
+Locality: on the manager's own node, when its NUMA topology is known, a placement takes CPU slots in the domains
+of its GPUs (or best-fitting one domain) and trades today's free, idle GPUs for interchangeable ones nearer free
+slots. Both change only which slots and GPUs are named: for placements :func:`assign` makes, by algorithms that never
+name slot or GPU identities, what is admitted and when stay as without locality.
 """
 
 import re
 import shlex
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Self
 
-from ._allocation import Allocation, Node, format_cpulist, parse_cpulist
+from ._allocation import Allocation, Node, apportion, format_cpulist, parse_cpulist
 from ._scheduler import scheduler_for
+from ._topology import Domain, Topology
 from .scheduling import GpuDaemonState, GpuHealth, GpuMode
 
 #: The requirement labels an inventory places, checked in this order when
@@ -77,6 +83,11 @@ class _Free:
     or MPS daemons, are then never on the node at the same time), the live share sum per shared GPU, the modes and
     health set per GPU, the state of each GPU's MPS daemon (``starting``, ``running`` or ``stopping``; absent for
     none), and the count of held non-whole-node placements with GPUs.
+
+    Locality, only on the manager's own node with a known topology: the domain of each CPU slot and GPU (``None``
+    when unlocalized; both fixed at construction), and *today_order*, the GPU ids in the order an inventory without
+    locality would list the GPUs in the same states: each GPU a placement takes instead of today's choice swaps
+    places with it, so today's choice, computed in this order, admits exactly what it would without locality.
     """
 
     node: Node
@@ -94,6 +105,9 @@ class _Free:
     gpu_health: dict[str, GpuHealth] = field(default_factory=dict[str, GpuHealth])
     daemons: dict[str, GpuDaemonState] = field(default_factory=dict[str, GpuDaemonState])
     whole_gpu_holders: int = 0
+    slot_domain: dict[str, int | None] = field(default_factory=dict[str, int | None])
+    gpu_domain: dict[str, int | None] = field(default_factory=dict[str, int | None])
+    today_order: list[str] | None = None
 
     @classmethod
     def of(cls, node: Node) -> Self:
@@ -111,8 +125,23 @@ class _Free:
         return self.holders == 0 and not self.whole
 
     def share(self, procs: int, gpus: int, mem: int | None, *, whole: bool = False) -> NodeShare:
-        """Return the share taking the first free slots and placeable ids, without reserving it."""
+        """Return the share taking the first free slots and placeable ids (on a node with locality and not whole:
+        interchangeable ids and slots near them), without reserving it."""
 
+        if self.slot_domain and not whole:
+            today = self.whole_gpu_ids()
+            chosen = None if today is None else today[:gpus]
+            if chosen is not None and self.today_order is not None:
+                chosen = self._listed(chosen if self.step_exclusive else self._substitute(chosen))
+            return NodeShare(
+                self.node.host,
+                procs,
+                mem,
+                gpus,
+                None if chosen is None else tuple(chosen),
+                self.local_slots(procs, chosen or ()),
+                False,
+            )
         slots = None if self.cpu_slots is None else tuple(self.cpu_slots[:procs])
         free_ids = self.gpu_ids if whole else self.whole_gpu_ids()
         ids = None if free_ids is None else tuple(free_ids[:gpus])
@@ -137,6 +166,9 @@ class _Free:
             return None
         if self.step_exclusive and (self.share_used or self.daemons):
             return []
+        if self.today_order is not None:
+            free = set(self.gpu_ids)
+            return [gpu for gpu in self.today_order if gpu in free and self.whole_refusal(gpu) is None]
         if not (self.gpu_health or self.gpu_mode or self.daemons):
             return self.gpu_ids
         return [gpu for gpu in self.gpu_ids if self.whole_refusal(gpu) is None]
@@ -178,17 +210,125 @@ class _Free:
 
     def share_gpu(self, share: int) -> str | None:
         """Return the GPU a *share* goes on now, or ``None``: the shared one with the least room that fits, then an
-        idle one whose MPS daemon runs, then an idle one kept for shared use, then an idle one in allocation order."""
+        idle one whose MPS daemon runs, then an idle one kept for shared use, then an idle one in allocation order (on
+        a node with locality: in today's order)."""
 
         if not self.shares_gpus:
             return None
-        placeable = [gpu for gpu in self.node.gpu_ids or () if self.share_refusal(gpu, share) is None]
+        order = self.node.gpu_ids if self.today_order is None else self.today_order
+        placeable = [gpu for gpu in order or () if self.share_refusal(gpu, share) is None]
         active = [gpu for gpu in placeable if gpu in self.share_used]
         if active:
             return max(active, key=lambda gpu: self.share_used[gpu])
         running = [gpu for gpu in placeable if gpu in self.daemons]
         kept = [gpu for gpu in placeable if self.gpu_mode.get(gpu) == "shared"]
         return next(iter(running or kept or placeable), None)
+
+    def _rank(self, gpu: str, cap: int | None = None) -> tuple[int, bool, int]:
+        # Most free slots in the GPU's domain (at most cap), localized first, then node order.
+        domain = self.gpu_domain.get(gpu)
+        slots = 0 if domain is None else sum(self.slot_domain[slot] == domain for slot in self.cpu_slots or ())
+        return (-(slots if cap is None else min(slots, cap)), domain is None, (self.node.gpu_ids or ()).index(gpu))
+
+    def _listed(self, gpus: Sequence[str]) -> list[str]:
+        # By domain (unlocalized last), then node order.
+        index = (self.node.gpu_ids or ()).index
+        return sorted(
+            gpus, key=lambda gpu: (self.gpu_domain.get(gpu) is None, self.gpu_domain.get(gpu) or 0, index(gpu))
+        )
+
+    def _substitute(self, today: Sequence[str]) -> list[str]:
+        # Today's whole GPUs, those with health ok traded for the best-ranked ok ones of their mode class.
+        ok = [gpu for gpu in self.whole_gpu_ids() or () if gpu not in self.gpu_health]
+        chosen = [gpu for gpu in today if gpu in self.gpu_health]
+        for mode in dict.fromkeys(self.gpu_mode.get(gpu) for gpu in today if gpu not in self.gpu_health):
+            count = sum(gpu not in self.gpu_health and self.gpu_mode.get(gpu) == mode for gpu in today)
+            chosen += sorted((gpu for gpu in ok if self.gpu_mode.get(gpu) == mode), key=self._rank)[:count]
+        return chosen
+
+    def substitute_share(self, gpu: str, share: int, procs: int) -> str:
+        """Return the GPU a *share* with *procs* takes instead of today's *gpu*: when *gpu* is idle without an MPS
+        daemon and its health is ok, the placeable such GPU of the same mode whose domain has the most free slots
+        (at most *procs*); otherwise *gpu* itself. A GPU holding shares is never traded: its shares stay on it, so
+        a later release would tell the two apart."""
+
+        if gpu in self.share_used or gpu in self.daemons or gpu in self.gpu_health:
+            return gpu
+        mode = self.gpu_mode.get(gpu)
+        candidates = [
+            other
+            for other in self.node.gpu_ids or ()
+            if other not in self.share_used
+            and other not in self.daemons
+            and other not in self.gpu_health
+            and self.gpu_mode.get(other) == mode
+            and self.share_refusal(other, share) is None
+        ]
+        return min(candidates, key=lambda other: self._rank(other, procs))
+
+    def local_slots(self, procs: int, gpus: Sequence[str]) -> tuple[str, ...]:
+        """Return *procs* free CPU slots for a placement with *gpus*, by domain, in node order.
+
+        With GPUs, each GPU in turn gets its quota of the slots from its own domain; what falls short comes from the
+        domains with the fewest unheld GPUs, then the most free slots, then the unlocalized slots. Without GPUs:
+        the one domain holding them all with the fewest unheld GPUs and then the fewest free slots, else the domains
+        with the most free slots, then the unlocalized slots.
+        """
+
+        free = self.cpu_slots or []
+        domains = sorted({domain for domain in self.slot_domain.values() if domain is not None})
+        # A GPU's domain may hold no slot (a cut, wide or unlocalized slots): it has none free.
+        left = defaultdict[int | None, list[str]](list)
+        for slot in free:
+            left[self.slot_domain[slot]].append(slot)
+        # The placement's own GPUs count as held: a block that falls short spills next to another of them.
+        unheld = Counter(self.gpu_domain.get(gpu) for gpu in self.gpu_ids or () if gpu not in gpus)
+        taken: set[str] = set()
+
+        def take(domain: int | None, count: int) -> int:
+            got = left[domain][:count]
+            del left[domain][:count]
+            taken.update(got)
+            return len(got)
+
+        short = procs
+        if gpus:
+            for position, gpu in enumerate(gpus):
+                quota = procs // len(gpus) + (position < procs % len(gpus))
+                domain = self.gpu_domain.get(gpu)
+                short -= 0 if domain is None else take(domain, quota)
+            order = sorted(domains, key=lambda domain: (unheld[domain], -len(left[domain]), domain))
+        elif holding := [domain for domain in domains if len(left[domain]) >= procs]:
+            order = [min(holding, key=lambda domain: (unheld[domain], len(left[domain]), domain))]
+        else:
+            order = sorted(domains, key=lambda domain: (-len(left[domain]), domain))
+        for domain in (*order, None):
+            short -= take(domain, short)
+        return tuple(slot for slot in free if slot in taken)
+
+    def today_gpus(self, share: NodeShare) -> list[str]:
+        """Return the GPU ids an inventory without locality gives a share planned now (before it is reserved)."""
+
+        if share.gpu_share:
+            gpu = self.share_gpu(share.gpu_share)
+            return [] if gpu is None else [gpu]
+        return (self.whole_gpu_ids() or [])[: share.gpus]
+
+    def trade(self, today: Sequence[str], chosen: Sequence[str]) -> None:
+        """Swap each GPU *chosen* instead of one of *today*'s with it in *today_order*, mode class by mode class."""
+
+        assert self.today_order is not None
+        given = [gpu for gpu in chosen if gpu not in today]
+        dropped = [gpu for gpu in today if gpu not in chosen]
+        for mode in dict.fromkeys(self.gpu_mode.get(gpu) for gpu in given):
+            pairs = zip(
+                [gpu for gpu in dropped if self.gpu_mode.get(gpu) == mode],
+                [gpu for gpu in given if self.gpu_mode.get(gpu) == mode],
+                strict=True,
+            )
+            for old, new in pairs:
+                first, second = self.today_order.index(old), self.today_order.index(new)
+                self.today_order[first], self.today_order[second] = new, old
 
     def reserve(self, share: NodeShare) -> None:
         # By identity: the share names the slots and ids it takes.
@@ -236,6 +376,7 @@ class Inventory:
         *,
         sharing_host: str | None = None,
         step_exclusive: bool = False,
+        topology: Topology | None = None,
     ) -> Self | None:
         """Build the empty inventory of an allocation, cut down to the manager's capacity.
 
@@ -245,11 +386,15 @@ class Inventory:
         so there is no inventory. ``mem`` is placed only when every node knows
         it; otherwise it is left to the manager's counters, override or not.
         The GPUs of the *sharing_host* node that survive those cuts are shared.
+        A *topology* places by locality on its host's node when that node knows its CPU slots; a ``procs`` cut
+        there spreads the retained slots over the domains in proportion to their slots (largest remainder), unlocalized
+        slots last, instead of keeping the first ones. GPU locality needs the node's GPU ids, each named once.
 
         :param allocation: The manager's allocation.
         :param capacity: The manager's validated capacity.
         :param sharing_host: The host of the node that shares its GPUs, or ``None``.
         :param step_exclusive: Whether the allocation's scheduler steps choose their GPUs themselves.
+        :param topology: The manager host's NUMA topology, or ``None`` to place without locality.
         :return: The inventory, or ``None`` without an allocation, without nodes,
             or when the capacity exceeds the nodes.
         """
@@ -283,6 +428,8 @@ class Inventory:
                 excess -= value - keep
                 if label == "procs":
                     slots = None if node.cpu_slots is None else node.cpu_slots[:keep]
+                    if topology is not None and node.host == topology[0] and node.cpu_slots is not None:
+                        slots = _spread(node.cpu_slots, keep, topology[1])
                     nodes[index] = replace(node, procs=keep, cpu_slots=slots)
                 elif label == "gpus":
                     ids = None if node.gpu_ids is None else node.gpu_ids[:keep]
@@ -293,11 +440,17 @@ class Inventory:
         for free in frees:
             free.step_exclusive = step_exclusive
             free.shares_gpus = free.node.host == sharing_host and bool(free.node.gpu_ids)
+            if topology is not None and free.node.host == topology[0] and free.node.cpu_slots:
+                free.slot_domain = {slot: _slot_domain(slot, topology[1]) for slot in free.node.cpu_slots}
+                ids = free.node.gpu_ids
+                if ids is not None and len(set(ids)) == len(ids):
+                    free.gpu_domain = {gpu: topology[2].get(gpu) for gpu in ids}
+                    free.today_order = list(ids)
         return cls(frees, labels)
 
     def empty(self, *, health: Collection[GpuHealth] = (), modes: bool = False) -> Self:
         """Return a clean copy of this inventory: nothing reserved, no GPU modes, health or MPS daemons (whether a
-        node shares its GPUs and whether it is step-exclusive are kept).
+        node shares its GPUs, whether it is step-exclusive, its locality and today's GPU order are kept).
 
         :param health: The GPU health values that are kept.
         :param modes: Whether the GPU modes are kept.
@@ -312,6 +465,9 @@ class Inventory:
                     step_exclusive=free.step_exclusive,
                     gpu_health={gpu: value for gpu, value in free.gpu_health.items() if value in health},
                     gpu_mode=dict(free.gpu_mode) if modes else {},
+                    slot_domain=free.slot_domain,
+                    gpu_domain=free.gpu_domain,
+                    today_order=None if free.today_order is None else list(free.today_order),
                 )
                 for free in self.nodes
             ],
@@ -339,6 +495,29 @@ def on_host(node: Node, hostname: str) -> bool:
     """
 
     return node.local or node.host == hostname or node.host.split(".")[0] == hostname.split(".")[0]
+
+
+def _slot_domain(slot: str, domains: Sequence[Domain]) -> int | None:
+    # The domain holding all of the slot's CPUs, or None.
+    cpus = parse_cpulist(slot)
+    return next((domain.index for domain in domains if cpus <= domain.cpus), None)
+
+
+def _spread(slots: Sequence[str], keep: int, domains: Sequence[Domain]) -> tuple[str, ...]:
+    # The first slots of each domain, as many per domain as the largest remainder over their slot counts gives, the
+    # unlocalized ones last; in node order.
+    located = [_slot_domain(slot, domains) for slot in slots]
+    indices = sorted({domain for domain in located if domain is not None})
+    counts = [located.count(domain) for domain in indices]
+    localized = min(keep, sum(counts))
+    quota: dict[int | None, int] = dict(zip(indices, apportion(localized, counts) if counts else [], strict=True))
+    quota[None] = keep - localized
+    kept: list[str] = []
+    for slot, domain in zip(slots, located, strict=True):
+        if quota[domain] > 0:
+            kept.append(slot)
+            quota[domain] -= 1
+    return tuple(kept)
 
 
 def _total(nodes: Sequence[Node], label: str) -> int:
@@ -436,7 +615,11 @@ def _plan(inventory: Inventory, requirement: Mapping[str, int]) -> list[tuple[_F
             if free.procs < procs or (mem is not None and (free.mem or 0) < mem):
                 continue
             if (gpu := free.share_gpu(gpu_share)) is not None:
-                slots = None if free.cpu_slots is None else tuple(free.cpu_slots[:procs])
+                slots: tuple[str, ...] | None = None if free.cpu_slots is None else tuple(free.cpu_slots[:procs])
+                if free.slot_domain:
+                    if free.today_order is not None:
+                        gpu = free.substitute_share(gpu, gpu_share, procs)
+                    slots = free.local_slots(procs, (gpu,))
                 return [(free, NodeShare(free.node.host, procs, mem, 0, (gpu,), slots, False, gpu_share))]
         return None
     if count >= 1:
@@ -536,7 +719,10 @@ def assign(inventory: Inventory, requirement: Mapping[str, int]) -> Placement | 
     the inventory places it. A ``gpu_share`` goes with all ``procs`` and ``mem``
     on one GPU of a node that shares GPUs: the shared GPU with the least room
     that holds it, else an idle one whose MPS daemon runs, else an idle one kept
-    for shared use, else the first idle one.
+    for shared use, else the first idle one. On a node with locality the slots
+    are taken near the GPUs, and the GPUs (except whole-node ones) may be
+    swapped for free, idle ones in the same state nearer free slots; for an
+    algorithm that never names slot or GPU identities, admission is the same.
 
     :param inventory: The inventory, changed only when the attempt is placed.
     :param requirement: The attempt's effective requirement; other labels are ignored.
@@ -547,6 +733,8 @@ def assign(inventory: Inventory, requirement: Mapping[str, int]) -> Placement | 
     if shares is None:
         return None
     for free, share in shares:
+        if free.today_order is not None and not share.whole and share.gpu_ids:
+            free.trade(free.today_gpus(share), share.gpu_ids)
         free.reserve(share)
     return Placement(tuple(share for _, share in shares), gpu_variable(shares))
 
@@ -672,6 +860,9 @@ def validate_placement(inventory: Inventory, requirement: Mapping[str, int], pla
 
 def reserve_exact(inventory: Inventory, placement: Placement) -> None:
     """Reserve a placement :func:`validate_placement` accepted, by the slots and ids it names.
+
+    An explicit binding (``default_binding``, ``start(binding=)``) names its own identities: it is outside the
+    locality admission guarantee and leaves today's GPU order as it is.
 
     :param inventory: The inventory.
     :param placement: The placement.

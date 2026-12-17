@@ -196,13 +196,36 @@ def parse_cpulist(cpulist: str) -> set[int]:
     return cpus
 
 
+def apportion(total: int, weights: Sequence[int]) -> list[int]:
+    """Split *total* over *weights* by the largest remainder of ``total * weight / sum(weights)``, ties to the
+    lower index; each part is at most its weight when *total* is at most their sum.
+
+    :param total: What is split.
+    :param weights: The weights, not all zero.
+    :return: One part per weight, summing to *total*.
+    """
+
+    whole = sum(weights)
+    parts = [total * weight // whole for weight in weights]
+    by_remainder = sorted(range(len(weights)), key=lambda index: (-(total * weights[index] % whole), index))
+    for index in by_remainder[: total - sum(parts)]:
+        parts[index] += 1
+    return parts
+
+
 def local_cpu_slots(procs: int) -> tuple[str, ...] | None:
     """Split this process's CPU affinity into *procs* equal slots.
+
+    On a host whose NUMA domains partition the affinity, each slot lies within one domain where it can: the slots
+    are spread over the domains in proportion to how many fit in each, listed domain by domain, and only the
+    slots that fit no domain are cut from the CPUs left over.
 
     :param procs: The processor slots.
     :return: One cpulist per slot (leftover CPUs stay unused), or ``None`` when
         the affinity is unknown or has fewer CPUs than slots.
     """
+
+    from ._topology import numa_domains  # _topology builds on this module
 
     try:
         cpus = sorted(os.sched_getaffinity(0))
@@ -211,7 +234,21 @@ def local_cpu_slots(procs: int) -> tuple[str, ...] | None:
     chunk = len(cpus) // procs if procs > 0 else 0
     if chunk == 0:
         return None
-    return tuple(format_cpulist(cpus[index * chunk : (index + 1) * chunk]) for index in range(procs))
+    domains = numa_domains(cpus)
+    if len(domains) < 2:
+        return tuple(format_cpulist(cpus[index * chunk : (index + 1) * chunk]) for index in range(procs))
+    runs = [sorted(domain.cpus.intersection(cpus)) for domain in domains]
+    fitting = [len(run) // chunk for run in runs]
+    counts = apportion(procs, fitting) if sum(fitting) >= procs else fitting
+    slots = [
+        run[index * chunk : (index + 1) * chunk]
+        for run, count in zip(runs, counts, strict=True)
+        for index in range(count)
+    ]
+    used = {cpu for slot in slots for cpu in slot}
+    pool = [cpu for cpu in cpus if cpu not in used]
+    slots += [pool[index * chunk : (index + 1) * chunk] for index in range(procs - len(slots))]
+    return tuple(format_cpulist(slot) for slot in slots)
 
 
 def _gpu_ids(environ: Mapping[str, str]) -> tuple[str, tuple[str, ...]] | None:

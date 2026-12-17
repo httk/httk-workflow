@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 from test_binding import HOST, _Campaign
 
-from httk.workflow import TaskManager
+from httk.workflow import TaskManager, _topology
 from httk.workflow._allocation import (
     Allocation,
     Node,
@@ -76,8 +76,9 @@ def test_cpulists_render_compactly_and_parse_back() -> None:
             parse_cpulist(bad)
 
 
-def test_probes_discover_local_slots_only_when_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_probes_discover_local_slots_only_when_asked(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1, 2, 3, 4, 5, 6, 7}, raising=False)
+    monkeypatch.setattr(_topology, "NODE_ROOT", tmp_path)  # no NUMA domains, whatever the test host has
     assert local_cpu_slots(4) == ("0-1", "2-3", "4-5", "6-7")
     assert local_cpu_slots(3) == ("0-1", "2-3", "4-5")
     assert local_cpu_slots(9) is None and local_cpu_slots(0) is None
