@@ -17,6 +17,7 @@ from httk.workflow._confine import (
     default_readonly_paths,
     filtered_attempt_environment,
     is_override_key,
+    launch_arguments_setting,
     launch_mpi_setting,
 )
 
@@ -227,6 +228,7 @@ def test_override_keys_are_the_manager_launch_keys_and_every_confine_key() -> No
         "manager.confine.block_mpi_spawn",
         "manager.launch_template",
         "manager.launch_mpi",
+        "manager.launch_arguments",
         "manager.bind_cpus",
         "manager.gpu_sharing",
     }
@@ -259,6 +261,18 @@ def test_launch_mpi_accepts_plugin_names(value: str) -> None:
 def test_launch_mpi_refuses_other_values(value: object) -> None:
     with pytest.raises(ValueError, match="manager.launch_mpi"):
         launch_mpi_setting({"manager.launch_mpi": value})
+
+
+def test_launch_arguments_split_like_shell_words() -> None:
+    assert launch_arguments_setting({}) == launch_arguments_setting({"manager.launch_arguments": ""}) == ()
+    value = "--cpu-bind=cores  --export='A B'"
+    assert launch_arguments_setting({"manager.launch_arguments": value}) == ("--cpu-bind=cores", "--export=A B")
+
+
+@pytest.mark.parametrize("value", ["--x='open", "a\0b", "--x ''", 2, ["--x"]])
+def test_launch_arguments_refuses_other_values(value: object) -> None:
+    with pytest.raises(ValueError, match="^setting manager.launch_arguments"):
+        launch_arguments_setting({"manager.launch_arguments": value})
 
 
 def test_filtered_environment_hides_the_scheduler_and_sets_private_paths() -> None:

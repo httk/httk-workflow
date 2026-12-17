@@ -199,6 +199,20 @@ def test_launch_mpi_is_validated_at_configure_and_add(tmp_path: Path, remote: Re
     assert stored["settings"]["manager.launch_mpi"] == "pmix"
 
 
+def test_launch_arguments_is_validated_at_configure_and_add(tmp_path: Path, remote: Remote) -> None:
+    project = tmp_path / "project"
+    initialize_project(project, name="launch-arguments-validation")
+    message = "setting manager.launch_arguments does not split"
+    with pytest.raises(ValueError, match=message):
+        add_launcher("bad", template="slurm", settings={"manager.launch_arguments": "--x='open"}, project=project)
+    bundle = add_launcher("cluster", template="slurm", settings={"manager.launch_arguments": ""}, project=project)
+    with pytest.raises(ValueError, match=message):
+        configure_launcher("cluster", {"manager.launch_arguments": "--x='open"}, project=project)
+    configure_launcher("cluster", {"manager.launch_arguments": "--cpu-bind=cores"}, project=project)
+    stored = json.loads((bundle / "launcher.json").read_text(encoding="utf-8"))
+    assert stored["settings"]["manager.launch_arguments"] == "--cpu-bind=cores"
+
+
 @pytest.mark.parametrize("value", ["NONE", "NIL"])
 def test_slurm_export_accepts_none_and_nil(tmp_path: Path, remote: Remote, value: str) -> None:
     project = tmp_path / "project"

@@ -408,23 +408,29 @@ def test_launch_arguments_reach_an_unconfined_prefix(tmp_path: Path) -> None:
     assert _record(records, job_id)["environ"]["HTTK_WORKFLOW_LAUNCH"] == "mpirun -np 1 --bind-to core"
 
 
-def test_launch_arguments_reach_every_confined_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+# Without the template word the algorithm's arguments are appended; with it, manager.launch_arguments lead them.
+@pytest.mark.parametrize(("word", "static"), [("", ()), (" {launch_arguments}", ("env", "HTTK_TEST_STATIC=1"))])
+def test_launch_arguments_reach_every_confined_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, word: str, static: tuple[str, ...]
+) -> None:
     require_namespaces()
     bench = _Bench(tmp_path.resolve(), monkeypatch)
     try:
         job_id = bench.submit("arguments", 'result["first"] = run([*launch, "true"])\n')
+        bench.settings["manager.launch_template"] += word
+        bench.settings["manager.launch_arguments"] = " ".join(static)
         algorithm = _Scripted({})
         options = LaunchOptions(launch_arguments=("env", "HTTK_TEST_ARGUMENT=1"))
         with bench.manager(scheduling=algorithm) as manager:
             assert _pass(manager, algorithm, _start_with(options=options)).status == "started"
             (local,) = manager._running.values()
             assert local.launches is not None and local.launches.context is not None
-            assert local.launches.context.launch_arguments == ("env", "HTTK_TEST_ARGUMENT=1")
+            assert local.launches.context.launch_arguments == (*static, "env", "HTTK_TEST_ARGUMENT=1")
             manager.run_until_idle(timeout=60.0)
         result = bench.result(job_id)
         assert result["launch"] == client_prefix() and result["first"]["code"] == 0, result
         (line,) = bench.record.read_text(encoding="utf-8").splitlines()
-        assert " args=env HTTK_TEST_ARGUMENT=1 " in line
+        assert f" args={' '.join((*static, 'env', 'HTTK_TEST_ARGUMENT=1'))} " in line
     finally:
         bench.kill_recorded()
         shutil.rmtree(bench.shm, ignore_errors=True)

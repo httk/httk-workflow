@@ -11,6 +11,7 @@ and an unlocked job's runner copy ``workflow/``) are overlaid read-only on that 
 import logging
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -45,6 +46,7 @@ CONFINE_OVERRIDE_KEYS = frozenset(
         "manager.confine.block_mpi_spawn",
         "manager.launch_template",
         "manager.launch_mpi",
+        "manager.launch_arguments",
         "manager.bind_cpus",
         "manager.gpu_sharing",
     }
@@ -343,6 +345,28 @@ def launch_mpi_setting(settings: Mapping[str, object]) -> str | None:
     if value is not None and not _LAUNCH_MPI.match(value):
         raise ValueError(f"setting manager.launch_mpi must be 1-32 lowercase letters, digits or underscores: {value!r}")
     return value
+
+
+def launch_arguments_setting(settings: Mapping[str, object]) -> tuple[str, ...]:
+    """Return the validated ``manager.launch_arguments`` setting split like shell words, ``()`` when unset or empty.
+
+    :param settings: Effective settings: workspace settings with the manager's pinned overrides applied.
+    :return: The words added to every rendered launch prefix, before the scheduling algorithm's.
+    :raises ValueError: If the value is not a string, contains NUL or empty words, or does not split like shell words.
+    """
+
+    value = _string(settings, "manager.launch_arguments")
+    if not value:
+        return ()
+    if "\0" in value:
+        raise ValueError("setting manager.launch_arguments must not contain NUL")
+    try:
+        words = tuple(shlex.split(value))
+    except ValueError as exc:
+        raise ValueError(f"setting manager.launch_arguments does not split like shell words: {exc}") from exc
+    if "" in words:
+        raise ValueError("setting manager.launch_arguments must not contain empty words")
+    return words
 
 
 def filtered_attempt_environment(environment: Mapping[str, str]) -> dict[str, str]:

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ._allocation import argv_allocation, half_physical_memory_mb, split_allocation
-from ._confine import confine_settings, launch_mpi_setting
+from ._confine import confine_settings, launch_arguments_setting, launch_mpi_setting
 from ._daemon_policy import SBATCH_OPTIONS_SETTING, SLURM_EXPORT_SETTING, sbatch_option_lines, validate_slurm_export
 from ._durations import duration_setting
 from ._util import write_json_atomic
@@ -112,6 +112,7 @@ def _validate_launcher_metadata(
         raise ValueError("manager launcher settings must be an object")
     _validate_settings(settings)
     launch_mpi_setting(settings)
+    launch_arguments_setting(settings)
     if metadata.get("kind") == "slurm":
         # Pinned on every manager this bundle starts; refuse a bad value before any submission.
         confine_settings(settings)

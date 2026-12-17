@@ -23,7 +23,13 @@ from .._allocation import (
     probe_allocation,
     split_allocation,
 )
-from .._confine import CONFINE_PREFIX, confine_settings, is_override_key, launch_mpi_setting
+from .._confine import (
+    CONFINE_PREFIX,
+    confine_settings,
+    is_override_key,
+    launch_arguments_setting,
+    launch_mpi_setting,
+)
 from .._durations import format_duration, parse_slurm_duration, time_limit_bound
 from .._logging import LOG_LEVELS, add_log_file, configure_logging
 from .._scheduler import detect_scheduler
@@ -65,8 +71,8 @@ _ALLOCATION_HELP = (
 _WORKER_RESOURCE_HELP = "advertise COUNT units of resource NAME to the scheduler (repeatable; procs and mem are shared fairly among --workers)"
 _SETTING_KEYS = (
     "manager.confine, manager.confine.block_mpi_spawn, manager.launch_template, manager.launch_mpi, "
-    "manager.bind_cpus, manager.gpu_sharing or confine.*, or manager.scheduling and its manager.scheduling.NAME.OPTION "
-    "options"
+    "manager.launch_arguments, manager.bind_cpus, manager.gpu_sharing or confine.*, or manager.scheduling and its "
+    "manager.scheduling.NAME.OPTION options"
 )
 _SCHEDULING_NAME = re.compile(r"[a-z][a-z0-9_]*")
 _SCHEDULING_HELP = (
@@ -288,6 +294,8 @@ def _setting_override(text: str) -> str:
             confine_settings({key: value})
         if key == "manager.launch_mpi":
             launch_mpi_setting({key: value})
+        if key == "manager.launch_arguments":
+            launch_arguments_setting({key: value})
         if key == "manager.gpu_sharing":
             gpu_sharing_setting({key: value})
     except ValueError as exc:

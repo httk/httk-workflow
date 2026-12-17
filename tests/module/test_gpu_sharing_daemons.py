@@ -616,15 +616,19 @@ def test_a_forked_child_does_not_keep_a_daemon_alive(tmp_path: Path, pids: Path)
 
 def test_a_share_in_a_scheduler_allocation_gets_no_launch_prefix(tmp_path: Path, pids: Path) -> None:
     campaign = _Shares(tmp_path)
+    # manager.launch_arguments has no prefix to extend, nor to refuse without a template word.
+    campaign.workspace.set_setting("manager.launch_arguments", "--cpu-bind=cores")
     campaign.submit("share", gpu_share=50, procs=1)
     campaign.submit("cpu", procs=1)
     with _manager(campaign, kind="slurm") as manager:
-        assert campaign.seen(manager, "share")["env"]["HTTK_WORKFLOW_LAUNCH"] is None
-        assert " srun --ntasks=1 " in str(campaign.seen(manager, "cpu")["env"]["HTTK_WORKFLOW_LAUNCH"])
+        share = campaign.seen(manager, "share")
+        assert share["env"]["HTTK_WORKFLOW_LAUNCH"] is None and "launch" not in share["binding"]
+        assert str(campaign.seen(manager, "cpu")["env"]["HTTK_WORKFLOW_LAUNCH"]).endswith(" --cpu-bind=cores")
         campaign.workspace.set_setting("manager.launch_template", "mpirun -np {procs}")
         campaign.submit("templated", gpu_share=50, procs=1)
         assert campaign.seen(manager, "templated")["env"]["HTTK_WORKFLOW_LAUNCH"] is None
         campaign.finish(manager, "share", "cpu", "templated")
+    campaign.workspace.set_setting("manager.launch_arguments", "")
     # A host allocation renders the template for a share as for any attempt.
     campaign.submit("host", gpu_share=50, procs=1)
     with _manager(campaign) as manager:

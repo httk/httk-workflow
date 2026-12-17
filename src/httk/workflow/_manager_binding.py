@@ -849,6 +849,7 @@ def render_launch(
     cpus_per_proc: int = 1,
     mem: int | None = None,
     mpi: str | None = None,
+    static_arguments: Sequence[str] = (),
     launch_arguments: Sequence[str] = (),
 ) -> list[str] | None:
     """Return the launch prefix a runner puts before its parallel command.
@@ -858,11 +859,13 @@ def render_launch(
     ``{gpus}``, ``{mem}`` (MB on the first node, or empty) and
     ``{cpus_per_proc}`` are substituted in each word; other braces stay as
     written. A word that is exactly ``{launch_arguments}`` becomes the
-    *launch_arguments* (zero or more words); without that word they are
-    appended. Without a template, the allocation scheduler supplies its default
-    step arguments from the placement and normalized allocation metadata, with
-    *mpi* as the step's MPI plugin, followed by the *launch_arguments*; the
-    template owns its argv, so *mpi* is ignored with one.
+    *static_arguments* followed by the *launch_arguments* (zero or more words);
+    without that word the *launch_arguments* are appended, and
+    *static_arguments* are refused. Without a template, the allocation scheduler
+    supplies its default step arguments from the placement and normalized
+    allocation metadata, with *mpi* as the step's MPI plugin, followed by the
+    *static_arguments* and then the *launch_arguments*; the template owns its
+    argv, so *mpi* is ignored with one.
 
     :param placement: The attempt's placement.
     :param kind: The allocation kind.
@@ -873,9 +876,11 @@ def render_launch(
     :param mem: The attempt's ``mem`` requirement, the step memory when the
         shares carry none because the inventory does not place memory.
     :param mpi: The ``manager.launch_mpi`` plugin of the default step, or ``None``.
+    :param static_arguments: The ``manager.launch_arguments`` words.
     :param launch_arguments: Further launch arguments the scheduling algorithm chose.
     :return: The prefix, or ``None`` when no default scheduler step applies.
-    :raises ValueError: If the template is invalid or the scheduler cannot launch the placement.
+    :raises ValueError: If the template is invalid or has no ``{launch_arguments}`` word for non-empty
+        *static_arguments*, or the scheduler cannot launch the placement.
     """
 
     shares = placement.nodes
@@ -902,17 +907,21 @@ def render_launch(
         placed = False
         for token in shlex.split(template):
             if token == _ARGUMENTS:
-                words.extend(launch_arguments)
+                words.extend((*static_arguments, *launch_arguments))
                 placed = True
             elif _ARGUMENTS in token:
                 raise ValueError(f"the launch template placeholder {_ARGUMENTS} must be a word of its own")
             else:
                 words.append(_PLACEHOLDER.sub(substitute, token))
-        return words if placed else [*words, *launch_arguments]
+        if placed:
+            return words
+        if static_arguments:
+            raise ValueError("manager.launch_arguments needs a {launch_arguments} word in manager.launch_template")
+        return [*words, *launch_arguments]
     scheduler = scheduler_for(kind)
     if scheduler is None:
         return None
     argv = scheduler.step_argv(
         placement, nodefile=nodefile, gpus_present=gpus_present, cpus_per_proc=cpus_per_proc, mem=mem, mpi=mpi
     )
-    return None if argv is None else [*argv, *launch_arguments]
+    return None if argv is None else [*argv, *static_arguments, *launch_arguments]

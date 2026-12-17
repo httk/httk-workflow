@@ -375,6 +375,26 @@ def test_nodefile_and_launch_prefix() -> None:
     mpi = render_launch(single, kind="slurm", template=None, nodefile="/n", mpi="pmi2")
     assert mpi is not None and mpi[:5] == [*srun, "--mpi=pmi2", "--ntasks=4"]
     assert render_launch(single, kind="slurm", template="run {procs}", nodefile="/n", mpi="pmi2") == ["run", "4"]
+    # manager.launch_arguments follow the step's own arguments (or go at a template's {launch_arguments} word),
+    # before the scheduling algorithm's; a template without that word refuses them; no prefix, no effect.
+    static = ("--cpu-bind=cores", "--mem-bind=local")
+
+    def steered(template: str | None, kind: str = "slurm") -> list[str] | None:
+        return render_launch(
+            single, kind=kind, template=template, nodefile="/n", static_arguments=static, launch_arguments=("--x",)
+        )
+
+    step = render_launch(single, kind="slurm", template=None, nodefile="/n")
+    assert step is not None and steered(None) == [*step, *static, "--x"]
+    assert steered("mpirun -np {procs} {launch_arguments} --tag") == [
+        *("mpirun", "-np", "4", *static, "--x", "--tag"),
+    ]
+    with pytest.raises(ValueError, match=r"manager.launch_arguments needs a \{launch_arguments\} word"):
+        steered("mpirun -np {procs}")
+    assert render_launch(single, kind="slurm", template="mpirun", nodefile="/n", launch_arguments=("--x",)) == [
+        *("mpirun", "--x"),
+    ]
+    assert steered(None, "host") is None
     placement = Placement(shares, None)
     template = "mpirun -np {procs} --hostfile {nodefile} -x OMP={cpus_per_proc} --host '{hosts}' {mem}"
     assert render_launch(placement, kind="host", template=template, nodefile="/n") == [
@@ -593,6 +613,40 @@ def test_launch_mpi_setting_adds_the_srun_mpi_plugin(tmp_path: Path) -> None:
             f"env SLURM_HOSTFILE={nodefile} srun --mpi=pmi2 --ntasks=8 "
         )
         campaign.finish(manager, "mpi")
+
+
+def test_launch_arguments_setting_extends_the_prefix_or_fails_the_attempt(tmp_path: Path) -> None:
+    campaign = _Campaign(tmp_path)
+    campaign.workspace.set_setting("manager.launch_arguments", "--cpu-bind=cores --mem-bind=local")
+    campaign.submit("mpi", procs=8)
+    with _manager(campaign, kind="slurm") as manager:
+        launch = campaign.seen(manager, "mpi")["binding"]["launch"]
+        assert "--ntasks=8" in launch and launch[-2:] == ["--cpu-bind=cores", "--mem-bind=local"]
+        campaign.finish(manager, "mpi")
+        campaign.workspace.set_setting("manager.launch_template", "mpirun -np {procs} {launch_arguments} --tag")
+        campaign.submit("templated", procs=2)
+        assert campaign.seen(manager, "templated")["binding"]["launch"] == [
+            *("mpirun", "-np", "2", "--cpu-bind=cores", "--mem-bind=local", "--tag"),
+        ]
+        campaign.finish(manager, "templated")
+        # Never appended to a template: one without the word fails the attempt's preparation.
+        campaign.workspace.set_setting("manager.launch_template", "mpirun -np {procs}")
+        campaign.submit("unplaced", procs=2)
+        deadline = time.monotonic() + 20.0
+        while campaign.kind("unplaced") != "failed":
+            assert time.monotonic() < deadline, "the launch never failed"
+            manager.tick()
+        failure = _failure(campaign.workspace, campaign.jobs["unplaced"])
+        assert failure["code"] == "protocol_error" and "{launch_arguments} word" in failure["message"]
+        # A malformed value fails the attempt's preparation the same way.
+        campaign.workspace.set_setting("manager.launch_arguments", "--x='open")
+        campaign.submit("malformed", procs=2)
+        deadline = time.monotonic() + 20.0
+        while campaign.kind("malformed") != "failed":
+            assert time.monotonic() < deadline, "the launch never failed"
+            manager.tick()
+        failure = _failure(campaign.workspace, campaign.jobs["malformed"])
+        assert failure["code"] == "protocol_error" and "setting manager.launch_arguments" in failure["message"]
 
 
 def test_without_an_allocation_nothing_is_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

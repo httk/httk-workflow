@@ -591,9 +591,9 @@ class TaskManager:
     :param deadline_margin: Stop claiming work this many seconds before *end_time*.
     :param allocation: The probed allocation this manager runs inside, or ``None``; recorded in ``owner.json``.
     :param setting_overrides: Pinned ``manager.confine``, ``manager.confine.block_mpi_spawn``,
-        ``manager.launch_template``, ``manager.launch_mpi``, ``manager.bind_cpus``, ``confine.*``,
-        ``manager.scheduling`` and ``manager.scheduling.*`` settings that win over the workspace settings for this
-        manager's lifetime.
+        ``manager.launch_template``, ``manager.launch_mpi``, ``manager.launch_arguments``, ``manager.bind_cpus``,
+        ``manager.gpu_sharing``, ``confine.*``, ``manager.scheduling`` and ``manager.scheduling.*`` settings that
+        win over the workspace settings for this manager's lifetime.
     :param launch_id: The launch id its launcher gave this manager (``HTTK_LAUNCH_ID``), recorded in
         ``owner.json``, or ``None`` when no launcher started it.
     :param scheduling: The scheduling algorithm deciding which ready jobs to start: an instance, used as is; a
@@ -658,8 +658,9 @@ class TaskManager:
             if not isinstance(key, str) or not _confine.is_override_key(key) or not isinstance(value, str):
                 raise ValueError(
                     "a pinned setting must be manager.confine, manager.confine.block_mpi_spawn, "
-                    "manager.launch_template, manager.launch_mpi, manager.bind_cpus, manager.gpu_sharing, confine.*, "
-                    f"manager.scheduling or manager.scheduling.* with a string value: {key!r}"
+                    "manager.launch_template, manager.launch_mpi, manager.launch_arguments, manager.bind_cpus, "
+                    "manager.gpu_sharing, confine.*, manager.scheduling or manager.scheduling.* with a string value: "
+                    f"{key!r}"
                 )
         self.workspace = workspace
         #: Pinned settings that win over the workspace settings for this manager's lifetime.
@@ -2452,6 +2453,13 @@ class TaskManager:
             # dead); it also holds the trusted nodefile of the launch prefix.
             launch_dir = self.owner.launch_dir(attempt_id, "0")
             launch_arguments = () if steering is None else steering.launch_arguments
+            static_arguments: tuple[str, ...] = ()
+            if placement is not None:
+                # Read once: the binding's prefix and every confined launch render the same words.
+                try:
+                    static_arguments = _confine.launch_arguments_setting(settings)
+                except ValueError as exc:
+                    raise FormatError(str(exc)) from exc
             binding, binding_environment, pin_cpus = (
                 (None, {}, None)
                 if placement is None
@@ -2461,6 +2469,7 @@ class TaskManager:
                     launch_dir,
                     settings,
                     requirement.get("mem"),
+                    static_arguments=static_arguments,
                     launch_arguments=launch_arguments,
                     explicit=steering is not None and steering.placement is not None,
                 )
@@ -2485,7 +2494,8 @@ class TaskManager:
                     # Already validated by the binding above, which rendered the prefix.
                     mpi=_confine.launch_mpi_setting(settings),
                     confinement=checked.launch,
-                    launch_arguments=launch_arguments,
+                    # The binding above refused static words a template has no place for, so they lead.
+                    launch_arguments=(*static_arguments, *launch_arguments),
                 )
                 binding_environment["HTTK_WORKFLOW_LAUNCH"] = _manager_launches.client_prefix()
             context = attempt_context(
@@ -3001,6 +3011,7 @@ class TaskManager:
         settings: Mapping[str, Any],
         mem: int | None,
         *,
+        static_arguments: Sequence[str] = (),
         launch_arguments: Sequence[str] = (),
         explicit: bool = False,
     ) -> tuple[dict[str, Any], dict[str, str], set[int] | None]:
@@ -3008,9 +3019,9 @@ class TaskManager:
 
         The nodefile goes to the runner launch's directory below this owner (trusted, and its path has no ``~``
         that the job directory's name has), so the shell-quoted launch prefix needs no quoting of its own; the
-        job-readable ``binding.json`` stays in the attempt control directory. The scheduling algorithm's
-        *launch_arguments* go into the rendered prefix; the CPU slots of an *explicit* binding pin the attempt even
-        without ``manager.bind_cpus``.
+        job-readable ``binding.json`` stays in the attempt control directory. The ``manager.launch_arguments``
+        *static_arguments* and the scheduling algorithm's *launch_arguments* go into the rendered prefix; the CPU
+        slots of an *explicit* binding pin the attempt even without ``manager.bind_cpus``.
         """
 
         durable = self.workspace.durable
@@ -3039,6 +3050,7 @@ class TaskManager:
                     cpus_per_proc=self.allocation.cpus_per_proc,
                     mem=mem,
                     mpi=mpi,
+                    static_arguments=static_arguments,
                     launch_arguments=launch_arguments,
                 )
             except ValueError as exc:

@@ -107,7 +107,8 @@ class LaunchContext:
     :param mem: The attempt's ``mem`` requirement, or ``None``.
     :param mpi: The effective ``manager.launch_mpi`` plugin of the scheduler default, or ``None``.
     :param confinement: The rank sandbox settings.
-    :param launch_arguments: Arguments the scheduling algorithm added to every rendered launch prefix.
+    :param launch_arguments: The ``manager.launch_arguments`` words, then the arguments the scheduling algorithm
+        added, in every rendered launch prefix.
     """
 
     placement: Placement
