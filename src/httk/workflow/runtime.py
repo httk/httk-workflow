@@ -100,8 +100,9 @@ class AttemptContext:
     stop_warning: int | None = None
     #: The ``nodes`` (host, procs, gpus and, when placed, mem), ``nodefile``,
     #: ``file`` (the full ``binding.json`` with per-node ``cpus`` and
-    #: ``gpu_ids``) and, when one applies, ``launch`` prefix this attempt was
-    #: given by a manager with a node inventory; ``None`` otherwise.
+    #: ``gpu_ids`` and, on a node placed by locality, ``cpu_domains`` and
+    #: ``gpu_domains``) and, when one applies, ``launch`` prefix this attempt
+    #: was given by a manager with a node inventory; ``None`` otherwise.
     binding: Mapping[str, Any] | None = None
 
     @classmethod

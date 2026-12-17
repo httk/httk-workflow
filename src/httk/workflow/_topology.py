@@ -48,13 +48,23 @@ def _cpus(path: Path) -> set[int] | None:
         return None
 
 
-def _memory(directory: Path, index: int) -> int | None:
+def _memory(directory: Path, index: int, key: str = "MemTotal") -> int | None:
     try:
         text = (directory / "meminfo").read_text(encoding="ascii")
     except (OSError, UnicodeDecodeError):
         return None
-    found = re.search(rf"^Node {index} MemTotal:\s+([0-9]+) kB$", text, re.MULTILINE)
+    found = re.search(rf"^Node {index} {key}:\s+([0-9]+) kB$", text, re.MULTILINE)
     return None if found is None else int(found[1]) // 1024
+
+
+def free_memory(index: int) -> int | None:
+    """Return the kernel's ``MemFree`` of one NUMA node now, which excludes reclaimable page cache.
+
+    :param index: The NUMA node number.
+    :return: The free memory in MiB, or ``None`` when unreadable.
+    """
+
+    return _memory(NODE_ROOT / f"node{index}", index, "MemFree")
 
 
 def numa_domains(affinity: Collection[int]) -> tuple[Domain, ...]:

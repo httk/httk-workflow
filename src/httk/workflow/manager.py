@@ -726,6 +726,7 @@ class TaskManager:
             validated_resources,
             sharing_host=self._sharing_host,
             step_exclusive=allocation is not None and scheduler_for(allocation.kind) is not None,
+            topology=self._topology,
         )
         # The MPS daemons of the node that shares its GPUs, started as shares land on its GPUs.
         self._mps: _mps.MpsDaemons | None = None
@@ -835,6 +836,7 @@ class TaskManager:
             extra=self._event("manager_started", workspace=str(workspace.root), scheduling=self.scheduling_name),
         )
         self._log_gpu_sharing()
+        self._log_locality()
         if self.drain_start is not None and self.drain_start <= time.time():
             _LOGGER.warning(
                 "the allocation's drain point passed %.0f s before this manager started; it will claim nothing",
@@ -972,6 +974,64 @@ class TaskManager:
                 ", ".join(self._gpu_uuids[gpu] for gpu in ids),
                 extra=self._event("gpu_sharing_started", host=node.host, gpu_ids=ids, context="gpu_sharing"),
             )
+
+    def _log_locality(self) -> None:
+        """Log the domains the manager places by locality on, computed from the cut inventory, or why it does not;
+        nothing with ``manager.bind_cpus`` off at start or on a host with fewer than two NUMA domains. Domain CPUs
+        are the domains' full cpulists, which may include CPUs outside the manager's affinity."""
+
+        free = None if self._inventory is None else next((f for f in self._inventory.nodes if f.slot_domain), None)
+        reason = self._no_topology
+        host: str | None = None
+        if self._topology is not None:
+            host = self._topology[0]
+            if free is None:
+                kept = self._inventory is not None and any(f.node.host == host for f in self._inventory.nodes)
+                reason = "the manager's capacity leaves " + (
+                    "its node on this host no CPU slots" if kept else "no node on this host"
+                )
+        elif reason is not None and self.allocation is not None:
+            host = next((node.host for node in self.allocation.nodes if on_host(node, self.hostname)), None)
+        if reason is not None:
+            _LOGGER.info(
+                "not placing by locality on %s: %s",
+                host or "this host",
+                reason,
+                extra=self._event("locality_unavailable", host=host, reason=reason, context="locality"),
+            )
+            return
+        if self._topology is None or free is None:
+            return
+        slots, gpus = free.node.cpu_slots or (), free.node.gpu_ids or ()
+
+        def counted(domain: int | None) -> tuple[int, list[str]]:
+            count = sum(free.slot_domain[slot] == domain for slot in slots)
+            return count, [gpu for gpu in gpus if free.gpu_domain.get(gpu) == domain]
+
+        def text(count: int, ids: Sequence[str]) -> str:
+            return f"{count} slot{'' if count == 1 else 's'}, GPUs {', '.join(ids) or 'none'}"
+
+        domains: list[dict[str, object]] = []
+        parts: list[str] = []
+        for domain in self._topology[1]:
+            count, ids = counted(domain.index)
+            cpus = format_cpulist(domain.cpus)
+            domains.append({"index": domain.index, "cpus": cpus, "slots": count, "gpu_ids": ids})
+            parts.append(f"domain {domain.index} (CPUs {cpus}, {text(count, ids)})")
+        count, ids = counted(None)
+        line = f"placing by locality on {free.node.host}: {', '.join(parts)}; unlocalized: {text(count, ids)}"
+        extra = self._event(
+            "locality_started",
+            host=free.node.host,
+            domains=domains,
+            unlocalized={"slots": count, "gpu_ids": ids},
+            context="locality",
+        )
+        # The probe is recalled only where it ran (never started here): a failure leaves every GPU unlocalized.
+        if gpus and self._gpu_probe.cache_info().currsize and isinstance(failed := self._gpu_probe(), str):
+            line += f" (GPUs unlocalized: {failed})"
+            extra["gpu_reason"] = failed
+        _LOGGER.info("%s", line, extra=extra)
 
     def _event(self, event: str, owned: OwnedJob | None = None, **fields: object) -> dict[str, object]:
         """Return structured logging fields describing one manager event."""
@@ -2519,6 +2579,7 @@ class TaskManager:
                     confinement=checked.launch,
                     # The binding above refused static words a template has no place for, so they lead.
                     launch_arguments=(*static_arguments, *launch_arguments),
+                    pin=None if pin_cpus is None else frozenset(pin_cpus),
                 )
                 binding_environment["HTTK_WORKFLOW_LAUNCH"] = _manager_launches.client_prefix()
             context = attempt_context(
@@ -3079,15 +3140,22 @@ class TaskManager:
             except ValueError as exc:
                 source = "workspace setting manager.launch_template" if template is not None else "scheduler launch"
                 raise FormatError(f"{source}: {exc}") from exc
-        nodes = describe(placement)
+        nodes = describe(placement, self._inventory)
         full: dict[str, Any] = {"nodes": nodes, "nodefile": str(nodefile)}
         if launch is not None:
             full["launch"] = launch
-        # The per-slot cpulists and GPU ids can be large, so the context keeps only the counts.
+        # The per-slot cpulists, GPU ids and their domains can be large, so the context keeps only the counts.
         _fs.write_file(_fs.loc(control / "binding.json"), json_bytes(full) + b"\n", durable=durable)
         binding = {
             **full,
-            "nodes": [{key: value for key, value in node.items() if key not in ("cpus", "gpu_ids")} for node in nodes],
+            "nodes": [
+                {
+                    key: value
+                    for key, value in node.items()
+                    if key not in ("cpus", "gpu_ids", "cpu_domains", "gpu_domains")
+                }
+                for node in nodes
+            ],
             "file": str(control / "binding.json"),
         }
         environment = {

@@ -195,7 +195,8 @@ def test_a_share_on_another_host_gets_no_gpu_export(tmp_path: Path, monkeypatch:
 
 @_PINNABLE
 @pytest.mark.parametrize("bind", [True, False])
-def test_bind_cpus_pins_a_local_share_to_its_slots(tmp_path: Path, bind: bool) -> None:
+def test_bind_cpus_pins_a_local_share_to_its_slots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bind: bool) -> None:
+    monkeypatch.setattr(_topology, "NODE_ROOT", tmp_path / "no-numa")  # whatever the test host has
     campaign = _Devices(tmp_path)
     if bind:
         campaign.workspace.set_setting("manager.bind_cpus", "true")
@@ -215,6 +216,7 @@ def test_a_failed_pin_warns_and_runs_unpinned(
         raise OSError(22, "Invalid argument")
 
     monkeypatch.setattr(os, "sched_setaffinity", refuse)
+    monkeypatch.setattr(_topology, "NODE_ROOT", tmp_path / "no-numa")  # whatever the test host has
     campaign = _Devices(tmp_path)
     campaign.workspace.set_setting("manager.bind_cpus", "yes")
     campaign.submit("unpinned", procs=1)

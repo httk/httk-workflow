@@ -1004,9 +1004,19 @@ def nodefile_lines(placement: Placement) -> list[str]:
     return [share.host for share in placement.nodes for _ in range(share.procs)]
 
 
-def describe(placement: Placement) -> list[dict[str, Any]]:
-    """Return the context ``binding.nodes`` of a placement, omitting unknown members."""
+def describe(placement: Placement, inventory: Inventory | None = None) -> list[dict[str, Any]]:
+    """Return the context ``binding.nodes`` of a placement, omitting unknown members.
 
+    On a node of *inventory* that places by locality, each share also lists the NUMA domain of each of its
+    ``cpus`` (``cpu_domains``) and, with GPU ids, of each of its ``gpu_ids`` (``gpu_domains``): a domain index,
+    or ``None`` where unlocalized.
+
+    :param placement: The placement.
+    :param inventory: The inventory it was placed in, or ``None`` to list no domains.
+    :return: One member mapping per share.
+    """
+
+    local = {} if inventory is None else {free.node.host: free for free in inventory.nodes if free.slot_domain}
     nodes: list[dict[str, Any]] = []
     for share in placement.nodes:
         item: dict[str, Any] = {"host": share.host, "procs": share.procs, "gpus": share.gpus}
@@ -1018,6 +1028,10 @@ def describe(placement: Placement) -> list[dict[str, Any]]:
             item["gpu_ids"] = list(share.gpu_ids)
         if share.cpu_slots is not None:
             item["cpus"] = list(share.cpu_slots)
+        if (free := local.get(share.host)) is not None:
+            item["cpu_domains"] = [free.slot_domain.get(slot) for slot in share.cpu_slots or ()]
+            if share.gpu_ids is not None:
+                item["gpu_domains"] = [free.gpu_domain.get(gpu) for gpu in share.gpu_ids]
         nodes.append(item)
     return nodes
 

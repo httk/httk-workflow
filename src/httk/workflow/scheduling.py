@@ -9,7 +9,7 @@ overcommit workers or resources, start work while the manager drains, or touch
 a job it does not own.
 
 Views (:class:`ReadyJob`, :class:`LiveAttempt`, :class:`ManagerView`,
-:class:`NodeView`, :class:`GpuView`) are immutable snapshots, valid for the pass that produced
+:class:`NodeView`, :class:`DomainView`, :class:`GpuView`) are immutable snapshots, valid for the pass that produced
 them; every action re-validates the view it is given. The built-in algorithms
 live in :mod:`httk.workflow.scheduling_algorithms`.
 """
@@ -30,6 +30,7 @@ __all__ = [
     "Blocker",
     "ControlResult",
     "ControlStatus",
+    "DomainView",
     "GpuDaemonState",
     "GpuHealth",
     "GpuMode",
@@ -244,6 +245,8 @@ class GpuView:
     :param share_used: The sum of the GPU shares it holds, in percent.
     :param health: Whether it takes placements.
     :param daemon: The state of its MPS control daemon, or ``None`` without one.
+    :param domain: The NUMA domain it is attached to, on the manager's own node when it places by locality, or
+        ``None`` when unlocalized.
     """
 
     gpu_id: str
@@ -253,6 +256,32 @@ class GpuView:
     share_used: int
     health: GpuHealth
     daemon: GpuDaemonState | None
+    domain: int | None = None
+
+
+@dataclass(frozen=True)
+class DomainView:
+    """One NUMA domain of the manager's own node, when the manager places by locality.
+
+    :param index: The NUMA node number.
+    :param cpus: All of its CPUs, as a cpulist; it may include CPUs outside the manager's affinity (see
+        :attr:`ManagerView.permitted_cpus`).
+    :param mem: Its physical memory in MiB, or ``None`` when unknown.
+    :param kernel_mem_free: The kernel's ``MemFree`` of the NUMA node when the view was built, in MiB, or ``None``
+        when unreadable. It excludes reclaimable page cache and counts every process on the host, so it is not
+        comparable to :attr:`NodeView.free_mem`, the manager's own accounting.
+    :param gpu_ids: The node's GPUs attached to it.
+    :param cpu_slots: The node's processor slots within it, as cpulists.
+    :param free_cpu_slots: Those of its processor slots that are free.
+    """
+
+    index: int
+    cpus: str
+    mem: int | None
+    kernel_mem_free: int | None
+    gpu_ids: tuple[str, ...]
+    cpu_slots: tuple[str, ...]
+    free_cpu_slots: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -276,6 +305,9 @@ class NodeView:
     :param step_exclusive: Whether its scheduler steps choose GPUs themselves: GPU shares and whole-GPU placements
         are then never on it at the same time, and whole-GPU placements also wait for every MPS daemon on it to end.
     :param gpu_devices: Its GPUs in allocation order, held or not, when it knows their ids; otherwise empty.
+    :param domains: Its NUMA domains, on the manager's own node when the manager places by locality (decided at
+        start: ``manager.bind_cpus`` on and two or more domains); otherwise empty. Slots and GPUs in no domain
+        are unlocalized.
     """
 
     host: str
@@ -294,6 +326,7 @@ class NodeView:
     shares_gpus: bool = False
     step_exclusive: bool = False
     gpu_devices: tuple[GpuView, ...] = ()
+    domains: tuple[DomainView, ...] = ()
 
 
 @dataclass(frozen=True, eq=False)

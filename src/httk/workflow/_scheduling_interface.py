@@ -15,7 +15,7 @@ from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, get_args
 
-from . import _confine, _kernel, _manager_scheduling
+from . import _confine, _kernel, _manager_scheduling, _topology
 from ._allocation import bind_cpus_setting, format_cpulist
 from ._attempt_scope import scope_pids, set_affinity
 from ._manager_binding import (
@@ -37,6 +37,7 @@ from .scheduling import (
     BlockedJob,
     Blocker,
     ControlResult,
+    DomainView,
     GpuMode,
     GpuModeResult,
     GpuView,
@@ -593,6 +594,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
                 shares_gpus=free.shares_gpus,
                 step_exclusive=free.step_exclusive,
                 gpu_devices=_gpu_views(free, manager._gpu_uuids if free.shares_gpus else {}),
+                domains=_domain_views(free, manager._topology),
             )
             for free in inventory.nodes
         )
@@ -1235,9 +1237,32 @@ def _gpu_views(free: _Free, uuids: Mapping[str, str]) -> tuple[GpuView, ...]:
             share_used=free.share_used.get(gpu, 0),
             health=free.gpu_health.get(gpu, "ok"),
             daemon=free.daemons.get(gpu),
+            domain=free.gpu_domain.get(gpu),
         )
         for gpu in free.node.gpu_ids or ()
     )
+
+
+def _domain_views(free: _Free, topology: _topology.Topology | None) -> tuple[DomainView, ...]:
+    # The topology's domains with the cut node's slots and GPUs in each, on the node that places by locality.
+    if topology is None or not free.slot_domain:
+        return ()
+    unheld = set(free.cpu_slots or ())
+    views: list[DomainView] = []
+    for domain in topology[1]:
+        slots = tuple(slot for slot in free.node.cpu_slots or () if free.slot_domain[slot] == domain.index)
+        views.append(
+            DomainView(
+                index=domain.index,
+                cpus=format_cpulist(domain.cpus),
+                mem=domain.mem,
+                kernel_mem_free=_topology.free_memory(domain.index),
+                gpu_ids=tuple(gpu for gpu in free.node.gpu_ids or () if free.gpu_domain.get(gpu) == domain.index),
+                cpu_slots=slots,
+                free_cpu_slots=tuple(slot for slot in slots if slot in unheld),
+            )
+        )
+    return tuple(views)
 
 
 def _stop_cause(local: "RunningAttempt") -> StopCause | None:

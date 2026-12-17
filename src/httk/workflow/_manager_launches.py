@@ -12,8 +12,9 @@ which publishes a request in ``launch/`` of the attempt directory. The manager a
   memory and ``launch.json`` (a random launch token), creates ``ID.stdout`` and ``ID.stderr`` exclusively,
   and starts the launch template rendered in memory around the rank helper in a new session, behind a gate.
   ``process.json`` (the death proof's record, see :mod:`httk.workflow._death`) is written before the gate
-  opens, and the gate opens only while the attempt is this owner's live attempt and the owner is alive. It
-  never interprets the request's command.
+  opens, and the gate opens only while the attempt is this owner's live attempt and the owner is alive. A
+  launch of an attempt pinned to CPUs is pinned to them before its gate opens. It never interprets the
+  request's command.
 * **Supervision.** A launch that exits gets an ``exited`` status. The client's stop marker, or the attempt
   stopping being live, stops the launch: ``SIGTERM`` to its process group, ``SIGKILL`` after
   ``cancel_grace_seconds``, a ``stopped`` status once the group is gone, and an ``uncertain`` status (with
@@ -40,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from . import _death, _fs, _kernel
-from ._allocation import RecordedAllocation
+from ._allocation import RecordedAllocation, format_cpulist
 from ._attempt_process import process_group_alive, terminate_process
 from ._confine import ConfineSettings
 from ._launch_protocol import (
@@ -109,6 +110,8 @@ class LaunchContext:
     :param confinement: The rank sandbox settings.
     :param launch_arguments: The ``manager.launch_arguments`` words, then the arguments the scheduling algorithm
         added, in every rendered launch prefix.
+    :param pin: The CPUs the attempt is pinned to, which every launch process is pinned to before its gate opens,
+        or ``None``.
     """
 
     placement: Placement
@@ -120,6 +123,7 @@ class LaunchContext:
     mpi: str | None
     confinement: LaunchConfinement
     launch_arguments: tuple[str, ...] = ()
+    pin: frozenset[int] | None = None
 
 
 def launch_confinement(settings: ConfineSettings, *, block_userns: bool) -> LaunchConfinement:
@@ -673,6 +677,18 @@ def _start(manager: Any, attempt: Any, state: AttemptLaunches, directory: int, r
     # Only a launch template run on this host alone keeps every rank in the leader's process group; a scheduler
     # step (srun) starts its ranks outside it.
     local = context.template is not None and manager._local_share(context.placement) is not None
+    if context.pin is not None:
+        # Like the attempt's runner: its ranks inherit the pin, set before the gate lets them start.
+        try:
+            os.sched_setaffinity(process.pid, context.pin)
+        except (AttributeError, OSError) as exc:
+            _LOGGER.warning(
+                "cannot pin launch %s of attempt %s to CPUs %s: %s",
+                request_id,
+                attempt.attempt_id,
+                format_cpulist(context.pin),
+                exc,
+            )
     try:
         write_process_record(manager, trusted, attempt.attempt_id, request_id, process.pid, ranks_local_only=local)
         # A manager frozen since admission may wake after its attempt ended or its owner was declared dead:
