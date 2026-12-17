@@ -9,6 +9,7 @@ claim returned; every cross-actor move goes through the kernel.
 """
 
 import dataclasses
+import functools
 import json
 import logging
 import math
@@ -41,6 +42,7 @@ from . import (
     _mps,
     _requests,
     _store,
+    _topology,
     gc,
     removal,
     seals,
@@ -693,8 +695,29 @@ class TaskManager:
         # Per-node free capacity when the allocation lists its nodes; the placed labels are then scheduled by it.
         # The node of this manager's host that shares its GPUs, and the full UUID of each of its GPU ids.
         sharing_found: tuple[str, dict[str, str], str] | str = "it has no allocation"
+        # The node on this host, and its GPU UUID probe: run at most once, by whichever of sharing and locality
+        # asks first.
+        node = None if allocation is None else next((n for n in allocation.nodes if on_host(n, self.hostname)), None)
+        ids = () if node is None else node.gpu_ids or ()
+        probe = functools.cache(lambda: _mps._resolve_gpu_uuids(ids))
+        # Kept so the startup line can recall the probe's failure reason; only call it where it has already run
+        # (when _topology maps GPUs), never to start a probe.
+        self._gpu_probe = probe
         if self._gpu_sharing == "mps" and allocation is not None:
-            sharing_found = _mps.local_sharing(allocation.nodes, self.hostname)
+            sharing_found = _mps.local_sharing(allocation.nodes, self.hostname, probe)
+        # Locality, decided once from the start settings: this host's domains and its GPUs' domains, or why not
+        # (only recorded when manager.bind_cpus is on and the host has two or more NUMA domains).
+        self._topology: _topology.Topology | None = None
+        self._no_topology: str | None = None
+        if bind_cpus_setting(settings):
+            located = _topology.local_topology(
+                node or ("it has no allocation" if allocation is None else "the allocation has no node on this host"),
+                probe,
+            )
+            if isinstance(located, str):
+                self._no_topology = located
+            else:
+                self._topology = located
         found = sharing_found if isinstance(sharing_found, tuple) else None
         self._sharing_host: str | None = None if found is None else found[0]
         self._gpu_uuids: dict[str, str] = {} if found is None else found[1]

@@ -346,16 +346,18 @@ def test_format_uuid() -> None:
         _mps_helper.format_uuid(b"\0" * 15)
 
 
-def _fake_cuda(count: int, *, failing: str | None = None, legacy: bool = False) -> SimpleNamespace:
-    """A stand-in for ``ctypes.CDLL("libcuda.so.1")`` whose calls fill the byref arguments."""
+def _fake_cuda(
+    count: int, *, failing: str | None = None, legacy: bool = False, attribute: bool = True
+) -> SimpleNamespace:
+    """A stand-in for ``ctypes.CDLL("libcuda.so.1")`` whose calls fill the byref arguments; device *n* has the host
+    NUMA id ``2 n + 5`` unless ``cuDeviceGetAttribute`` is missing (*attribute*) or failing."""
 
     def call(name: str, fill: Any = None) -> Any:
         def function(*args: Any) -> int:
-            if name == failing:
-                return 999
+            # A failing call may still write its result argument.
             if fill is not None:
                 fill(*args)
-            return 0
+            return 999 if name == failing else 0
 
         return function
 
@@ -373,20 +375,37 @@ def _fake_cuda(count: int, *, failing: str | None = None, legacy: bool = False) 
         cuDeviceGetCount=call("cuDeviceGetCount", set_count),
         cuDeviceGet=call("cuDeviceGet", set_device),
     )
+
+    def set_attribute(pointer: Any, attribute: int, device: int) -> None:
+        assert attribute == 134
+        pointer._obj.value = 2 * device + 5
+
     setattr(library, "cuDeviceGetUuid" if legacy else "cuDeviceGetUuid_v2", call("uuid", set_uuid))
+    if attribute:
+        library.cuDeviceGetAttribute = call("attribute", set_attribute)
     return library
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_uuids_prints_one_uuid_per_device(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], legacy: bool
+@pytest.mark.parametrize(
+    ("library", "numa"),
+    [
+        (_fake_cuda(2), ("5", "7")),
+        (_fake_cuda(2, legacy=True), ("5", "7")),
+        (_fake_cuda(2, attribute=False), ("-1", "-1")),
+        (_fake_cuda(2, failing="attribute"), ("-1", "-1")),
+    ],
+)
+def test_uuids_prints_one_uuid_and_host_numa_id_per_device(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], library: SimpleNamespace, numa: tuple[str, str]
 ) -> None:
-    monkeypatch.setattr(ctypes, "CDLL", lambda name: _fake_cuda(2, legacy=legacy))
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: library)
     assert _mps_helper.main(["uuids", "0", "1"]) == 0
     assert capsys.readouterr().out.splitlines() == [
-        "GPU-00010203-0405-0607-0809-0a0b0c0d0e0f",
-        "GPU-10111213-1415-1617-1819-1a1b1c1d1e1f",
+        f"GPU-00010203-0405-0607-0809-0a0b0c0d0e0f {numa[0]}",
+        f"GPU-10111213-1415-1617-1819-1a1b1c1d1e1f {numa[1]}",
     ]
+    if hasattr(library, "cuDeviceGetAttribute"):
+        assert library.cuDeviceGetAttribute.argtypes == [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
 
 
 @pytest.mark.parametrize(

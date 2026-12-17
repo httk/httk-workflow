@@ -17,14 +17,16 @@ clean stop.
 import logging
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import weakref
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -58,6 +60,7 @@ _QUIESCE_SECONDS = 10.0
 #: Seconds one control command of :meth:`MpsDaemons.quiesce` may take at most.
 _QUIESCE_COMMAND_SECONDS = 5.0
 _CONTEXT = {"context": "gpu_sharing"}
+_NUMA_ID = re.compile(r"-?[0-9]+")
 
 type _Identity = tuple[int, int]
 
@@ -114,11 +117,13 @@ def _run_control(tool: str, environment: Mapping[str, str], command: str, second
     return client.returncode, output
 
 
-def _resolve_gpu_uuids(gpu_ids: Sequence[str]) -> dict[str, str] | str:
-    """Return the full UUID (``GPU-...``) of each of this host's CUDA device ids, or why they cannot be resolved.
+def _resolve_gpu_uuids(gpu_ids: Sequence[str]) -> dict[str, tuple[str, int]] | str:
+    """Return the full UUID (``GPU-...``) and the host NUMA id (``-1`` when unknown) of each of this host's CUDA
+    device ids, or why they cannot be resolved.
 
     The helper probes the driver with ``CUDA_VISIBLE_DEVICES`` set to the ids and its MPS pipe directory pointed
-    into a fresh private directory that is never created, so the probe never attaches to an MPS daemon.
+    into a fresh private directory that is never created, so the probe never attaches to an MPS daemon. A helper
+    that outlives :data:`_PROBE_SECONDS` is killed and not waited for (it may sleep uninterruptibly in the driver).
     """
 
     root: Path | None = None
@@ -129,33 +134,46 @@ def _resolve_gpu_uuids(gpu_ids: Sequence[str]) -> dict[str, str] | str:
             "CUDA_VISIBLE_DEVICES": ",".join(gpu_ids),
             "CUDA_MPS_PIPE_DIRECTORY": str(root / "noprobe"),
         }
-        done = subprocess.run(
+        helper = subprocess.Popen(
             [sys.executable, "-I", str(_HELPER), "uuids", *gpu_ids],
             env=environment,
             cwd="/",
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             errors="replace",
-            timeout=_PROBE_SECONDS,
-            check=False,
         )
-    except subprocess.TimeoutExpired:
-        return f"the CUDA UUID probe took more than {_PROBE_SECONDS:g} s"
+        try:
+            stdout, stderr = helper.communicate(timeout=_PROBE_SECONDS)
+        except BaseException as exc:
+            helper.kill()
+            for stream in (helper.stdout, helper.stderr):
+                if stream is not None:
+                    stream.close()
+            # Not waited for here (it may sleep uninterruptibly in the driver): reaped in the background once it
+            # exits.
+            threading.Thread(target=helper.wait, daemon=True).start()
+            if isinstance(exc, subprocess.TimeoutExpired):
+                return f"the CUDA UUID probe took more than {_PROBE_SECONDS:g} s"
+            raise
     except OSError as exc:
         return f"the CUDA UUID probe cannot run: {exc}"
     finally:
         if root is not None:
             shutil.rmtree(root, ignore_errors=True)
-    lines = done.stdout.split()
-    if done.returncode != 0 or len(lines) != len(gpu_ids) or len(set(lines)) != len(lines):
-        return f"the CUDA UUID probe failed (status {done.returncode}): {_tail(done.stderr) or 'no reason given'}"
-    if not all(line.startswith("GPU-") for line in lines):
-        return f"the CUDA UUID probe printed no GPU UUIDs: {_tail(done.stdout)}"
-    return dict(zip(gpu_ids, lines, strict=True))
+    rows = [line.split() for line in stdout.splitlines()]
+    uuids = {row[0] for row in rows if row}
+    if helper.returncode != 0 or len(rows) != len(gpu_ids) or len(uuids) != len(rows):
+        return f"the CUDA UUID probe failed (status {helper.returncode}): {_tail(stderr) or 'no reason given'}"
+    if not all(len(row) == 2 and row[0].startswith("GPU-") and _NUMA_ID.fullmatch(row[1]) for row in rows):
+        return f"the CUDA UUID probe printed no GPU UUIDs with host NUMA ids: {_tail(stdout)}"
+    return {gpu: (row[0], int(row[1])) for gpu, row in zip(gpu_ids, rows, strict=True)}
 
 
-def local_sharing(nodes: Sequence[Node], hostname: str) -> tuple[str, dict[str, str], str] | str:
+def local_sharing(
+    nodes: Sequence[Node], hostname: str, probe: Callable[[], dict[str, tuple[str, int]] | str]
+) -> tuple[str, dict[str, str], str] | str:
     """Return the host of the manager's own node, the UUID of each of its GPU ids and the MPS control program, when
     the node can share its GPUs, else why it cannot.
 
@@ -164,6 +182,8 @@ def local_sharing(nodes: Sequence[Node], hostname: str) -> tuple[str, dict[str, 
 
     :param nodes: The allocation's nodes.
     :param hostname: The manager's host name.
+    :param probe: Runs (or recalls) :func:`_resolve_gpu_uuids` for the ids of the node on this host; called only
+        once everything else allows sharing.
     :return: ``(host, {gpu_id: uuid}, absolute path of the control program)``, or why the node does not share.
     """
 
@@ -178,11 +198,12 @@ def local_sharing(nodes: Sequence[Node], hostname: str) -> tuple[str, dict[str, 
     tool = shutil.which(MPS_CONTROL)
     if tool is None:
         return f"{MPS_CONTROL} is not on PATH"
-    uuids = _resolve_gpu_uuids(ids)
-    if isinstance(uuids, dict) and set(uuids) == set(ids) and len(set(uuids.values())) == len(ids):
-        return node.host, dict(uuids), os.path.abspath(tool)
+    found = probe()
+    uuids = {gpu: uuid for gpu, (uuid, _) in found.items()} if isinstance(found, dict) else {}
+    if set(uuids) == set(ids) and len(set(uuids.values())) == len(ids):
+        return node.host, uuids, os.path.abspath(tool)
     reason = "this host's GPU ids do not resolve to distinct UUIDs"
-    return f"{reason}: {uuids}" if isinstance(uuids, str) else reason
+    return f"{reason}: {found}" if isinstance(found, str) else reason
 
 
 @dataclass

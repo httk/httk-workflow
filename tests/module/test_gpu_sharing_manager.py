@@ -74,7 +74,7 @@ def tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     pids = tmp_path / "fake-mps-pids"
     monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{os.environ.get('PATH', '')}")
     monkeypatch.setenv("FAKE_MPS_PIDS", str(pids))
-    monkeypatch.setattr(_mps, "_resolve_gpu_uuids", lambda ids: {gpu: UUIDS[gpu] for gpu in ids})
+    monkeypatch.setattr(_mps, "_resolve_gpu_uuids", lambda ids: {gpu: (UUIDS[gpu], -1) for gpu in ids})
     yield program
     kill_fakes(pids)
 
@@ -151,13 +151,13 @@ def test_a_node_shares_only_with_the_tool_and_distinct_uuids(
     (tool_dir / _mps.MPS_CONTROL).chmod(0o755)
     monkeypatch.setenv("PATH", f"{tool_dir}{os.pathsep}{path}")
     # The tool, but no resolution (the stub), duplicate UUIDs, or missing ids: still no sharing.
-    for resolved in (None, {"0": "GPU-x", "1": "GPU-x"}, {"0": "GPU-x"}):
+    for resolved in (None, {"0": ("GPU-x", -1), "1": ("GPU-x", -1)}, {"0": ("GPU-x", -1)}):
         monkeypatch.setattr(_mps, "_resolve_gpu_uuids", lambda ids, resolved=resolved: resolved)
         with caplog.at_level(logging.WARNING, logger="httk.workflow.manager"), _manager(ws) as manager:
             assert manager._inventory is not None and not manager._inventory.nodes[0].shares_gpus
         assert "do not resolve to distinct UUIDs" in caplog.text
         caplog.clear()
-    monkeypatch.setattr(_mps, "_resolve_gpu_uuids", lambda ids: {gpu: UUIDS[gpu] for gpu in ids})
+    monkeypatch.setattr(_mps, "_resolve_gpu_uuids", lambda ids: {gpu: (UUIDS[gpu], -1) for gpu in ids})
     with _manager(ws) as manager:
         assert manager._inventory is not None
         (free,) = manager._inventory.nodes

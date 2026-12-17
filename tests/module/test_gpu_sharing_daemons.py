@@ -10,6 +10,7 @@ import logging
 import os
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import replace
@@ -79,7 +80,7 @@ def pids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     monkeypatch.setenv("FAKE_MPS_PIDS", str(recorded))
     monkeypatch.setenv("FAKE_MPS_MODE", "ok")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
-    monkeypatch.setattr(_mps, "_resolve_gpu_uuids", lambda ids: {gpu: UUIDS[gpu] for gpu in ids})
+    monkeypatch.setattr(_mps, "_resolve_gpu_uuids", lambda ids: {gpu: (UUIDS[gpu], -1) for gpu in ids})
     yield recorded
     kill_fakes(recorded)
 
@@ -676,16 +677,21 @@ def test_the_uuid_probe_runs_the_helper_in_a_private_directory_and_checks_its_an
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[dict[str, Any]] = []
-    answer = subprocess.CompletedProcess[str]([], 0, f"{UUIDS['0']}\n{UUIDS['1']}\n", "")
+    answer = (0, f"{UUIDS['0']} 0\n{UUIDS['1']} -1\n", "")
 
-    def run(argv: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
-        root = Path(options["env"]["CUDA_MPS_PIPE_DIRECTORY"]).parent
-        calls.append({"argv": argv, "root": root, "mode": root.stat().st_mode & 0o777, **options})
-        assert not (root / "noprobe").exists()
-        return answer
+    class Helper:
+        def __init__(self, argv: list[str], **options: Any) -> None:
+            root = Path(options["env"]["CUDA_MPS_PIPE_DIRECTORY"]).parent
+            calls.append({"argv": argv, "root": root, "mode": root.stat().st_mode & 0o777, **options})
+            assert not (root / "noprobe").exists()
+            self.returncode = answer[0]
 
-    monkeypatch.setattr(_mps.subprocess, "run", run)
-    assert _mps._resolve_gpu_uuids(["0", "1"]) == UUIDS
+        def communicate(self, timeout: float) -> tuple[str, str]:
+            calls[-1]["timeout"] = timeout
+            return answer[1], answer[2]
+
+    monkeypatch.setattr(_mps.subprocess, "Popen", Helper)
+    assert _mps._resolve_gpu_uuids(["0", "1"]) == {"0": (UUIDS["0"], 0), "1": (UUIDS["1"], -1)}
     (call,) = calls
     assert call["argv"][1:] == ["-I", str(Path(_mps.__file__).with_name("_mps_helper.py")), "uuids", "0", "1"]
     assert (call["env"]["CUDA_VISIBLE_DEVICES"], call["cwd"], call["timeout"], call["mode"]) == (
@@ -696,29 +702,91 @@ def test_the_uuid_probe_runs_the_helper_in_a_private_directory_and_checks_its_an
     )
     assert call["root"].name.startswith("httk-mps-") and call["root"].parent == Path("/tmp")
     assert not call["root"].exists()
-    # Anything but as many distinct GPU UUIDs as ids, with status 0, is a reason (with the helper's stderr tail).
+    # Anything but as many distinct GPU UUIDs with integer host NUMA ids as ids, with status 0, is a reason (with
+    # the helper's stderr tail).
     for returncode, stdout, stderr, reason in (
         (1, "", "a\nb\ncannot load the CUDA driver library libcuda.so.1\n", "libcuda.so.1"),
-        (0, f"{UUIDS['0']}\n", "", "failed (status 0)"),
-        (0, f"{UUIDS['0']}\n{UUIDS['0']}\n", "", "failed (status 0)"),
-        (0, "MIG-a\nMIG-b\n", "", "printed no GPU UUIDs"),
+        (0, f"{UUIDS['0']} 0\n", "", "failed (status 0)"),
+        (0, f"{UUIDS['0']} 0\n{UUIDS['0']} 1\n", "", "failed (status 0)"),
+        (0, f"{UUIDS['0']} 0\n\n{UUIDS['1']} 1\n", "", "failed (status 0)"),
+        (0, "MIG-a 0\nMIG-b 0\n", "", "printed no GPU UUIDs"),
+        (0, f"{UUIDS['0']}\n{UUIDS['1']}\n", "", "printed no GPU UUIDs"),
+        (0, f"{UUIDS['0']} 0\n{UUIDS['1']} x\n", "", "printed no GPU UUIDs"),
+        (0, f"{UUIDS['0']} 0\n{UUIDS['1']} 1 2\n", "", "printed no GPU UUIDs"),
     ):
-        answer = subprocess.CompletedProcess[str]([], returncode, stdout, stderr)
+        answer = (returncode, stdout, stderr)
         result = _mps._resolve_gpu_uuids(["0", "1"])
         assert isinstance(result, str) and reason in result, result
-
-    def slow(argv: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
-        raise subprocess.TimeoutExpired(argv, options["timeout"])
-
-    monkeypatch.setattr(_mps.subprocess, "run", slow)
-    assert _mps._resolve_gpu_uuids(["0"]) == "the CUDA UUID probe took more than 30 s"
 
     def no_tmp(*arguments: object, **options: object) -> str:
         raise OSError("read-only /tmp")
 
+    # An interrupted probe kills its helper, leaves it to a background reaper and raises.
+    killed: list[bool] = []
+
+    class Interrupted(Helper):
+        stdout = stderr = None
+
+        def communicate(self, timeout: float) -> tuple[str, str]:
+            raise KeyboardInterrupt
+
+        def kill(self) -> None:
+            killed.append(True)
+
+        def wait(self) -> int:
+            return 0
+
+    monkeypatch.setattr(_mps.subprocess, "Popen", Interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        _mps._resolve_gpu_uuids(["0"])
+    assert killed == [True] and not calls[-1]["root"].exists()
+
     # An unusable /tmp is a reason too (the node then does not share).
-    monkeypatch.setattr(_mps.tempfile, "mkdtemp", no_tmp)
-    assert _mps._resolve_gpu_uuids(["0"]) == "the CUDA UUID probe cannot run: read-only /tmp"
+    with monkeypatch.context() as patch:
+        patch.setattr(_mps.tempfile, "mkdtemp", no_tmp)
+        assert _mps._resolve_gpu_uuids(["0"]) == "the CUDA UUID probe cannot run: read-only /tmp"
+
+
+def test_a_uuid_probe_past_its_time_is_killed_and_not_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A helper that ignores SIGTERM and never ends; waiting for it is refused, as for one the kernel cannot reap.
+    pid_file = tmp_path / "pid"
+    helper = tmp_path / "helper.py"
+    helper.write_text(
+        "import os, pathlib, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+
+    caller = threading.get_ident()
+
+    class NoWait(subprocess.Popen[str]):
+        def wait(self, timeout: float | None = None) -> int:
+            # Only a background reaper may wait.
+            assert threading.get_ident() != caller, "the probe waited for its helper"
+            return super().wait(timeout)
+
+    monkeypatch.setattr(_mps, "_HELPER", helper)
+    monkeypatch.setattr(_mps, "_PROBE_SECONDS", 1.0)
+    monkeypatch.setattr(_mps.subprocess, "Popen", NoWait)
+    started = time.monotonic()
+    assert _mps._resolve_gpu_uuids(["0"]) == "the CUDA UUID probe took more than 1 s"
+    assert time.monotonic() - started < time_limit(3.0, ceiling=10.0)
+
+    def state() -> str:
+        # The helper's process state; Z (killed, not yet reaped) or gone once killed, also before it wrote its pid.
+        try:
+            return Path(f"/proc/{pid_file.read_text()}/stat").read_text().rpartition(")")[2].split()[0]
+        except OSError:
+            return "gone"
+
+    deadline = time.monotonic() + 5.0
+    while state() not in ("Z", "gone"):
+        assert time.monotonic() < deadline, "the helper survived the probe's timeout"
+        time.sleep(0.02)
 
 
 def test_the_run_command_stops_with_status_2_for_gpu_health(

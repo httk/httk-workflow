@@ -4,10 +4,11 @@ It is run by path, ``sys.executable -I <this file> MODE ...``, and never imports
 
 ``uuids ID [ID ...]``
     The caller sets ``CUDA_VISIBLE_DEVICES`` to the IDs in order and ``CUDA_MPS_PIPE_DIRECTORY`` to a directory
-    that never exists, so the probe cannot attach to a daemon. Through ``libcuda.so.1`` it prints the full UUID
-    of each visible device, ``GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx``, one per line in ordinal order, and
-    exits 0. Exit 2: usage error or a ``MIG-`` ID (MIG devices are not shared). Exit 1: the library is missing,
-    a driver call fails, or CUDA sees a different number of devices than IDs; the reason goes to stderr.
+    that never exists, so the probe cannot attach to a daemon. Through ``libcuda.so.1`` it prints, one line per
+    visible device in ordinal order, its full UUID ``GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx``, a space and its
+    host NUMA id (``CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID``; ``-1`` when the driver cannot tell), and exits 0.
+    Exit 2: usage error or a ``MIG-`` ID (MIG devices are not shared). Exit 1: the library is missing, a driver
+    call fails, or CUDA sees a different number of devices than IDs; the reason goes to stderr.
 
 ``keep CMD_FD TOOL GEN_DIR UUID``
     Owns one ``TOOL -f`` control daemon (``nvidia-cuda-mps-control``) for the GPU ``UUID``. ``CMD_FD`` is the
@@ -70,6 +71,9 @@ _SHUTDOWN_SECONDS = 14.0
 #: Seconds after a successful ``start_server`` before it is asked again while no server is listed.
 _RESTART_SECONDS = 5.0
 _STATES = ("ACTIVE", "INITIALIZING", "FAULT")
+#: ``CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID``: the host NUMA node closest to a device (131, ``NUMA_ID``, is the node
+#: of the device's own memory on e.g. Grace Hopper).
+_HOST_NUMA_ID = 134
 _USAGE = "usage: _mps_helper.py uuids ID [ID ...] | keep CMD_FD TOOL GEN_DIR UUID"
 
 
@@ -118,6 +122,11 @@ def _uuids(ids: list[str]) -> int:
         get_count.argtypes, get_count.restype = [ctypes.POINTER(ctypes.c_int)], ctypes.c_int
         get_device.argtypes, get_device.restype = [ctypes.POINTER(ctypes.c_int), ctypes.c_int], ctypes.c_int
         get_uuid.argtypes, get_uuid.restype = [ctypes.POINTER(_CUuuid), ctypes.c_int], ctypes.c_int
+        # Optional: a driver without it, or failing the call, gives -1 (an unknown host NUMA id).
+        get_attribute = getattr(lib, "cuDeviceGetAttribute", None)
+        if get_attribute is not None:
+            get_attribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+            get_attribute.restype = ctypes.c_int
         _check("cuInit", init(0))
         count = ctypes.c_int()
         _check("cuDeviceGetCount", get_count(ctypes.byref(count)))
@@ -128,7 +137,10 @@ def _uuids(ids: list[str]) -> int:
             device, uuid = ctypes.c_int(), _CUuuid()
             _check("cuDeviceGet", get_device(ctypes.byref(device), ordinal))
             _check(get_uuid_name, get_uuid(ctypes.byref(uuid), device.value))
-            lines.append(format_uuid(bytes(uuid.bytes)))
+            numa = ctypes.c_int(-1)
+            if get_attribute is None or get_attribute(ctypes.byref(numa), _HOST_NUMA_ID, device.value) != 0:
+                numa.value = -1
+            lines.append(f"{format_uuid(bytes(uuid.bytes))} {numa.value}")
     except (AttributeError, RuntimeError) as error:
         print(error, file=sys.stderr)
         return 1
