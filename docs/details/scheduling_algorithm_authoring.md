@@ -63,8 +63,9 @@ The queries:
   {py:meth}`~httk.workflow.scheduling.SchedulingInterface.suspended_count` and
   {py:meth}`~httk.workflow.scheduling.SchedulingInterface.nodes` (one
   {py:class}`~httk.workflow.scheduling.NodeView` per inventory node, with free
-  processor slots, GPU ids and CPU slots, and its GPUs as described in
-  [GPU sharing](#gpu-sharing); empty without an inventory).
+  processor slots, GPU ids and CPU slots, its GPUs as described in
+  [GPU sharing](#gpu-sharing), and its NUMA domains as described in
+  [Locality](#locality); empty without an inventory).
 - `ready_jobs()`: the eligible jobs of the manager's current discovery window
   (at most `discovery_budget` jobs, resumed from a cursor next pass), as
   {py:class}`~httk.workflow.scheduling.ReadyJob` views in `(priority,
@@ -292,8 +293,9 @@ validated before the claim:
   apply fails the attempt itself, which makes it the place for mandatory
   launch conditions.
 - `launch_arguments`: words added to the attempt's rendered parallel-launch
-  prefix, at a `{launch_arguments}` word of `manager.launch_template` or else
-  at its end (see {doc}`launchers`); for a confined attempt, to every launch
+  prefix, after any `manager.launch_arguments` words, at a `{launch_arguments}`
+  word of `manager.launch_template` or else at its end (see {doc}`launchers`);
+  for a confined attempt, to every launch
   the manager renders for it. No effect without a rendered prefix
   (`LiveAttempt.launch` is `None`).
 
@@ -415,6 +417,7 @@ know its GPU ids):
 | `mode` | `auto`, `whole` or `shared`, set by the algorithm (below) |
 | `health` | `ok`, `unavailable` (no shares until a retry) or `quarantined` (no placements until resolved) |
 | `daemon` | the state of its MPS control daemon (`starting`, `running`, `stopping`), or `None` |
+| `domain` | the NUMA domain it is attached to, on a node the manager [places by locality](#locality), else `None` |
 
 `free_gpu_ids` keeps its meaning, the GPUs held by no placement: a GPU leaves
 it with its first share and returns after its last. A free GPU can still refuse
@@ -526,6 +529,42 @@ the blocker `("gpu_sharing", reason)`, with the reasons listed under
 `quarantined` for any job needing GPUs that GPU health, with the current modes
 kept, keeps from fitting idle nodes.
 
+## Locality
+
+A manager that [places by locality](taskmanager.md#placing-by-locality-numa)
+(decided at its start: `manager.bind_cpus` on and two or more NUMA domains on
+its own node) describes that node's domains in `NodeView.domains`, one
+{py:class}`~httk.workflow.scheduling.DomainView` per domain; on other nodes and
+without locality it is empty, and `GpuView.domain` is `None`.
+
+| Field | Meaning |
+| --- | --- |
+| `index` | the NUMA node number |
+| `cpus` | all of its CPUs, as a cpulist; it may include CPUs outside `ManagerView.permitted_cpus` |
+| `mem` | its physical memory in MiB, or `None` when unknown |
+| `kernel_mem_free` | the kernel's `MemFree` of the NUMA node when the view was built, in MiB, or `None` when unreadable |
+| `gpu_ids` | the node's GPUs attached to it |
+| `cpu_slots` | the node's processor slots within it, as cpulists |
+| `free_cpu_slots` | those of its slots that are free |
+
+`kernel_mem_free` excludes reclaimable page cache and counts every process on
+the host, so it is not `NodeView.free_mem`, the manager's own accounting.
+Slots and GPUs in no domain are unlocalized.
+
+The built-in choice already prefers locality: `start` without a binding, and
+`default_binding`, take CPU slots in the domains of the attempt's GPUs and
+trade idle, interchangeable GPUs for ones near free slots, without changing
+what fits. An algorithm that never names slots or GPUs keeps the guarantee
+that locality never changes which jobs a pass admits.
+
+Strict policies stay with plugins: an explicit `NodeBinding` with
+`cpu_slots` and `gpu_ids` at start, `rebind()` and `resume(binding=)` for
+running and suspended attempts, and a `LaunchOptions.wrapper` such as
+`("numactl", "--membind=N", "--")` for memory. Explicit bindings and the other
+actions that name slot or GPU identities are outside the guarantee above;
+passing a `default_binding` result to `start(binding=)` names them, so it is
+an explicit binding.
+
 ## Errors
 
 | What raises | What happens |
@@ -560,7 +599,8 @@ receive in their settings snapshot, so they must not carry secrets.
 - Steering at start (the hooks, `wrapper`, `cpus`, `environment`) applies to
   the runner's process tree. The ranks of a confined attempt's parallel
   launches, started later by the manager, are steered only through
-  `launch_arguments`.
+  `launch_arguments`; when the attempt is pinned (its slots or `cpus`), so are
+  they, but they are not wrapped.
 - Each manager schedules alone: reservations, GPU modes and waiting ages live
   in its memory, and nothing coordinates algorithms across managers or
   survives a manager restart.

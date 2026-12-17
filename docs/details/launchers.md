@@ -74,8 +74,9 @@ $ httk run --count 4 --workspace default
 | `manager.workers` | Default number of workers per manager; `--workers N` overrides it. |
 | `manager.command` | The manager interpreter/command used after `environment.prelude`; without a prelude, the launching Python interpreter is used (for a daemon submission, the daemon configuration's `python`). |
 | `manager.allocation` | The `--allocation` probe a launcher passes its managers: `auto`, `none`, `slurm`, `host` or `exec:PATH`; the Slurm launcher's default is `slurm`. |
-| `manager.launch_template` | Argv template for the attempt launch prefix; placeholders `{procs}` `{nodes}` `{hosts}` `{nodefile}` `{gpus}` `{mem}` `{cpus_per_proc}`, and `{launch_arguments}` as a whole word, which expands to the launch arguments the scheduling algorithm chose (zero or more words; without it they are appended). |
+| `manager.launch_template` | Argv template for the attempt launch prefix; placeholders `{procs}` `{nodes}` `{hosts}` `{nodefile}` `{gpus}` `{mem}` `{cpus_per_proc}`, and `{launch_arguments}` as a whole word, which expands to the `manager.launch_arguments` words and then the launch arguments the scheduling algorithm chose (zero or more words; without it the algorithm's are appended and a non-empty `manager.launch_arguments` is refused). |
 | `manager.launch_mpi` | Slurm MPI plugin appended as `--mpi=<name>` to the built-in Slurm launch step (for example `pmi2` for Intel MPI); ignored when `manager.launch_template` is set. |
+| `manager.launch_arguments` | Words of your own, split like shell words, added to the launch prefix after the built-in Slurm step's arguments, or at the `{launch_arguments}` word of `manager.launch_template` (a template without that word refuses a non-empty value); before the scheduling algorithm's words. No effect where no prefix applies. See [placement and binding](taskmanager.md#placement-and-binding). |
 | `manager.confine.block_mpi_spawn` | Under `manager.confine=bwrap`: `on` (default) relays confined ranks' Slurm PMI-1 and refuses `MPI_Comm_spawn`, `auto` does so only when Slurm sets `PMI_FD`, `off` passes Slurm's PMI through; see [PMI-2 launches](workspace_daemon.md#pmi-2-launches-intel-mpi). |
 | `manager.bind_cpus` | `true`, `1` or `yes` pins locally executed attempts to the CPUs of their processor slots; off by default. |
 | `manager.gpu_sharing` | `off` (default) or `mps`: run `gpu_share` jobs on slices of the manager's own GPUs through NVIDIA MPS; read once at manager start. See [sharing GPUs](taskmanager.md#sharing-gpus-nvidia-mps). |
@@ -253,7 +254,7 @@ reason until it is available again.
 ### Pinned settings
 
 A `slurm` launcher pins its own values of `manager.confine`,
-`manager.launch_template`, `manager.launch_mpi`, `manager.confine.block_mpi_spawn`, `manager.bind_cpus`,
+`manager.launch_template`, `manager.launch_mpi`, `manager.launch_arguments`, `manager.confine.block_mpi_spawn`, `manager.bind_cpus`,
 `manager.gpu_sharing`, `manager.scheduling`, every `manager.scheduling.*` option and every `confine.*` key on each manager it starts: they are passed as `--setting KEY=VALUE`, appended after any
 `--setting` given on the command line, and the last occurrence of a key wins.
 Pinned values override the workspace setting of the same key and stay fixed

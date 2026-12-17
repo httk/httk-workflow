@@ -290,7 +290,7 @@ Every start of the daemon (`check` and `run`) reads the listed bundles again
 and freezes their settings, with the digest of their `launcher.json`, into the
 runtime snapshot it serves. The broker submits through the installed *httk*
 and never runs a bundle's `launcher` executable. Each frozen launcher setting `manager.confine`,
-`manager.launch_template`, `manager.launch_mpi`, `manager.bind_cpus`, `manager.gpu_sharing` (without effect there: GPU shares are never offered to confined attempts), `manager.confine.block_mpi_spawn`, `confine.*`, `manager.scheduling` and `manager.scheduling.*` is pinned on the
+`manager.launch_template`, `manager.launch_mpi`, `manager.launch_arguments`, `manager.bind_cpus`, `manager.gpu_sharing` (without effect there: GPU shares are never offered to confined attempts), `manager.confine.block_mpi_spawn`, `confine.*`, `manager.scheduling` and `manager.scheduling.*` is pinned on the
 managers it starts and cannot be changed by workspace settings; every other
 workspace setting still applies live inside the manager, as for any manager.
 
@@ -683,7 +683,7 @@ operator's own, except that `slurm.time_limit` and `slurm.time_limit_max` are
 canonical `[D-]HH:MM:SS`, with the maximum resolved to its default, the time
 limit. Every other setting stays private, including `slurm.account`,
 `slurm.reservation`, `slurm.export`, `slurm.sbatch_options`, `environment.prelude`, `manager.command`,
-`manager.launch_template`, `manager.launch_mpi`, `manager.allocation`,
+`manager.launch_template`, `manager.launch_mpi`, `manager.launch_arguments`, `manager.allocation`,
 `manager.bind_cpus`, `manager.confine` and every `confine.*` setting: they can
 reveal site-internal shell setup, launch commands and accounting. The published
 launcher logs (`launchers/<handle>.log`) carry the manager's Slurm output, so

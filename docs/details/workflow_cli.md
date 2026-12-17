@@ -1481,7 +1481,7 @@ It follows the binding: a local workspace uses its `manager.launch` setting
 (the built-in `process` launcher by default), and a remote workspace invokes the
 same command on its owner. It also takes `--setting KEY=VALUE` (repeatable, not
 shown in `--help`), which pins `manager.confine`, `manager.launch_template`,
-`manager.launch_mpi`, `manager.confine.block_mpi_spawn`, `manager.bind_cpus`,
+`manager.launch_mpi`, `manager.launch_arguments`, `manager.confine.block_mpi_spawn`, `manager.bind_cpus`,
 `manager.gpu_sharing`, `manager.scheduling`, a `manager.scheduling.*` option or a `confine.*` key on
 the managers for their lifetime; any other key is refused.
 
