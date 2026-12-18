@@ -1,0 +1,113 @@
+httk.workflow.scheduling_algorithms
+===================================
+
+.. py:module:: httk.workflow.scheduling_algorithms
+
+.. autoapi-nested-parse::
+
+   The scheduling algorithms *httk-workflow* ships (see :mod:`httk.workflow.scheduling`).
+
+   :class:`AgingScheduling` uses only the public scheduling API: it doubles as an example for plugin authors.
+
+
+
+Classes
+-------
+
+.. autoapisummary::
+
+   httk.workflow.scheduling_algorithms.GreedyScheduling
+   httk.workflow.scheduling_algorithms.AgingScheduling
+
+
+Module Contents
+---------------
+
+.. py:class:: GreedyScheduling(options)
+
+   Bases: :py:obj:`httk.workflow.scheduling.SchedulingAlgorithm`
+
+
+   Start every eligible ready job that fits, in priority order: the default algorithm.
+
+   The jobs of the window that fit the free resources are chosen before any
+   start; they are then started in ``(priority, order_key)`` order while a
+   worker slot is free and neither ``procs`` nor ``mem`` is exhausted. A large
+   job can wait behind a stream of smaller ones.
+
+   :param options: The options; greedy has none.
+
+
+   .. py:attribute:: name
+      :type:  ClassVar[str]
+      :value: 'greedy'
+
+
+
+   .. py:method:: schedule(interface)
+
+      Start the fitting jobs of the current window in priority order.
+
+      :param interface: The manager's interface.
+
+
+
+.. py:class:: AgingScheduling(options)
+
+   Bases: :py:obj:`httk.workflow.scheduling.SchedulingAlgorithm`
+
+
+   Greedy scheduling on aged priorities, serving jobs that waited too long first come, first served.
+
+   Rules, applied in every pass with room (a full manager reads nothing unless a job is protected):
+
+   - **Aging.** A job's effective priority is its ``priority`` minus one per full ``interval`` it has waited
+     (from :attr:`~httk.workflow.scheduling.ReadyJob.waiting_since`; lower runs first). Jobs are ranked by
+     ``(effective priority, waiting_since, order_key)`` and started greedily in that order while they fit.
+   - **Overdue jobs first.** A job that has waited at least ``reserve_after`` is overdue. The overdue job
+     that has waited longest (ties by rank) is protected: when it fits it is started before any other, and
+     the pass goes on greedily; when it does not fit, no other job starts until it fits, and then it starts.
+     Protection ends when the job started, left ``ready`` or became ineligible here.
+   - **Bounded waiting only.** An overdue job that does not fit is protected only when the capacity it waits
+     for is bound to return: every running attempt has a deadline (a ``maxtime`` or the manager's drain point)
+     and, with a drain point, the job's ``mintime`` fits between the last of those deadlines and the drain
+     point. Without such deadlines it is not protected (logged once each time this begins); when its
+     ``mintime`` does not fit, neither (logged once per job). The next-oldest overdue job is then considered.
+   - No running attempt is stopped, no priority is changed durably, and no job is started around a
+     protected one (no backfill).
+
+   Progress guarantee, while protection is permitted: an overdue job this manager sees is protected once
+   every overdue job that has waited longer, and any job protected before it, has started, and a protected job starts once the running attempts
+   it needs end (bounded by their deadlines). Otherwise aging alone bounds a job's wait by its priority gap
+   times ``interval``. Waiting ages are this manager's estimates: the guarantee does not hold across managers
+   or manager restarts.
+
+   The algorithm asks for its next pass when an effective priority changes or a job reaches
+   ``reserve_after``, so a new order takes effect without other events.
+
+   :param options: ``interval``, the Slurm duration of one aging step (a bare number counts minutes; positive;
+       default ``10:00``), and ``reserve_after``, the Slurm duration after which a job is overdue (may be
+       ``0``; default ``1:00:00``).
+   :raises ValueError: For an unknown option or a malformed or non-positive ``interval``.
+
+
+   .. py:attribute:: name
+      :type:  ClassVar[str]
+      :value: 'aging'
+
+
+
+   .. py:attribute:: interval
+
+
+   .. py:attribute:: reserve_after
+
+
+   .. py:method:: schedule(interface)
+
+      Start the protected job once it fits, then the fitting jobs in aged order.
+
+      :param interface: The manager's interface.
+
+
+

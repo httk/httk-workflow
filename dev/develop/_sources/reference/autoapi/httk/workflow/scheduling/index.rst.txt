@@ -1,0 +1,1460 @@
+httk.workflow.scheduling
+========================
+
+.. py:module:: httk.workflow.scheduling
+
+.. autoapi-nested-parse::
+
+   Pluggable scheduling algorithms of the workflow task manager.
+
+   A manager runs one :class:`SchedulingAlgorithm`. The algorithm *decides*: once
+   per non-draining tick the manager calls :meth:`SchedulingAlgorithm.schedule`
+   with a :class:`SchedulingInterface`, through which the algorithm reads the
+   waiting and running work and *acts* (starts attempts, requests its next pass).
+   The interface re-checks every manager invariant itself, so an algorithm cannot
+   overcommit workers or resources, start work while the manager drains, or touch
+   a job it does not own.
+
+   Views (:class:`ReadyJob`, :class:`LiveAttempt`, :class:`ManagerView`,
+   :class:`NodeView`, :class:`DomainView`, :class:`GpuView`) are immutable snapshots, valid for the pass that produced
+   them; every action re-validates the view it is given. The built-in algorithms
+   live in :mod:`httk.workflow.scheduling_algorithms`.
+
+
+
+Attributes
+----------
+
+.. autoapisummary::
+
+   httk.workflow.scheduling.StartStatus
+   httk.workflow.scheduling.StopStatus
+   httk.workflow.scheduling.PriorityStatus
+   httk.workflow.scheduling.ControlStatus
+   httk.workflow.scheduling.GpuModeStatus
+   httk.workflow.scheduling.RebindStatus
+   httk.workflow.scheduling.StopCause
+   httk.workflow.scheduling.AttemptPhase
+   httk.workflow.scheduling.GpuMode
+   httk.workflow.scheduling.GpuHealth
+   httk.workflow.scheduling.GpuUse
+   httk.workflow.scheduling.GpuDaemonState
+   httk.workflow.scheduling.Blocker
+
+
+Exceptions
+----------
+
+.. autoapisummary::
+
+   httk.workflow.scheduling.SchedulingError
+   httk.workflow.scheduling.LaunchVeto
+
+
+Classes
+-------
+
+.. autoapisummary::
+
+   httk.workflow.scheduling.NodeBinding
+   httk.workflow.scheduling.ResourceBinding
+   httk.workflow.scheduling.LaunchOptions
+   httk.workflow.scheduling.ManagerView
+   httk.workflow.scheduling.GpuView
+   httk.workflow.scheduling.DomainView
+   httk.workflow.scheduling.NodeView
+   httk.workflow.scheduling.ReadyJob
+   httk.workflow.scheduling.BlockedJob
+   httk.workflow.scheduling.LiveAttempt
+   httk.workflow.scheduling.AttemptEnding
+   httk.workflow.scheduling.StartResult
+   httk.workflow.scheduling.StopResult
+   httk.workflow.scheduling.PriorityResult
+   httk.workflow.scheduling.ControlResult
+   httk.workflow.scheduling.GpuModeResult
+   httk.workflow.scheduling.RebindResult
+   httk.workflow.scheduling.SchedulingInterface
+   httk.workflow.scheduling.SchedulingAlgorithm
+
+
+Module Contents
+---------------
+
+.. py:type:: StartStatus
+   :canonical: Literal['started', 'lost', 'consumed', 'stale', 'ineligible', 'no_room', 'held', 'budget_exhausted', 'launch_failed', 'vetoed']
+
+
+.. py:type:: StopStatus
+   :canonical: Literal['stopping', 'already_stopping', 'ended', 'would_fail']
+
+
+.. py:type:: PriorityStatus
+   :canonical: Literal['changed', 'lost', 'consumed', 'unchanged']
+
+
+.. py:type:: ControlStatus
+   :canonical: Literal['done', 'already', 'ended', 'no_room', 'limit', 'failed', 'unsupported']
+
+
+.. py:type:: GpuModeStatus
+   :canonical: Literal['changed', 'unchanged']
+
+
+.. py:type:: RebindStatus
+   :canonical: Literal['applied', 'ended', 'unsupported']
+
+
+.. py:type:: StopCause
+   :canonical: Literal['cancel', 'timeout', 'drain', 'scheduling', 'exiting']
+
+
+.. py:type:: AttemptPhase
+   :canonical: Literal['starting', 'running']
+
+
+.. py:type:: GpuMode
+   :canonical: Literal['auto', 'whole', 'shared']
+
+
+.. py:type:: GpuHealth
+   :canonical: Literal['ok', 'unavailable', 'quarantined']
+
+
+.. py:type:: GpuUse
+   :canonical: Literal['idle', 'whole', 'shared']
+
+
+.. py:type:: GpuDaemonState
+   :canonical: Literal['starting', 'running', 'stopping']
+
+
+.. py:type:: Blocker
+   :canonical: tuple[str, str]
+
+
+.. py:exception:: SchedulingError
+
+   Bases: :py:obj:`Exception`
+
+
+   An action was used where it is not legal, such as a mutating action outside a scheduling pass.
+
+
+.. py:exception:: LaunchVeto
+
+   Bases: :py:obj:`Exception`
+
+
+   Raised by :meth:`SchedulingAlgorithm.attempt_starting` to refuse a launch without charging an attempt.
+
+
+.. py:class:: NodeBinding
+
+   What one attempt is given, or would be given, on one node.
+
+   :param host: The node's host name.
+   :param procs: The processor slots.
+   :param mem: The memory in MB, or ``None`` when the attempt has no ``mem``.
+   :param gpus: The GPUs.
+   :param gpu_ids: The device ids of those GPUs, when the node knows them.
+   :param cpu_slots: The Linux cpulists of those processor slots, when the node knows them.
+   :param whole: Whether the attempt has the whole node to itself.
+   :param gpu_share: The percentage of the one GPU in *gpu_ids* that the attempt shares (*gpus* is then 0), as its
+       ``gpu_share`` requirement asks; 0 for none.
+
+
+   .. py:attribute:: host
+      :type:  str
+
+
+   .. py:attribute:: procs
+      :type:  int
+
+
+   .. py:attribute:: mem
+      :type:  int | None
+
+
+   .. py:attribute:: gpus
+      :type:  int
+
+
+   .. py:attribute:: gpu_ids
+      :type:  tuple[str, ...] | None
+
+
+   .. py:attribute:: cpu_slots
+      :type:  tuple[str, ...] | None
+
+
+   .. py:attribute:: whole
+      :type:  bool
+
+
+   .. py:attribute:: gpu_share
+      :type:  int
+      :value: 0
+
+
+
+.. py:class:: ResourceBinding
+
+   The node shares of one attempt.
+
+   :param nodes: One share per node.
+   :param gpu_variable: The environment variable the GPU ids belong in, when known.
+
+
+   .. py:attribute:: nodes
+      :type:  tuple[NodeBinding, ...]
+
+
+   .. py:attribute:: gpu_variable
+      :type:  str | None
+
+
+.. py:class:: LaunchOptions
+
+   Steering of one attempt's launch, beyond its binding; :meth:`SchedulingInterface.start` validates it
+   before claiming the job and raises :class:`ValueError` for options that cannot apply.
+
+   Limitation: steering at start (the hooks, *wrapper*, *cpus*, *environment*) applies to the runner's process
+   tree; the ranks of a confined attempt's parallel launches, started later by the manager, are steered only
+   through *launch_arguments*.
+
+   :param environment: Extra runner environment variables, merged over the manager's runner environment and
+       winning over its own values (such as ``PATH`` or the GPU-hiding ``CUDA_VISIBLE_DEVICES`` of an attempt
+       given no GPUs): names are variable names not starting with ``HTTK_``, values strings without NUL. For a
+       confined attempt, a variable the confinement would drop or replace (``HOME``, ``TMPDIR``, ``SLURM_*``,
+       ``PMI_*``, ...) is refused; it does not reach the ranks of confined parallel launches.
+   :param cpus: The CPU affinity of the launcher, set before its gate opens, for attempts whose binding has no
+       CPU slot identities on this host (a subset of :attr:`ManagerView.permitted_cpus`); where it has them, the
+       binding's ``cpu_slots`` choose the CPUs and pin the attempt even without ``manager.bind_cpus``.
+   :param wrapper: An argv the launcher execs after its gate opens and before the attempt's sandbox and command,
+       outside the sandbox, in the same process and session with the same descriptors, with the working
+       directory ``/``; it must exec its remaining arguments (for example
+       ``("numactl", "--cpunodebind=0", "--")``), and the attempt's working directory is entered after it. Its
+       program is resolved to an absolute path with the manager's ``PATH``. ``None`` or empty: no wrapper.
+   :param launch_arguments: Arguments added to the rendered parallel-launch prefix, at a
+       ``{launch_arguments}`` word of ``manager.launch_template`` or else at its end; no effect without a
+       rendered prefix.
+
+
+   .. py:attribute:: environment
+      :type:  collections.abc.Mapping[str, str]
+
+
+   .. py:attribute:: cpus
+      :type:  frozenset[int] | None
+      :value: None
+
+
+
+   .. py:attribute:: wrapper
+      :type:  tuple[str, ...] | None
+      :value: None
+
+
+
+   .. py:attribute:: launch_arguments
+      :type:  tuple[str, ...]
+      :value: ()
+
+
+
+.. py:class:: ManagerView
+
+   The manager an algorithm schedules for (compared by identity).
+
+   :param manager_id: The manager's owner id.
+   :param hostname: The manager's host.
+   :param scheduling: The algorithm's name.
+   :param options: The algorithm's options.
+   :param pools: The pools the manager accepts.
+   :param accept_any_pool: Whether it accepts every pool.
+   :param capabilities: Its capabilities.
+   :param placement_prefixes: The placement subtrees it is restricted to (empty: none).
+   :param maximum_workers: Its worker slots.
+   :param capacity: Its resource capacity.
+   :param end_time: The epoch second its allocation ends, or ``None``.
+   :param drain_start: The epoch second it stops claiming work, or ``None``.
+   :param draining: Whether it drains now.
+   :param allocation_kind: The probe kind of its allocation, or ``None`` without one.
+   :param cpus_per_proc: The CPUs of each scheduler process.
+   :param permitted_cpus: The CPUs the manager process may run on.
+   :param has_inventory: Whether it places attempts on a node inventory.
+   :param cpu_binding: Whether the setting ``manager.bind_cpus`` pins attempts to their CPU slots.
+   :param confined: Whether attempts are confined (``manager.confine=bwrap``).
+   :param cancel_grace_seconds: How long a stopped attempt has after ``SIGTERM``.
+
+
+   .. py:attribute:: manager_id
+      :type:  str
+
+
+   .. py:attribute:: hostname
+      :type:  str
+
+
+   .. py:attribute:: scheduling
+      :type:  str
+
+
+   .. py:attribute:: options
+      :type:  collections.abc.Mapping[str, str]
+
+
+   .. py:attribute:: pools
+      :type:  frozenset[str]
+
+
+   .. py:attribute:: accept_any_pool
+      :type:  bool
+
+
+   .. py:attribute:: capabilities
+      :type:  frozenset[str]
+
+
+   .. py:attribute:: placement_prefixes
+      :type:  tuple[str, ...]
+
+
+   .. py:attribute:: maximum_workers
+      :type:  int
+
+
+   .. py:attribute:: capacity
+      :type:  collections.abc.Mapping[str, int]
+
+
+   .. py:attribute:: end_time
+      :type:  float | None
+
+
+   .. py:attribute:: drain_start
+      :type:  float | None
+
+
+   .. py:attribute:: draining
+      :type:  bool
+
+
+   .. py:attribute:: allocation_kind
+      :type:  str | None
+
+
+   .. py:attribute:: cpus_per_proc
+      :type:  int
+
+
+   .. py:attribute:: permitted_cpus
+      :type:  frozenset[int]
+
+
+   .. py:attribute:: has_inventory
+      :type:  bool
+
+
+   .. py:attribute:: cpu_binding
+      :type:  bool
+
+
+   .. py:attribute:: confined
+      :type:  bool
+
+
+   .. py:attribute:: cancel_grace_seconds
+      :type:  float
+
+
+.. py:class:: GpuView
+
+   One GPU of a node of the manager's inventory.
+
+   :param gpu_id: The device id.
+   :param uuid: The full UUID, on the node that shares its GPUs; otherwise ``None``.
+   :param mode: How it may be placed (see :meth:`SchedulingInterface.set_gpu_mode`).
+   :param use: How it is used now.
+   :param share_used: The sum of the GPU shares it holds, in percent.
+   :param health: Whether it takes placements.
+   :param daemon: The state of its MPS control daemon, or ``None`` without one.
+   :param domain: The NUMA domain it is attached to, on the manager's own node when it places by locality, or
+       ``None`` when unlocalized.
+
+
+   .. py:attribute:: gpu_id
+      :type:  str
+
+
+   .. py:attribute:: uuid
+      :type:  str | None
+
+
+   .. py:attribute:: mode
+      :type:  GpuMode
+
+
+   .. py:attribute:: use
+      :type:  GpuUse
+
+
+   .. py:attribute:: share_used
+      :type:  int
+
+
+   .. py:attribute:: health
+      :type:  GpuHealth
+
+
+   .. py:attribute:: daemon
+      :type:  GpuDaemonState | None
+
+
+   .. py:attribute:: domain
+      :type:  int | None
+      :value: None
+
+
+
+.. py:class:: DomainView
+
+   One NUMA domain of the manager's own node, when the manager places by locality.
+
+   :param index: The NUMA node number.
+   :param cpus: All of its CPUs, as a cpulist; it may include CPUs outside the manager's affinity (see
+       :attr:`ManagerView.permitted_cpus`).
+   :param mem: Its physical memory in MiB, or ``None`` when unknown.
+   :param kernel_mem_free: The kernel's ``MemFree`` of the NUMA node when the view was built, in MiB, or ``None``
+       when unreadable. It excludes reclaimable page cache and counts every process on the host, so it is not
+       comparable to :attr:`NodeView.free_mem`, the manager's own accounting.
+   :param gpu_ids: The node's GPUs attached to it.
+   :param cpu_slots: The node's processor slots within it, as cpulists.
+   :param free_cpu_slots: Those of its processor slots that are free.
+
+
+   .. py:attribute:: index
+      :type:  int
+
+
+   .. py:attribute:: cpus
+      :type:  str
+
+
+   .. py:attribute:: mem
+      :type:  int | None
+
+
+   .. py:attribute:: kernel_mem_free
+      :type:  int | None
+
+
+   .. py:attribute:: gpu_ids
+      :type:  tuple[str, ...]
+
+
+   .. py:attribute:: cpu_slots
+      :type:  tuple[str, ...]
+
+
+   .. py:attribute:: free_cpu_slots
+      :type:  tuple[str, ...]
+
+
+.. py:class:: NodeView
+
+   One node of the manager's inventory.
+
+   :param host: The host name.
+   :param local: Whether it is the manager's own host.
+   :param gpu_variable: The environment variable its GPU ids belong in, when known.
+   :param procs: Its processor slots.
+   :param mem: Its memory in MB, or ``None`` when unknown.
+   :param gpus: Its GPUs.
+   :param free_procs: The free processor slots.
+   :param free_mem: The free memory in MB, or ``None`` when unknown.
+   :param free_gpus: The free GPUs.
+   :param free_gpu_ids: The ids of the free GPUs, when known.
+   :param free_cpu_slots: The cpulists of the free processor slots, when known.
+   :param holders: How many attempts hold part of it.
+   :param whole: Whether one attempt holds it whole.
+   :param shares_gpus: Whether it places GPU shares (``gpu_share``) on its GPUs.
+   :param step_exclusive: Whether its scheduler steps choose GPUs themselves: GPU shares and whole-GPU placements
+       are then never on it at the same time, and whole-GPU placements also wait for every MPS daemon on it to end.
+   :param gpu_devices: Its GPUs in allocation order, held or not, when it knows their ids; otherwise empty.
+   :param domains: Its NUMA domains, on the manager's own node when the manager places by locality (decided at
+       start: ``manager.bind_cpus`` on and two or more domains); otherwise empty. Slots and GPUs in no domain
+       are unlocalized.
+
+
+   .. py:attribute:: host
+      :type:  str
+
+
+   .. py:attribute:: local
+      :type:  bool
+
+
+   .. py:attribute:: gpu_variable
+      :type:  str | None
+
+
+   .. py:attribute:: procs
+      :type:  int
+
+
+   .. py:attribute:: mem
+      :type:  int | None
+
+
+   .. py:attribute:: gpus
+      :type:  int
+
+
+   .. py:attribute:: free_procs
+      :type:  int
+
+
+   .. py:attribute:: free_mem
+      :type:  int | None
+
+
+   .. py:attribute:: free_gpus
+      :type:  int
+
+
+   .. py:attribute:: free_gpu_ids
+      :type:  tuple[str, ...] | None
+
+
+   .. py:attribute:: free_cpu_slots
+      :type:  tuple[str, ...] | None
+
+
+   .. py:attribute:: holders
+      :type:  int
+
+
+   .. py:attribute:: whole
+      :type:  bool
+
+
+   .. py:attribute:: shares_gpus
+      :type:  bool
+      :value: False
+
+
+
+   .. py:attribute:: step_exclusive
+      :type:  bool
+      :value: False
+
+
+
+   .. py:attribute:: gpu_devices
+      :type:  tuple[GpuView, ...]
+      :value: ()
+
+
+
+   .. py:attribute:: domains
+      :type:  tuple[DomainView, ...]
+      :value: ()
+
+
+
+.. py:class:: ReadyJob
+
+   One eligible ready job of the manager's current discovery window.
+
+   Views are compared by identity: an algorithm that remembers jobs across passes keys them by ``job_id``.
+
+   :param job_id: The job UUID.
+   :param job_key: The job key.
+   :param priority: The current priority (lower runs first).
+   :param order_key: The sort key within one priority (the job directory's listing cursor); stable within one
+       pass only, since every claim or release renames the directory.
+   :param placement: The job's placement path.
+   :param pool: The job's claim pool.
+   :param workflow_id: The effective workflow id.
+   :param workflow_name: The effective workflow name.
+   :param step: The step the next attempt runs.
+   :param requirement: The effective resource requirement, this manager's fair share included.
+   :param maxtime: The ``maxtime`` in seconds, or ``None``.
+   :param mintime: The ``mintime`` in seconds, or ``None``.
+   :param warntime: The ``warntime`` in seconds, or ``None``.
+   :param waiting_since: This manager's estimate of when the job started waiting (epoch seconds).
+   :param definition: The job's ``job.json``.
+   :param state: The job's ``state.json``, or ``None`` before its first claim.
+
+
+   .. py:attribute:: job_id
+      :type:  str
+
+
+   .. py:attribute:: job_key
+      :type:  str
+
+
+   .. py:attribute:: priority
+      :type:  int
+
+
+   .. py:attribute:: order_key
+      :type:  str
+
+
+   .. py:attribute:: placement
+      :type:  str
+
+
+   .. py:attribute:: pool
+      :type:  str
+
+
+   .. py:attribute:: workflow_id
+      :type:  str
+
+
+   .. py:attribute:: workflow_name
+      :type:  str
+
+
+   .. py:attribute:: step
+      :type:  str
+
+
+   .. py:attribute:: requirement
+      :type:  collections.abc.Mapping[str, int]
+
+
+   .. py:attribute:: maxtime
+      :type:  int | None
+
+
+   .. py:attribute:: mintime
+      :type:  int | None
+
+
+   .. py:attribute:: warntime
+      :type:  int | None
+
+
+   .. py:attribute:: waiting_since
+      :type:  float
+
+
+   .. py:attribute:: definition
+      :type:  httk.workflow.protocol.JobDefinition
+
+
+   .. py:attribute:: state
+      :type:  httk.workflow.protocol.StateDoc | None
+
+
+.. py:class:: BlockedJob
+
+   One ready job of the manager's current discovery window that this manager may not run.
+
+   :param job_id: The job UUID.
+   :param job_key: The job key.
+   :param priority: The current priority (lower runs first).
+   :param placement: The job's placement path.
+   :param blocker: Why this manager may not run it.
+   :param definition: The job's ``job.json``.
+   :param state: The job's ``state.json``, or ``None`` before its first claim.
+
+
+   .. py:attribute:: job_id
+      :type:  str
+
+
+   .. py:attribute:: job_key
+      :type:  str
+
+
+   .. py:attribute:: priority
+      :type:  int
+
+
+   .. py:attribute:: placement
+      :type:  str
+
+
+   .. py:attribute:: blocker
+      :type:  Blocker
+
+
+   .. py:attribute:: definition
+      :type:  httk.workflow.protocol.JobDefinition
+
+
+   .. py:attribute:: state
+      :type:  httk.workflow.protocol.StateDoc | None
+
+
+.. py:class:: LiveAttempt
+
+   One attempt this manager runs.
+
+   Views are compared by identity: an algorithm that remembers attempts across passes keys them by
+   ``attempt_id``.
+
+   :param attempt_id: The attempt id.
+   :param job_id: The job UUID.
+   :param job_key: The job key.
+   :param priority: The priority the job was claimed with.
+   :param workflow_id: The workflow id the attempt runs.
+   :param step: The step it runs.
+   :param definition: The job's ``job.json``.
+   :param state: The job's ``state.json`` as written at launch.
+   :param reservation: The resources charged against the manager now.
+   :param requirement: The requirement at launch.
+   :param binding: Its node shares, or ``None`` without an inventory.
+   :param started_at: When it was launched (epoch seconds).
+   :param elapsed: Seconds since its launch.
+   :param maxtime: Its ``maxtime`` in seconds, or ``None``.
+   :param deadline: The epoch second the runner was told to end by, or ``None``.
+   :param stop_warning: The epoch second the runner was told to start stopping, or ``None``.
+   :param pid: The launcher's pid (its session and process group).
+   :param launch: The rendered parallel-launch prefix, or ``None``.
+   :param confined: Whether the attempt is confined.
+   :param suspended: Whether it is suspended (see :meth:`SchedulingInterface.suspend`).
+   :param stopping: Why the manager stops it, ``exiting`` when its runner already exited, or ``None``.
+   :param requeues_if_stopped: Whether a stop would retry the job (``owner_lost`` in its ``retry_on`` and the
+       budgets allowing another attempt).
+   :param phase: Whether it is still starting or runs.
+
+
+   .. py:attribute:: attempt_id
+      :type:  str
+
+
+   .. py:attribute:: job_id
+      :type:  str
+
+
+   .. py:attribute:: job_key
+      :type:  str
+
+
+   .. py:attribute:: priority
+      :type:  int
+
+
+   .. py:attribute:: workflow_id
+      :type:  str
+
+
+   .. py:attribute:: step
+      :type:  str
+
+
+   .. py:attribute:: definition
+      :type:  httk.workflow.protocol.JobDefinition
+
+
+   .. py:attribute:: state
+      :type:  httk.workflow.protocol.StateDoc | None
+
+
+   .. py:attribute:: reservation
+      :type:  collections.abc.Mapping[str, int]
+
+
+   .. py:attribute:: requirement
+      :type:  collections.abc.Mapping[str, int]
+
+
+   .. py:attribute:: binding
+      :type:  ResourceBinding | None
+
+
+   .. py:attribute:: started_at
+      :type:  float
+
+
+   .. py:attribute:: elapsed
+      :type:  float
+
+
+   .. py:attribute:: maxtime
+      :type:  int | None
+
+
+   .. py:attribute:: deadline
+      :type:  int | None
+
+
+   .. py:attribute:: stop_warning
+      :type:  int | None
+
+
+   .. py:attribute:: pid
+      :type:  int
+
+
+   .. py:attribute:: launch
+      :type:  tuple[str, ...] | None
+
+
+   .. py:attribute:: confined
+      :type:  bool
+
+
+   .. py:attribute:: suspended
+      :type:  bool
+
+
+   .. py:attribute:: stopping
+      :type:  StopCause | None
+
+
+   .. py:attribute:: requeues_if_stopped
+      :type:  bool
+
+
+   .. py:attribute:: phase
+      :type:  AttemptPhase
+
+
+.. py:class:: AttemptEnding
+
+   How an attempt :meth:`SchedulingAlgorithm.attempt_starting` saw ended.
+
+   :param launched: Whether its runner was let run (the launch gate opened).
+   :param exit_status: The launcher's exit status, when reaped.
+   :param classification: The failure code, ``"outcome"`` or ``"cancelled"``, when known.
+   :param manager_stopping: Whether it was still running when the manager stopped.
+
+
+   .. py:attribute:: launched
+      :type:  bool
+
+
+   .. py:attribute:: exit_status
+      :type:  int | None
+
+
+   .. py:attribute:: classification
+      :type:  str | None
+
+
+   .. py:attribute:: manager_stopping
+      :type:  bool
+
+
+.. py:class:: StartResult
+
+   The result of :meth:`SchedulingInterface.start`.
+
+   :param status: How the start ended; ``started`` confirms admission, not runner success. ``stale`` arises
+       only for a start with an explicit binding or launch options, when the owned job's requirement or
+       ``job.json`` digest no longer matches the view, or the binding or environment no longer validates
+       against it. ``vetoed`` means
+       :meth:`SchedulingAlgorithm.attempt_starting` raised: the job went back to ``ready`` without charging an
+       attempt, and its next launch reuses the attempt id.
+   :param attempt: The started attempt, with ``started``.
+   :param detail: An explanation, when there is one.
+
+
+   .. py:attribute:: status
+      :type:  StartStatus
+
+
+   .. py:attribute:: attempt
+      :type:  LiveAttempt | None
+      :value: None
+
+
+
+   .. py:attribute:: detail
+      :type:  str | None
+      :value: None
+
+
+
+.. py:class:: StopResult
+
+   The result of :meth:`SchedulingInterface.stop`.
+
+   :param status: How the stop ended.
+   :param detail: An explanation, when there is one.
+
+
+   .. py:attribute:: status
+      :type:  StopStatus
+
+
+   .. py:attribute:: detail
+      :type:  str | None
+      :value: None
+
+
+
+.. py:class:: PriorityResult
+
+   The result of :meth:`SchedulingInterface.set_priority`.
+
+   :param status: How the change ended.
+   :param job: The job's new view, with ``changed``.
+   :param detail: An explanation, when there is one.
+
+
+   .. py:attribute:: status
+      :type:  PriorityStatus
+
+
+   .. py:attribute:: job
+      :type:  ReadyJob | None
+      :value: None
+
+
+
+   .. py:attribute:: detail
+      :type:  str | None
+      :value: None
+
+
+
+.. py:class:: ControlResult
+
+   The result of :meth:`SchedulingInterface.suspend` or :meth:`SchedulingInterface.resume`.
+
+   :param status: How the action ended.
+   :param detail: An explanation, when there is one.
+
+
+   .. py:attribute:: status
+      :type:  ControlStatus
+
+
+   .. py:attribute:: detail
+      :type:  str | None
+      :value: None
+
+
+
+.. py:class:: GpuModeResult
+
+   The result of :meth:`SchedulingInterface.set_gpu_mode`.
+
+   :param status: Whether the mode changed.
+   :param detail: An explanation, when there is one.
+
+
+   .. py:attribute:: status
+      :type:  GpuModeStatus
+
+
+   .. py:attribute:: detail
+      :type:  str | None
+      :value: None
+
+
+
+.. py:class:: RebindResult
+
+   The result of :meth:`SchedulingInterface.rebind`.
+
+   :param status: How the rebind ended.
+   :param applied: The threads whose affinity was set.
+   :param failed: ``(tid, errno)`` of the threads whose affinity could not be set.
+   :param complete: Whether a final rescan found no thread left unseen.
+   :param detail: An explanation, when there is one.
+
+
+   .. py:attribute:: status
+      :type:  RebindStatus
+
+
+   .. py:attribute:: applied
+      :type:  int
+      :value: 0
+
+
+
+   .. py:attribute:: failed
+      :type:  tuple[tuple[int, int], ...]
+      :value: ()
+
+
+
+   .. py:attribute:: complete
+      :type:  bool
+      :value: False
+
+
+
+   .. py:attribute:: detail
+      :type:  str | None
+      :value: None
+
+
+
+.. py:class:: SchedulingInterface
+
+   Bases: :py:obj:`abc.ABC`
+
+
+   What a scheduling algorithm reads and does through its manager.
+
+   Queries about the manager and its running attempts may be used at any time
+   on the manager thread. Listing the window (:meth:`ready_jobs`,
+   :meth:`blocked_jobs`) is a pass operation, and :meth:`refresh` is legal in
+   a pass and in the attempt hooks. Mutating actions (:meth:`start` and the
+   other actions, except :meth:`rebind` and :meth:`request_wakeup`) are legal
+   only inside :meth:`SchedulingAlgorithm.schedule`, and not inside an attempt
+   hook even when it runs during a pass; elsewhere they raise
+   :class:`SchedulingError`. Once a call observed that the manager lost its
+   ownership, every later action raises that again and the manager stops after
+   the pass or hook, whatever the algorithm caught.
+
+   Views passed to queries and actions must be ones the interface returned: a
+   fabricated view may fail the manager.
+
+
+   .. py:attribute:: logger
+      :type:  logging.Logger
+
+
+   .. py:property:: manager
+      :type: ManagerView
+
+      :abstractmethod:
+
+
+      The manager, as it is now.
+
+
+   .. py:method:: now()
+      :abstractmethod:
+
+
+      Return the current epoch time in seconds.
+
+      :return: The time.
+
+
+
+   .. py:method:: monotonic()
+      :abstractmethod:
+
+
+      Return a monotonic clock reading in seconds.
+
+      :return: The reading.
+
+
+
+   .. py:method:: free()
+      :abstractmethod:
+
+
+      Return the manager's free capacity per resource.
+
+      :return: The free capacity.
+
+
+
+   .. py:method:: workers_free()
+      :abstractmethod:
+
+
+      Return the free worker slots.
+
+      :return: The count.
+
+
+
+   .. py:method:: has_room()
+      :abstractmethod:
+
+
+      Return whether a start could succeed now.
+
+      That needs a free worker slot, ``procs`` and ``mem`` not exhausted, a
+      manager that is not draining, and confinement available.
+
+      :return: Whether there is room to start anything.
+
+
+
+   .. py:method:: suspended_count()
+      :abstractmethod:
+
+
+      Return how many of the manager's attempts are suspended.
+
+      :return: The count.
+
+
+
+   .. py:method:: nodes()
+      :abstractmethod:
+
+
+      Return the nodes of the manager's inventory (empty without one).
+
+      :return: The nodes.
+
+
+
+   .. py:method:: ready_jobs()
+      :abstractmethod:
+
+
+      Return the eligible jobs of the current discovery window, in ``(priority, order_key)`` order.
+
+      Listing is a pass operation (it advances the manager's discovery cursor): the window is listed at most
+      once per pass, later calls return the same views, and outside a pass it raises.
+
+      :return: The jobs.
+      :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.
+
+
+
+   .. py:method:: blocked_jobs()
+      :abstractmethod:
+
+
+      Return the jobs of the current window this manager may not run, with why (a pass operation).
+
+      The window is the one :meth:`ready_jobs` lists: calling either first lists it.
+
+      :return: The jobs, in ``(priority, order_key)`` order.
+      :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.
+
+
+
+   .. py:method:: refresh(job)
+      :abstractmethod:
+
+
+      Re-read one ready job without claiming it (one locate and one read; legal in a pass and in the hooks).
+
+      :param job: The job's earlier view.
+      :return: Its current view, its blocker, or ``None`` when it is no longer ready.
+      :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule` and the attempt hooks.
+
+
+
+   .. py:method:: fits(job, *, released = ())
+      :abstractmethod:
+
+
+      Return whether the job's requirement fits the free resources.
+
+      :param job: The job.
+      :param released: Answer as if these running attempts had ended.
+      :return: Whether it fits.
+
+
+
+   .. py:method:: admissible(job)
+      :abstractmethod:
+
+
+      Return whether :meth:`start` could start the job now: :meth:`has_room` and it fits.
+
+      :param job: The job.
+      :return: Whether it is admissible.
+
+
+
+   .. py:method:: default_binding(job, *, released = ())
+      :abstractmethod:
+
+
+      Return the binding the built-in placement would give the job now.
+
+      :param job: The job.
+      :param released: Answer as if these running attempts had ended.
+      :return: The binding, or ``None`` when it does not fit or there is no inventory.
+
+
+
+   .. py:method:: running()
+      :abstractmethod:
+
+
+      Return the attempts this manager runs.
+
+      :return: The attempts.
+
+
+
+   .. py:method:: pids(attempt)
+      :abstractmethod:
+
+
+      Return the processes of the attempt's execution scope on this host (legal in a pass and in the hooks).
+
+      The scope is the launcher, its process group and session, every process whose parent chain reaches it
+      and every process whose initial environment carries the attempt's control directory, among the
+      processes of the manager's uid. It is best effort: a process of the job that starts a new session and
+      scrubs its environment leaves it, and any process carrying the attempt's control-directory variable counts
+      as its own.
+
+      :param attempt: The attempt.
+      :return: The pids, empty once it ended.
+
+
+
+   .. py:method:: hold(reason)
+      :abstractmethod:
+
+
+      Declare that this pass deliberately withholds the eligible jobs it did not start.
+
+      While a hold is declared and nothing runs, the work census reports those
+      jobs under ``ready_blocked["scheduling"]``. It expires with the pass.
+
+      :param reason: Why, for the census.
+
+
+
+   .. py:method:: request_wakeup(seconds)
+      :abstractmethod:
+
+
+      Ask for the next pass no later than *seconds* from now (at least 0.1 s; the next sleep only).
+
+      :param seconds: The delay.
+
+
+
+   .. py:method:: start(job, *, binding = None, options = None)
+      :abstractmethod:
+
+
+      Claim the job and launch its next attempt.
+
+      Once owned, the job is assessed again and launched if it is still
+      eligible and fits. With an explicit *binding* or *options*, which were
+      decided for the view, a job whose requirement or ``job.json`` digest
+      changed meanwhile is released untouched instead (``stale``).
+
+      An explicit *binding* needs a node inventory and names node shares as
+      :meth:`default_binding` returns them (whose output it accepts
+      unchanged); it is reserved by the slot and GPU identities it names.
+      Shares that do not match the job's requirement or the nodes raise
+      :class:`ValueError` before the claim; resources that are taken now give
+      ``no_room`` without claiming.
+
+      :param job: The job.
+      :param binding: The exact binding to reserve, or ``None`` for the built-in placement.
+      :param options: Launch steering, or ``None``.
+      :return: How it ended.
+      :raises ValueError: For a binding or options that cannot apply to the view.
+
+
+
+   .. py:method:: stop(attempt, reason, *, allow_failure = False)
+      :abstractmethod:
+
+
+      Stop a running attempt: ``SIGTERM``, then ``SIGKILL`` after the manager's cancel grace.
+
+      Without a published outcome it ends ``owner_lost``, unclean, and is retried only through the job's
+      ``retry_on`` and charged to its budgets; an outcome it still publishes wins. Without *allow_failure* an
+      attempt whose :attr:`LiveAttempt.requeues_if_stopped` is false is not stopped (``would_fail``).
+
+      :param attempt: The attempt.
+      :param reason: Why, for the job's failure message.
+      :param allow_failure: Stop it even when that fails the job.
+      :return: How it ended.
+      :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.
+
+
+
+   .. py:method:: set_priority(job, priority)
+      :abstractmethod:
+
+
+      Change a ready job's priority durably: claim it, reconcile it and release it under *priority*.
+
+      No attempt runs and no budget is charged; the job's history names the algorithm.
+
+      :param job: The job.
+      :param priority: The new priority, from 0 to 999.
+      :return: How it ended; with ``changed``, the job's new view when it is still eligible here.
+      :raises ValueError: For a priority outside 0 to 999.
+      :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.
+
+
+
+   .. py:method:: suspend(attempt)
+      :abstractmethod:
+
+
+      Suspend a running attempt, freeing its worker slot and processors.
+
+      Every process of its execution scope (:meth:`pids`) gets ``SIGSTOP``; the suspension is ``done`` once
+      all of them are stopped within 1 s (the scope is scanned once more for processes started meanwhile),
+      otherwise everything is continued again and it is ``failed``. A suspended attempt holds no worker slot
+      and releases its ``procs`` (with a node inventory, the CPU slots of its share; a whole node stays its
+      own) while it keeps its ``mem``, ``gpus`` and other labels. At most ``maximum_workers`` attempts are
+      suspended at once (``limit``). Its ``maxtime`` keeps counting wall-clock time: suspended time counts,
+      and an attempt that reaches it while suspended is stopped. Stopping a suspended attempt (a cancel, its
+      ``maxtime``, :meth:`stop`, a drain or the manager closing) resumes it first when its processor slots
+      are still free, so it gets the normal ``SIGTERM`` grace; when they went to another attempt its scope is
+      killed with ``SIGKILL`` at once, without running a ``SIGTERM`` handler. A suspension record in the
+      manager's launch area and a guard process continue the stopped processes if the manager dies. The
+      Python :class:`~httk.workflow.supervision.ProcessSupervisor` does not count stopped time against its
+      followed files' inactivity timeouts; its total ``timeout`` and the timers of the other SDKs and of the
+      job's own programs are not rebased. A scope continued from outside resumes the attempt when its slots
+      can be reserved and is stopped again otherwise; after 3 consecutive failed :meth:`schedule
+      <SchedulingAlgorithm.schedule>` passes the manager resumes every suspended attempt it can. ``unsupported``
+      for an attempt still starting, with a rendered parallel-launch prefix or confined launches, or not
+      solely on this host; ``failed`` for one being stopped.
+
+      :param attempt: The attempt.
+      :return: How it ended.
+      :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.
+
+
+
+   .. py:method:: resume(attempt, binding = None)
+      :abstractmethod:
+
+
+      Resume a suspended attempt: reserve its processor slots again (by identity) and a worker slot, then
+      ``SIGCONT`` its scope.
+
+      ``no_room`` when the slots or a worker slot are taken (nothing changes); ``already`` when it is not
+      suspended. With *binding* (the attempt's binding with other CPU slots in the share on its node, which
+      must be free) it resumes there, and its scope's affinity moves to them as :meth:`rebind` moves it.
+
+      :param attempt: The attempt.
+      :param binding: Other free CPU slots to resume it on, or ``None`` for its own.
+      :return: How it ended.
+      :raises ValueError: For a binding that differs from the attempt's in more than those slots, or whose slots
+          are not as many distinct slots of the node as the share has processors.
+      :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.
+
+
+
+   .. py:method:: set_gpu_mode(host, gpu_id, mode)
+      :abstractmethod:
+
+
+      Set how a GPU may be placed: ``whole`` (no GPU shares), ``shared`` (only GPU shares) or ``auto`` (both,
+      the default).
+
+      The mode governs future placements only: running attempts are never moved or stopped. :class:`NodeView`
+      and :class:`GpuView` objects returned earlier predate the change (call :meth:`nodes` again); :meth:`fits`,
+      :meth:`admissible` and :meth:`default_binding` answer with the new mode at once. With ``whole``, the GPU's
+      idle MPS daemon stops promptly once no share runs on it. With ``shared``, the GPU is unavailable to
+      whole-GPU placements; a whole-node placement still takes every GPU of an idle node whatever its mode.
+
+      A job that only modes keep from fitting stays ready and claimable (static eligibility ignores modes): when
+      deliberately keeping it waiting, declare :meth:`hold`, but only when nothing else explains the wait (no MPS
+      daemon on the node and every GPU's health ``ok``); otherwise the manager may go idle while a daemon would
+      stop, or hide a GPU health problem. GPU health that the modes leave no way around blocks a job as usual.
+      An algorithm that reserves for a waiting job (like ``aging``) must not protect a job its own modes exclude:
+      such a job stays eligible but never fits.
+
+      Modes cannot be set in :meth:`SchedulingAlgorithm.attach`; set them in every pass (an ``unchanged`` call
+      is free and silent), before listing its jobs: :meth:`ready_jobs` and :meth:`blocked_jobs` assess with the
+      modes at listing time. A mode lasts for the manager's lifetime; it is not kept across restarts.
+
+      :param host: The node's host name.
+      :param gpu_id: The GPU's device id.
+      :param mode: The mode.
+      :return: Whether the mode changed.
+      :raises ValueError: For an unknown host or GPU id, a mode that is not a :data:`GpuMode`, or ``shared`` on a
+          node that does not share its GPUs.
+      :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.
+
+
+
+   .. py:method:: rebind(attempt, cpus)
+      :abstractmethod:
+
+
+      Move a running attempt to other CPUs (legal in a pass and in the hooks).
+
+      Every thread of every process of the attempt's execution scope (:meth:`pids`) gets the affinity *cpus*.
+      The scope is best effort (see :meth:`pids`). Where the attempt's share has CPU slot identities, *cpus*
+      must be exactly a union of as many whole slots as it holds, each its own or free, and its reservation
+      moves to them. The attempt's ``binding.json`` and runner context keep their launch-time values.
+      ``unsupported`` for an attempt still starting (steer it through :meth:`start`), with a rendered
+      parallel-launch prefix or confined launches, or not solely on this host.
+
+      :param attempt: The attempt.
+      :param cpus: The CPUs, a non-empty subset of :attr:`ManagerView.permitted_cpus`.
+      :return: How it ended.
+      :raises ValueError: For CPUs outside that set or, on slotted nodes, not such a union of slots.
+
+
+
+.. py:class:: SchedulingAlgorithm(options)
+
+   Bases: :py:obj:`abc.ABC`
+
+
+   A scheduling algorithm: decides which ready jobs a manager starts, and when.
+
+   One instance serves one manager for its lifetime. Every callback runs
+   synchronously on the manager thread and delays supervision while it runs.
+
+   :param options: The algorithm's options; kept as a read-only copy in :attr:`options`.
+
+
+   .. py:attribute:: name
+      :type:  ClassVar[str]
+
+
+   .. py:attribute:: options
+      :type:  collections.abc.Mapping[str, str]
+
+
+   .. py:method:: attach(interface)
+
+      Prepare for serving the manager, once it is registered; raising refuses the manager's start.
+
+      :param interface: The manager's interface.
+
+
+
+   .. py:method:: schedule(interface)
+      :abstractmethod:
+
+
+      Make one scheduling pass.
+
+      :param interface: The manager's interface.
+
+
+
+   .. py:method:: attempt_starting(interface, attempt)
+
+      Observe an attempt about to run, before its runner starts; raising vetoes the launch.
+
+      :param interface: The manager's interface.
+      :param attempt: The attempt.
+
+
+
+   .. py:method:: attempt_ended(interface, attempt, ending)
+
+      Observe the end of an attempt :meth:`attempt_starting` saw, called after its result is committed.
+
+      When the manager closes with the attempt still running, or the commit fails, ``ending.classification``
+      is ``None``.
+
+      :param interface: The manager's interface.
+      :param attempt: The attempt.
+      :param ending: How it ended.
+
+
+
+   .. py:method:: detach(interface)
+
+      Release what :meth:`attach` acquired; the manager is closing.
+
+      :param interface: The manager's interface.
+
+
+

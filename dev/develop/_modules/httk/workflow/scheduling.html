@@ -1,0 +1,1849 @@
+<!doctype html>
+<html class="no-js" lang="en" data-content_root="../../../">
+  <head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="color-scheme" content="light dark"><link rel="index" title="Index" href="../../../genindex.html"><link rel="search" title="Search" href="../../../search.html">
+
+    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
+        <title>httk.workflow.scheduling - httk-workflow dev:develop documentation</title>
+      <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=d111a655" />
+    <link rel="stylesheet" type="text/css" href="../../../_static/styles/furo.css?v=7bdb33bb" />
+    <link rel="stylesheet" type="text/css" href="../../../_static/sphinx_autodoc_typehints.css?v=057ac668" />
+    <link rel="stylesheet" type="text/css" href="../../../_static/copybutton.css?v=76b2166b" />
+    <link rel="stylesheet" type="text/css" href="../../../_static/mystnb.11b39860a7a0cbfd473a3ad8a317855267ff0bd372690045ca344a6b62be495e.css" />
+    <link rel="stylesheet" type="text/css" href="../../../_static/graphviz.css?v=4ae1632d" />
+    <link rel="stylesheet" type="text/css" href="../../../_static/selector.css?v=626bada3" />
+    <link rel="stylesheet" type="text/css" href="../../../_static/styles/furo-extensions.css?v=8dab3a3b" />
+    
+    
+
+
+<style>
+  body {
+    --color-code-background: #f2f2f2;
+  --color-code-foreground: #1e1e1e;
+  
+  }
+  @media not print {
+    body[data-theme="dark"] {
+      --color-code-background: #202020;
+  --color-code-foreground: #d0d0d0;
+  
+    }
+    @media (prefers-color-scheme: dark) {
+      body:not([data-theme="light"]) {
+        --color-code-background: #202020;
+  --color-code-foreground: #d0d0d0;
+  
+      }
+    }
+  }
+</style></head>
+  <body>
+    
+    <script>
+      document.body.dataset.theme = localStorage.getItem("theme") || "auto";
+    </script>
+    
+
+<svg xmlns="http://www.w3.org/2000/svg" style="display: none;">
+  <symbol id="svg-toc" viewBox="0 0 24 24">
+    <title>Contents</title>
+    <svg stroke="currentColor" fill="currentColor" stroke-width="0" viewBox="0 0 1024 1024">
+      <path d="M408 442h480c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8H408c-4.4 0-8 3.6-8 8v56c0 4.4 3.6 8 8 8zm-8 204c0 4.4 3.6 8 8 8h480c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8H408c-4.4 0-8 3.6-8 8v56zm504-486H120c-4.4 0-8 3.6-8 8v56c0 4.4 3.6 8 8 8h784c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8zm0 632H120c-4.4 0-8 3.6-8 8v56c0 4.4 3.6 8 8 8h784c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8zM115.4 518.9L271.7 642c5.8 4.6 14.4.5 14.4-6.9V388.9c0-7.4-8.5-11.5-14.4-6.9L115.4 505.1a8.74 8.74 0 0 0 0 13.8z"/>
+    </svg>
+  </symbol>
+  <symbol id="svg-menu" viewBox="0 0 24 24">
+    <title>Menu</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather-menu">
+      <line x1="3" y1="12" x2="21" y2="12"></line>
+      <line x1="3" y1="6" x2="21" y2="6"></line>
+      <line x1="3" y1="18" x2="21" y2="18"></line>
+    </svg>
+  </symbol>
+  <symbol id="svg-arrow-right" viewBox="0 0 24 24">
+    <title>Expand</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather-chevron-right">
+      <polyline points="9 18 15 12 9 6"></polyline>
+    </svg>
+  </symbol>
+  <symbol id="svg-sun" viewBox="0 0 24 24">
+    <title>Light mode</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="feather-sun">
+      <circle cx="12" cy="12" r="5"></circle>
+      <line x1="12" y1="1" x2="12" y2="3"></line>
+      <line x1="12" y1="21" x2="12" y2="23"></line>
+      <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+      <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+      <line x1="1" y1="12" x2="3" y2="12"></line>
+      <line x1="21" y1="12" x2="23" y2="12"></line>
+      <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+      <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+    </svg>
+  </symbol>
+  <symbol id="svg-moon" viewBox="0 0 24 24">
+    <title>Dark mode</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="icon-tabler-moon">
+      <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+      <path d="M12 3c.132 0 .263 0 .393 0a7.5 7.5 0 0 0 7.92 12.446a9 9 0 1 1 -8.313 -12.454z" />
+    </svg>
+  </symbol>
+  <symbol id="svg-sun-with-moon" viewBox="0 0 24 24">
+    <title>Auto light/dark, in light mode</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round"
+      class="icon-custom-derived-from-feather-sun-and-tabler-moon">
+      <path style="opacity: 50%" d="M 5.411 14.504 C 5.471 14.504 5.532 14.504 5.591 14.504 C 3.639 16.319 4.383 19.569 6.931 20.352 C 7.693 20.586 8.512 20.551 9.25 20.252 C 8.023 23.207 4.056 23.725 2.11 21.184 C 0.166 18.642 1.702 14.949 4.874 14.536 C 5.051 14.512 5.231 14.5 5.411 14.5 L 5.411 14.504 Z"/>
+      <line x1="14.5" y1="3.25" x2="14.5" y2="1.25"/>
+      <line x1="14.5" y1="15.85" x2="14.5" y2="17.85"/>
+      <line x1="10.044" y1="5.094" x2="8.63" y2="3.68"/>
+      <line x1="19" y1="14.05" x2="20.414" y2="15.464"/>
+      <line x1="8.2" y1="9.55" x2="6.2" y2="9.55"/>
+      <line x1="20.8" y1="9.55" x2="22.8" y2="9.55"/>
+      <line x1="10.044" y1="14.006" x2="8.63" y2="15.42"/>
+      <line x1="19" y1="5.05" x2="20.414" y2="3.636"/>
+      <circle cx="14.5" cy="9.55" r="3.6"/>
+    </svg>
+  </symbol>
+  <symbol id="svg-moon-with-sun" viewBox="0 0 24 24">
+    <title>Auto light/dark, in dark mode</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round"
+      class="icon-custom-derived-from-feather-sun-and-tabler-moon">
+      <path d="M 8.282 7.007 C 8.385 7.007 8.494 7.007 8.595 7.007 C 5.18 10.184 6.481 15.869 10.942 17.24 C 12.275 17.648 13.706 17.589 15 17.066 C 12.851 22.236 5.91 23.143 2.505 18.696 C -0.897 14.249 1.791 7.786 7.342 7.063 C 7.652 7.021 7.965 7 8.282 7 L 8.282 7.007 Z"/>
+      <line style="opacity: 50%" x1="18" y1="3.705" x2="18" y2="2.5"/>
+      <line style="opacity: 50%" x1="18" y1="11.295" x2="18" y2="12.5"/>
+      <line style="opacity: 50%" x1="15.316" y1="4.816" x2="14.464" y2="3.964"/>
+      <line style="opacity: 50%" x1="20.711" y1="10.212" x2="21.563" y2="11.063"/>
+      <line style="opacity: 50%" x1="14.205" y1="7.5" x2="13.001" y2="7.5"/>
+      <line style="opacity: 50%" x1="21.795" y1="7.5" x2="23" y2="7.5"/>
+      <line style="opacity: 50%" x1="15.316" y1="10.184" x2="14.464" y2="11.036"/>
+      <line style="opacity: 50%" x1="20.711" y1="4.789" x2="21.563" y2="3.937"/>
+      <circle style="opacity: 50%" cx="18" cy="7.5" r="2.169"/>
+    </svg>
+  </symbol>
+  <symbol id="svg-pencil" viewBox="0 0 24 24">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="icon-tabler-pencil-code">
+      <path d="M4 20h4l10.5 -10.5a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4" />
+      <path d="M13.5 6.5l4 4" />
+      <path d="M20 21l2 -2l-2 -2" />
+      <path d="M17 17l-2 2l2 2" />
+    </svg>
+  </symbol>
+  <symbol id="svg-eye" viewBox="0 0 24 24">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="icon-tabler-eye-code">
+      <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+      <path d="M10 12a2 2 0 1 0 4 0a2 2 0 0 0 -4 0" />
+      <path
+        d="M11.11 17.958c-3.209 -.307 -5.91 -2.293 -8.11 -5.958c2.4 -4 5.4 -6 9 -6c3.6 0 6.6 2 9 6c-.21 .352 -.427 .688 -.647 1.008" />
+      <path d="M20 21l2 -2l-2 -2" />
+      <path d="M17 17l-2 2l2 2" />
+    </svg>
+  </symbol>
+</svg>
+
+<input type="checkbox" class="sidebar-toggle" name="__navigation" id="__navigation" aria-label="Toggle site navigation sidebar">
+<input type="checkbox" class="sidebar-toggle" name="__toc" id="__toc" aria-label="Toggle table of contents sidebar">
+<label class="overlay sidebar-overlay" for="__navigation"></label>
+<label class="overlay toc-overlay" for="__toc"></label>
+
+<a class="skip-to-content muted-link" href="#furo-main-content">Skip to content</a>
+
+<div class="announcement">
+  <aside class="announcement-content">
+     Development documentation (dev:develop) — built from the GitHub develop branch; content may differ from any release. 
+  </aside>
+</div>
+
+<div class="page">
+  <header class="mobile-header">
+    <div class="header-left">
+      <label class="nav-overlay-icon" for="__navigation">
+        <span class="icon"><svg><use href="#svg-menu"></use></svg></span>
+      </label>
+    </div>
+    <div class="header-center">
+      <a href="../../../index.html"><div class="brand">httk-workflow dev:develop documentation</div></a>
+    </div>
+    <div class="header-right">
+      <div class="theme-toggle-container theme-toggle-header">
+        <button class="theme-toggle" aria-label="Toggle Light / Dark / Auto color theme">
+          <svg class="theme-icon-when-auto-light"><use href="#svg-sun-with-moon"></use></svg>
+          <svg class="theme-icon-when-auto-dark"><use href="#svg-moon-with-sun"></use></svg>
+          <svg class="theme-icon-when-dark"><use href="#svg-moon"></use></svg>
+          <svg class="theme-icon-when-light"><use href="#svg-sun"></use></svg>
+        </button>
+      </div>
+      <label class="toc-overlay-icon toc-header-icon no-toc" for="__toc">
+        <span class="icon"><svg><use href="#svg-toc"></use></svg></span>
+      </label>
+    </div>
+  </header>
+  <aside class="sidebar-drawer">
+    <div class="sidebar-container">
+      
+      <div class="sidebar-sticky"><a class="sidebar-brand" href="../../../index.html">
+  
+  <span class="sidebar-brand-text">httk-workflow dev:develop documentation</span>
+  
+</a><form class="sidebar-search-container" method="get" action="../../../search.html" role="search">
+  <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
+  <input type="hidden" name="check_keywords" value="yes">
+  <input type="hidden" name="area" value="default">
+</form>
+<div id="searchbox"></div><div class="sidebar-scroll"><div class="sidebar-tree">
+  <p class="caption" role="heading"><span class="caption-text">Documentation</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../../quickstart.html">Quickstart</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../workspaces.html">Setting up workspaces</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../running.html">Running workflows</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../restarting_jobs.html">Restarting and resuming jobs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../runtime_helpers.html">Writing runners</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../sdks/index.html">Runner SDKs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../workflow_packages.html">Workflow packages and URIs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../vasp_runners.html">VASP workflows</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../code_support.html">Supporting a simulation code</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../collecting.html">Collecting results</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../provenance.html">Provenance, declarations, and stable ids</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../workflow_compat.html">Compatibility with other workflow systems</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../campaigns.html">Campaigns</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../workflow_cli.html">The command line</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../workflow_filesystem_api.html">The filesystem protocol</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../httk_v1_migration_guide.html">Migrating an <em>httk</em> v1 workflow to <em>httk₂</em></a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../reference/index.html">Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../notebooks/examples.html">Examples</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Details</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/taskmanager.html">Task-manager usage in detail</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/workflow_cli.html">Project and workflow command line in detail</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/launchers.html">Launchers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/launcher_authoring.html">Writing a manager launcher in detail</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/scheduling_algorithm_authoring.html">Writing a scheduling algorithm in detail</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/remotes.html">Remotes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/adapter_authoring.html">Writing a remote adapter in detail</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/workspace_daemon.html">Confined workspace daemon</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/howto_example.html">Example configuration of mount access to the NSC Sigma HPC system</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/sealing.html">Sealing jobs, workspaces, and projects</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/monitor.html">Workflow monitor</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/runtime_helpers.html">Native runner helpers in detail</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/composing_workflows.html">Composing workflows</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/workflow_packages.html">Workflow packages in detail</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/workflow_uris.html">Workflows by URI</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/collecting.html">Collecting results</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/declarations.html">Workflow declarations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/provenance.html">Run provenance</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/stable_ids.html">Stable ids</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/workflow_compat.html">Compatibility with other workflow systems</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/v1_compatibility.html"><em>httk</em> v1 task compatibility</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/httk_v1_migration_guide.html">Migrating an <em>httk</em> v1 workflow to <em>httk₂</em> in detail</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/benchmarks.html">Scale benchmarks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../details/workflow_filesystem_api.html">Workflow filesystem API in detail</a></li>
+</ul>
+
+</div>
+</div>
+
+      </div>
+      
+    </div>
+  </aside>
+  <div class="main">
+    <div class="content">
+      <div class="article-container">
+        <a href="#" class="back-to-top muted-link">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+            <path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8v12z"></path>
+          </svg>
+          <span>Back to top</span>
+        </a>
+        <div class="content-icon-container">
+          <div class="theme-toggle-container theme-toggle-content">
+            <button class="theme-toggle" aria-label="Toggle Light / Dark / Auto color theme">
+              <svg class="theme-icon-when-auto-light"><use href="#svg-sun-with-moon"></use></svg>
+              <svg class="theme-icon-when-auto-dark"><use href="#svg-moon-with-sun"></use></svg>
+              <svg class="theme-icon-when-dark"><use href="#svg-moon"></use></svg>
+              <svg class="theme-icon-when-light"><use href="#svg-sun"></use></svg>
+            </button>
+          </div>
+          <label class="toc-overlay-icon toc-content-icon no-toc" for="__toc">
+            <span class="icon"><svg><use href="#svg-toc"></use></svg></span>
+          </label>
+        </div>
+        <article role="main" id="furo-main-content">
+          <h1>Source code for httk.workflow.scheduling</h1><div class="highlight"><pre>
+<span></span><span class="sd">"""Pluggable scheduling algorithms of the workflow task manager.</span>
+
+<span class="sd">A manager runs one :class:`SchedulingAlgorithm`. The algorithm *decides*: once</span>
+<span class="sd">per non-draining tick the manager calls :meth:`SchedulingAlgorithm.schedule`</span>
+<span class="sd">with a :class:`SchedulingInterface`, through which the algorithm reads the</span>
+<span class="sd">waiting and running work and *acts* (starts attempts, requests its next pass).</span>
+<span class="sd">The interface re-checks every manager invariant itself, so an algorithm cannot</span>
+<span class="sd">overcommit workers or resources, start work while the manager drains, or touch</span>
+<span class="sd">a job it does not own.</span>
+
+<span class="sd">Views (:class:`ReadyJob`, :class:`LiveAttempt`, :class:`ManagerView`,</span>
+<span class="sd">:class:`NodeView`, :class:`DomainView`, :class:`GpuView`) are immutable snapshots, valid for the pass that produced</span>
+<span class="sd">them; every action re-validates the view it is given. The built-in algorithms</span>
+<span class="sd">live in :mod:`httk.workflow.scheduling_algorithms`.</span>
+<span class="sd">"""</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">logging</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">ABC</span><span class="p">,</span> <span class="n">abstractmethod</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Mapping</span><span class="p">,</span> <span class="n">Sequence</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span><span class="p">,</span> <span class="n">field</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">types</span><span class="w"> </span><span class="kn">import</span> <span class="n">MappingProxyType</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">ClassVar</span><span class="p">,</span> <span class="n">Literal</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">.protocol</span><span class="w"> </span><span class="kn">import</span> <span class="n">JobDefinition</span><span class="p">,</span> <span class="n">StateDoc</span>
+
+<span class="n">__all__</span> <span class="o">=</span> <span class="p">[</span>
+    <span class="s2">"AttemptEnding"</span><span class="p">,</span>
+    <span class="s2">"AttemptPhase"</span><span class="p">,</span>
+    <span class="s2">"BlockedJob"</span><span class="p">,</span>
+    <span class="s2">"Blocker"</span><span class="p">,</span>
+    <span class="s2">"ControlResult"</span><span class="p">,</span>
+    <span class="s2">"ControlStatus"</span><span class="p">,</span>
+    <span class="s2">"DomainView"</span><span class="p">,</span>
+    <span class="s2">"GpuDaemonState"</span><span class="p">,</span>
+    <span class="s2">"GpuHealth"</span><span class="p">,</span>
+    <span class="s2">"GpuMode"</span><span class="p">,</span>
+    <span class="s2">"GpuModeResult"</span><span class="p">,</span>
+    <span class="s2">"GpuModeStatus"</span><span class="p">,</span>
+    <span class="s2">"GpuUse"</span><span class="p">,</span>
+    <span class="s2">"GpuView"</span><span class="p">,</span>
+    <span class="s2">"LaunchOptions"</span><span class="p">,</span>
+    <span class="s2">"LaunchVeto"</span><span class="p">,</span>
+    <span class="s2">"LiveAttempt"</span><span class="p">,</span>
+    <span class="s2">"ManagerView"</span><span class="p">,</span>
+    <span class="s2">"NodeBinding"</span><span class="p">,</span>
+    <span class="s2">"NodeView"</span><span class="p">,</span>
+    <span class="s2">"PriorityResult"</span><span class="p">,</span>
+    <span class="s2">"PriorityStatus"</span><span class="p">,</span>
+    <span class="s2">"ReadyJob"</span><span class="p">,</span>
+    <span class="s2">"RebindResult"</span><span class="p">,</span>
+    <span class="s2">"RebindStatus"</span><span class="p">,</span>
+    <span class="s2">"ResourceBinding"</span><span class="p">,</span>
+    <span class="s2">"SchedulingAlgorithm"</span><span class="p">,</span>
+    <span class="s2">"SchedulingError"</span><span class="p">,</span>
+    <span class="s2">"SchedulingInterface"</span><span class="p">,</span>
+    <span class="s2">"StartResult"</span><span class="p">,</span>
+    <span class="s2">"StartStatus"</span><span class="p">,</span>
+    <span class="s2">"StopCause"</span><span class="p">,</span>
+    <span class="s2">"StopResult"</span><span class="p">,</span>
+    <span class="s2">"StopStatus"</span><span class="p">,</span>
+<span class="p">]</span>
+
+<span class="c1">#: How :meth:`SchedulingInterface.start` ended.</span>
+<div class="viewcode-block" id="StartStatus">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.StartStatus">[docs]</a>
+<span class="nb">type</span> <span class="n">StartStatus</span> <span class="o">=</span> <span class="n">Literal</span><span class="p">[</span>
+    <span class="s2">"started"</span><span class="p">,</span>
+    <span class="s2">"lost"</span><span class="p">,</span>
+    <span class="s2">"consumed"</span><span class="p">,</span>
+    <span class="s2">"stale"</span><span class="p">,</span>
+    <span class="s2">"ineligible"</span><span class="p">,</span>
+    <span class="s2">"no_room"</span><span class="p">,</span>
+    <span class="s2">"held"</span><span class="p">,</span>
+    <span class="s2">"budget_exhausted"</span><span class="p">,</span>
+    <span class="s2">"launch_failed"</span><span class="p">,</span>
+    <span class="s2">"vetoed"</span><span class="p">,</span>
+<span class="p">]</span></div>
+
+<span class="c1">#: How :meth:`SchedulingInterface.stop` ended.</span>
+<div class="viewcode-block" id="StopStatus">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.StopStatus">[docs]</a>
+<span class="nb">type</span> <span class="n">StopStatus</span> <span class="o">=</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"stopping"</span><span class="p">,</span> <span class="s2">"already_stopping"</span><span class="p">,</span> <span class="s2">"ended"</span><span class="p">,</span> <span class="s2">"would_fail"</span><span class="p">]</span></div>
+
+<span class="c1">#: How :meth:`SchedulingInterface.set_priority` ended.</span>
+<div class="viewcode-block" id="PriorityStatus">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.PriorityStatus">[docs]</a>
+<span class="nb">type</span> <span class="n">PriorityStatus</span> <span class="o">=</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"changed"</span><span class="p">,</span> <span class="s2">"lost"</span><span class="p">,</span> <span class="s2">"consumed"</span><span class="p">,</span> <span class="s2">"unchanged"</span><span class="p">]</span></div>
+
+<span class="c1">#: How :meth:`SchedulingInterface.suspend` or :meth:`SchedulingInterface.resume` ended.</span>
+<div class="viewcode-block" id="ControlStatus">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ControlStatus">[docs]</a>
+<span class="nb">type</span> <span class="n">ControlStatus</span> <span class="o">=</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"done"</span><span class="p">,</span> <span class="s2">"already"</span><span class="p">,</span> <span class="s2">"ended"</span><span class="p">,</span> <span class="s2">"no_room"</span><span class="p">,</span> <span class="s2">"limit"</span><span class="p">,</span> <span class="s2">"failed"</span><span class="p">,</span> <span class="s2">"unsupported"</span><span class="p">]</span></div>
+
+<span class="c1">#: How :meth:`SchedulingInterface.set_gpu_mode` ended.</span>
+<div class="viewcode-block" id="GpuModeStatus">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuModeStatus">[docs]</a>
+<span class="nb">type</span> <span class="n">GpuModeStatus</span> <span class="o">=</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"changed"</span><span class="p">,</span> <span class="s2">"unchanged"</span><span class="p">]</span></div>
+
+<span class="c1">#: How :meth:`SchedulingInterface.rebind` ended.</span>
+<div class="viewcode-block" id="RebindStatus">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.RebindStatus">[docs]</a>
+<span class="nb">type</span> <span class="n">RebindStatus</span> <span class="o">=</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"applied"</span><span class="p">,</span> <span class="s2">"ended"</span><span class="p">,</span> <span class="s2">"unsupported"</span><span class="p">]</span></div>
+
+<span class="c1">#: Why a running attempt is being stopped; ``exiting`` when its runner already exited (its process group is reaped).</span>
+<div class="viewcode-block" id="StopCause">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.StopCause">[docs]</a>
+<span class="nb">type</span> <span class="n">StopCause</span> <span class="o">=</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"cancel"</span><span class="p">,</span> <span class="s2">"timeout"</span><span class="p">,</span> <span class="s2">"drain"</span><span class="p">,</span> <span class="s2">"scheduling"</span><span class="p">,</span> <span class="s2">"exiting"</span><span class="p">]</span></div>
+
+<span class="c1">#: Whether an attempt is still being started (its runner has not run) or runs.</span>
+<div class="viewcode-block" id="AttemptPhase">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.AttemptPhase">[docs]</a>
+<span class="nb">type</span> <span class="n">AttemptPhase</span> <span class="o">=</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"starting"</span><span class="p">,</span> <span class="s2">"running"</span><span class="p">]</span></div>
+
+<span class="c1">#: How a GPU may be placed: ``auto`` (whole or shared, the default), only ``whole`` or only ``shared`` (on a node</span>
+<span class="c1">#: that shares its GPUs); a whole node takes every GPU whatever its mode. ``whole`` on a node that does not share</span>
+<span class="c1">#: its GPUs changes nothing.</span>
+<div class="viewcode-block" id="GpuMode">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuMode">[docs]</a>
+<span class="nb">type</span> <span class="n">GpuMode</span> <span class="o">=</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"auto"</span><span class="p">,</span> <span class="s2">"whole"</span><span class="p">,</span> <span class="s2">"shared"</span><span class="p">]</span></div>
+
+<span class="c1">#: Whether a GPU takes placements: ``ok`` (the default), ``unavailable`` (no GPU shares until a retry) or</span>
+<span class="c1">#: ``quarantined`` (neither whole nor shared placements until resolved).</span>
+<div class="viewcode-block" id="GpuHealth">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuHealth">[docs]</a>
+<span class="nb">type</span> <span class="n">GpuHealth</span> <span class="o">=</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"ok"</span><span class="p">,</span> <span class="s2">"unavailable"</span><span class="p">,</span> <span class="s2">"quarantined"</span><span class="p">]</span></div>
+
+<span class="c1">#: How a GPU is used now: ``idle`` (held by no placement), ``whole`` (held by a whole-GPU or whole-node placement)</span>
+<span class="c1">#: or ``shared`` (holding GPU shares).</span>
+<div class="viewcode-block" id="GpuUse">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuUse">[docs]</a>
+<span class="nb">type</span> <span class="n">GpuUse</span> <span class="o">=</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"idle"</span><span class="p">,</span> <span class="s2">"whole"</span><span class="p">,</span> <span class="s2">"shared"</span><span class="p">]</span></div>
+
+<span class="c1">#: The state of a GPU's MPS control daemon: ``starting``, ``running`` (ready for clients) or ``stopping``.</span>
+<div class="viewcode-block" id="GpuDaemonState">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuDaemonState">[docs]</a>
+<span class="nb">type</span> <span class="n">GpuDaemonState</span> <span class="o">=</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"starting"</span><span class="p">,</span> <span class="s2">"running"</span><span class="p">,</span> <span class="s2">"stopping"</span><span class="p">]</span></div>
+
+<span class="c1">#: Why a ready job is not this manager's work: ``(kind, name)``, as in the manager's work census; for example</span>
+<span class="c1">#: ``("gpu_sharing", reason)`` for a ``gpu_share`` the manager cannot place (``off``, ``no_inventory``,</span>
+<span class="c1">#: ``confined`` or ``too_large``) or whose stored value is invalid (``invalid``), or for GPU health that keeps a</span>
+<span class="c1">#: requirement fitting idle nodes from fitting (``unavailable`` or ``quarantined``).</span>
+<div class="viewcode-block" id="Blocker">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.Blocker">[docs]</a>
+<span class="nb">type</span> <span class="n">Blocker</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span></div>
+
+
+<span class="n">_EMPTY</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="n">MappingProxyType</span><span class="p">({})</span>
+
+
+<div class="viewcode-block" id="SchedulingError">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingError">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">SchedulingError</span><span class="p">(</span><span class="ne">Exception</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""An action was used where it is not legal, such as a mutating action outside a scheduling pass."""</span></div>
+
+
+
+<div class="viewcode-block" id="LaunchVeto">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LaunchVeto">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">LaunchVeto</span><span class="p">(</span><span class="ne">Exception</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Raised by :meth:`SchedulingAlgorithm.attempt_starting` to refuse a launch without charging an attempt."""</span></div>
+
+
+
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<div class="viewcode-block" id="NodeBinding">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeBinding">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">NodeBinding</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""What one attempt is given, or would be given, on one node.</span>
+
+<span class="sd">    :param host: The node's host name.</span>
+<span class="sd">    :param procs: The processor slots.</span>
+<span class="sd">    :param mem: The memory in MB, or ``None`` when the attempt has no ``mem``.</span>
+<span class="sd">    :param gpus: The GPUs.</span>
+<span class="sd">    :param gpu_ids: The device ids of those GPUs, when the node knows them.</span>
+<span class="sd">    :param cpu_slots: The Linux cpulists of those processor slots, when the node knows them.</span>
+<span class="sd">    :param whole: Whether the attempt has the whole node to itself.</span>
+<span class="sd">    :param gpu_share: The percentage of the one GPU in *gpu_ids* that the attempt shares (*gpus* is then 0), as its</span>
+<span class="sd">        ``gpu_share`` requirement asks; 0 for none.</span>
+<span class="sd">    """</span>
+
+<div class="viewcode-block" id="NodeBinding.host">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeBinding.host">[docs]</a>
+    <span class="n">host</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="NodeBinding.procs">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeBinding.procs">[docs]</a>
+    <span class="n">procs</span><span class="p">:</span> <span class="nb">int</span></div>
+
+<div class="viewcode-block" id="NodeBinding.mem">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeBinding.mem">[docs]</a>
+    <span class="n">mem</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="NodeBinding.gpus">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeBinding.gpus">[docs]</a>
+    <span class="n">gpus</span><span class="p">:</span> <span class="nb">int</span></div>
+
+<div class="viewcode-block" id="NodeBinding.gpu_ids">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeBinding.gpu_ids">[docs]</a>
+    <span class="n">gpu_ids</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="NodeBinding.cpu_slots">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeBinding.cpu_slots">[docs]</a>
+    <span class="n">cpu_slots</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="NodeBinding.whole">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeBinding.whole">[docs]</a>
+    <span class="n">whole</span><span class="p">:</span> <span class="nb">bool</span></div>
+
+<div class="viewcode-block" id="NodeBinding.gpu_share">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeBinding.gpu_share">[docs]</a>
+    <span class="n">gpu_share</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">0</span></div>
+</div>
+
+
+
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<div class="viewcode-block" id="ResourceBinding">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ResourceBinding">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">ResourceBinding</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""The node shares of one attempt.</span>
+
+<span class="sd">    :param nodes: One share per node.</span>
+<span class="sd">    :param gpu_variable: The environment variable the GPU ids belong in, when known.</span>
+<span class="sd">    """</span>
+
+<div class="viewcode-block" id="ResourceBinding.nodes">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ResourceBinding.nodes">[docs]</a>
+    <span class="n">nodes</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">NodeBinding</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span></div>
+
+<div class="viewcode-block" id="ResourceBinding.gpu_variable">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ResourceBinding.gpu_variable">[docs]</a>
+    <span class="n">gpu_variable</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span></div>
+</div>
+
+
+
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<div class="viewcode-block" id="LaunchOptions">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LaunchOptions">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">LaunchOptions</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Steering of one attempt's launch, beyond its binding; :meth:`SchedulingInterface.start` validates it</span>
+<span class="sd">    before claiming the job and raises :class:`ValueError` for options that cannot apply.</span>
+
+<span class="sd">    Limitation: steering at start (the hooks, *wrapper*, *cpus*, *environment*) applies to the runner's process</span>
+<span class="sd">    tree; the ranks of a confined attempt's parallel launches, started later by the manager, are steered only</span>
+<span class="sd">    through *launch_arguments*.</span>
+
+<span class="sd">    :param environment: Extra runner environment variables, merged over the manager's runner environment and</span>
+<span class="sd">        winning over its own values (such as ``PATH`` or the GPU-hiding ``CUDA_VISIBLE_DEVICES`` of an attempt</span>
+<span class="sd">        given no GPUs): names are variable names not starting with ``HTTK_``, values strings without NUL. For a</span>
+<span class="sd">        confined attempt, a variable the confinement would drop or replace (``HOME``, ``TMPDIR``, ``SLURM_*``,</span>
+<span class="sd">        ``PMI_*``, ...) is refused; it does not reach the ranks of confined parallel launches.</span>
+<span class="sd">    :param cpus: The CPU affinity of the launcher, set before its gate opens, for attempts whose binding has no</span>
+<span class="sd">        CPU slot identities on this host (a subset of :attr:`ManagerView.permitted_cpus`); where it has them, the</span>
+<span class="sd">        binding's ``cpu_slots`` choose the CPUs and pin the attempt even without ``manager.bind_cpus``.</span>
+<span class="sd">    :param wrapper: An argv the launcher execs after its gate opens and before the attempt's sandbox and command,</span>
+<span class="sd">        outside the sandbox, in the same process and session with the same descriptors, with the working</span>
+<span class="sd">        directory ``/``; it must exec its remaining arguments (for example</span>
+<span class="sd">        ``("numactl", "--cpunodebind=0", "--")``), and the attempt's working directory is entered after it. Its</span>
+<span class="sd">        program is resolved to an absolute path with the manager's ``PATH``. ``None`` or empty: no wrapper.</span>
+<span class="sd">    :param launch_arguments: Arguments added to the rendered parallel-launch prefix, at a</span>
+<span class="sd">        ``{launch_arguments}`` word of ``manager.launch_template`` or else at its end; no effect without a</span>
+<span class="sd">        rendered prefix.</span>
+<span class="sd">    """</span>
+
+<div class="viewcode-block" id="LaunchOptions.environment">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LaunchOptions.environment">[docs]</a>
+    <span class="n">environment</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="n">field</span><span class="p">(</span><span class="n">default_factory</span><span class="o">=</span><span class="k">lambda</span><span class="p">:</span> <span class="n">_EMPTY</span><span class="p">)</span></div>
+
+<div class="viewcode-block" id="LaunchOptions.cpus">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LaunchOptions.cpus">[docs]</a>
+    <span class="n">cpus</span><span class="p">:</span> <span class="nb">frozenset</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="LaunchOptions.wrapper">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LaunchOptions.wrapper">[docs]</a>
+    <span class="n">wrapper</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="LaunchOptions.launch_arguments">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LaunchOptions.launch_arguments">[docs]</a>
+    <span class="n">launch_arguments</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">()</span></div>
+</div>
+
+
+
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">eq</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+<div class="viewcode-block" id="ManagerView">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">ManagerView</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""The manager an algorithm schedules for (compared by identity).</span>
+
+<span class="sd">    :param manager_id: The manager's owner id.</span>
+<span class="sd">    :param hostname: The manager's host.</span>
+<span class="sd">    :param scheduling: The algorithm's name.</span>
+<span class="sd">    :param options: The algorithm's options.</span>
+<span class="sd">    :param pools: The pools the manager accepts.</span>
+<span class="sd">    :param accept_any_pool: Whether it accepts every pool.</span>
+<span class="sd">    :param capabilities: Its capabilities.</span>
+<span class="sd">    :param placement_prefixes: The placement subtrees it is restricted to (empty: none).</span>
+<span class="sd">    :param maximum_workers: Its worker slots.</span>
+<span class="sd">    :param capacity: Its resource capacity.</span>
+<span class="sd">    :param end_time: The epoch second its allocation ends, or ``None``.</span>
+<span class="sd">    :param drain_start: The epoch second it stops claiming work, or ``None``.</span>
+<span class="sd">    :param draining: Whether it drains now.</span>
+<span class="sd">    :param allocation_kind: The probe kind of its allocation, or ``None`` without one.</span>
+<span class="sd">    :param cpus_per_proc: The CPUs of each scheduler process.</span>
+<span class="sd">    :param permitted_cpus: The CPUs the manager process may run on.</span>
+<span class="sd">    :param has_inventory: Whether it places attempts on a node inventory.</span>
+<span class="sd">    :param cpu_binding: Whether the setting ``manager.bind_cpus`` pins attempts to their CPU slots.</span>
+<span class="sd">    :param confined: Whether attempts are confined (``manager.confine=bwrap``).</span>
+<span class="sd">    :param cancel_grace_seconds: How long a stopped attempt has after ``SIGTERM``.</span>
+<span class="sd">    """</span>
+
+<div class="viewcode-block" id="ManagerView.manager_id">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.manager_id">[docs]</a>
+    <span class="n">manager_id</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="ManagerView.hostname">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.hostname">[docs]</a>
+    <span class="n">hostname</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="ManagerView.scheduling">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.scheduling">[docs]</a>
+    <span class="n">scheduling</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="ManagerView.options">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.options">[docs]</a>
+    <span class="n">options</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span></div>
+
+<div class="viewcode-block" id="ManagerView.pools">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.pools">[docs]</a>
+    <span class="n">pools</span><span class="p">:</span> <span class="nb">frozenset</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span></div>
+
+<div class="viewcode-block" id="ManagerView.accept_any_pool">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.accept_any_pool">[docs]</a>
+    <span class="n">accept_any_pool</span><span class="p">:</span> <span class="nb">bool</span></div>
+
+<div class="viewcode-block" id="ManagerView.capabilities">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.capabilities">[docs]</a>
+    <span class="n">capabilities</span><span class="p">:</span> <span class="nb">frozenset</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span></div>
+
+<div class="viewcode-block" id="ManagerView.placement_prefixes">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.placement_prefixes">[docs]</a>
+    <span class="n">placement_prefixes</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span></div>
+
+<div class="viewcode-block" id="ManagerView.maximum_workers">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.maximum_workers">[docs]</a>
+    <span class="n">maximum_workers</span><span class="p">:</span> <span class="nb">int</span></div>
+
+<div class="viewcode-block" id="ManagerView.capacity">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.capacity">[docs]</a>
+    <span class="n">capacity</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span></div>
+
+<div class="viewcode-block" id="ManagerView.end_time">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.end_time">[docs]</a>
+    <span class="n">end_time</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="ManagerView.drain_start">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.drain_start">[docs]</a>
+    <span class="n">drain_start</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="ManagerView.draining">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.draining">[docs]</a>
+    <span class="n">draining</span><span class="p">:</span> <span class="nb">bool</span></div>
+
+<div class="viewcode-block" id="ManagerView.allocation_kind">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.allocation_kind">[docs]</a>
+    <span class="n">allocation_kind</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="ManagerView.cpus_per_proc">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.cpus_per_proc">[docs]</a>
+    <span class="n">cpus_per_proc</span><span class="p">:</span> <span class="nb">int</span></div>
+
+<div class="viewcode-block" id="ManagerView.permitted_cpus">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.permitted_cpus">[docs]</a>
+    <span class="n">permitted_cpus</span><span class="p">:</span> <span class="nb">frozenset</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span></div>
+
+<div class="viewcode-block" id="ManagerView.has_inventory">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.has_inventory">[docs]</a>
+    <span class="n">has_inventory</span><span class="p">:</span> <span class="nb">bool</span></div>
+
+<div class="viewcode-block" id="ManagerView.cpu_binding">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.cpu_binding">[docs]</a>
+    <span class="n">cpu_binding</span><span class="p">:</span> <span class="nb">bool</span></div>
+
+<div class="viewcode-block" id="ManagerView.confined">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.confined">[docs]</a>
+    <span class="n">confined</span><span class="p">:</span> <span class="nb">bool</span></div>
+
+<div class="viewcode-block" id="ManagerView.cancel_grace_seconds">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView.cancel_grace_seconds">[docs]</a>
+    <span class="n">cancel_grace_seconds</span><span class="p">:</span> <span class="nb">float</span></div>
+</div>
+
+
+
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<div class="viewcode-block" id="GpuView">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuView">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">GpuView</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""One GPU of a node of the manager's inventory.</span>
+
+<span class="sd">    :param gpu_id: The device id.</span>
+<span class="sd">    :param uuid: The full UUID, on the node that shares its GPUs; otherwise ``None``.</span>
+<span class="sd">    :param mode: How it may be placed (see :meth:`SchedulingInterface.set_gpu_mode`).</span>
+<span class="sd">    :param use: How it is used now.</span>
+<span class="sd">    :param share_used: The sum of the GPU shares it holds, in percent.</span>
+<span class="sd">    :param health: Whether it takes placements.</span>
+<span class="sd">    :param daemon: The state of its MPS control daemon, or ``None`` without one.</span>
+<span class="sd">    :param domain: The NUMA domain it is attached to, on the manager's own node when it places by locality, or</span>
+<span class="sd">        ``None`` when unlocalized.</span>
+<span class="sd">    """</span>
+
+<div class="viewcode-block" id="GpuView.gpu_id">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuView.gpu_id">[docs]</a>
+    <span class="n">gpu_id</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="GpuView.uuid">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuView.uuid">[docs]</a>
+    <span class="n">uuid</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="GpuView.mode">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuView.mode">[docs]</a>
+    <span class="n">mode</span><span class="p">:</span> <span class="n">GpuMode</span></div>
+
+<div class="viewcode-block" id="GpuView.use">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuView.use">[docs]</a>
+    <span class="n">use</span><span class="p">:</span> <span class="n">GpuUse</span></div>
+
+<div class="viewcode-block" id="GpuView.share_used">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuView.share_used">[docs]</a>
+    <span class="n">share_used</span><span class="p">:</span> <span class="nb">int</span></div>
+
+<div class="viewcode-block" id="GpuView.health">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuView.health">[docs]</a>
+    <span class="n">health</span><span class="p">:</span> <span class="n">GpuHealth</span></div>
+
+<div class="viewcode-block" id="GpuView.daemon">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuView.daemon">[docs]</a>
+    <span class="n">daemon</span><span class="p">:</span> <span class="n">GpuDaemonState</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="GpuView.domain">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuView.domain">[docs]</a>
+    <span class="n">domain</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span></div>
+</div>
+
+
+
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<div class="viewcode-block" id="DomainView">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.DomainView">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">DomainView</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""One NUMA domain of the manager's own node, when the manager places by locality.</span>
+
+<span class="sd">    :param index: The NUMA node number.</span>
+<span class="sd">    :param cpus: All of its CPUs, as a cpulist; it may include CPUs outside the manager's affinity (see</span>
+<span class="sd">        :attr:`ManagerView.permitted_cpus`).</span>
+<span class="sd">    :param mem: Its physical memory in MiB, or ``None`` when unknown.</span>
+<span class="sd">    :param kernel_mem_free: The kernel's ``MemFree`` of the NUMA node when the view was built, in MiB, or ``None``</span>
+<span class="sd">        when unreadable. It excludes reclaimable page cache and counts every process on the host, so it is not</span>
+<span class="sd">        comparable to :attr:`NodeView.free_mem`, the manager's own accounting.</span>
+<span class="sd">    :param gpu_ids: The node's GPUs attached to it.</span>
+<span class="sd">    :param cpu_slots: The node's processor slots within it, as cpulists.</span>
+<span class="sd">    :param free_cpu_slots: Those of its processor slots that are free.</span>
+<span class="sd">    """</span>
+
+<div class="viewcode-block" id="DomainView.index">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.DomainView.index">[docs]</a>
+    <span class="n">index</span><span class="p">:</span> <span class="nb">int</span></div>
+
+<div class="viewcode-block" id="DomainView.cpus">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.DomainView.cpus">[docs]</a>
+    <span class="n">cpus</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="DomainView.mem">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.DomainView.mem">[docs]</a>
+    <span class="n">mem</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="DomainView.kernel_mem_free">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.DomainView.kernel_mem_free">[docs]</a>
+    <span class="n">kernel_mem_free</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="DomainView.gpu_ids">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.DomainView.gpu_ids">[docs]</a>
+    <span class="n">gpu_ids</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span></div>
+
+<div class="viewcode-block" id="DomainView.cpu_slots">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.DomainView.cpu_slots">[docs]</a>
+    <span class="n">cpu_slots</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span></div>
+
+<div class="viewcode-block" id="DomainView.free_cpu_slots">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.DomainView.free_cpu_slots">[docs]</a>
+    <span class="n">free_cpu_slots</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span></div>
+</div>
+
+
+
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<div class="viewcode-block" id="NodeView">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">NodeView</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""One node of the manager's inventory.</span>
+
+<span class="sd">    :param host: The host name.</span>
+<span class="sd">    :param local: Whether it is the manager's own host.</span>
+<span class="sd">    :param gpu_variable: The environment variable its GPU ids belong in, when known.</span>
+<span class="sd">    :param procs: Its processor slots.</span>
+<span class="sd">    :param mem: Its memory in MB, or ``None`` when unknown.</span>
+<span class="sd">    :param gpus: Its GPUs.</span>
+<span class="sd">    :param free_procs: The free processor slots.</span>
+<span class="sd">    :param free_mem: The free memory in MB, or ``None`` when unknown.</span>
+<span class="sd">    :param free_gpus: The free GPUs.</span>
+<span class="sd">    :param free_gpu_ids: The ids of the free GPUs, when known.</span>
+<span class="sd">    :param free_cpu_slots: The cpulists of the free processor slots, when known.</span>
+<span class="sd">    :param holders: How many attempts hold part of it.</span>
+<span class="sd">    :param whole: Whether one attempt holds it whole.</span>
+<span class="sd">    :param shares_gpus: Whether it places GPU shares (``gpu_share``) on its GPUs.</span>
+<span class="sd">    :param step_exclusive: Whether its scheduler steps choose GPUs themselves: GPU shares and whole-GPU placements</span>
+<span class="sd">        are then never on it at the same time, and whole-GPU placements also wait for every MPS daemon on it to end.</span>
+<span class="sd">    :param gpu_devices: Its GPUs in allocation order, held or not, when it knows their ids; otherwise empty.</span>
+<span class="sd">    :param domains: Its NUMA domains, on the manager's own node when the manager places by locality (decided at</span>
+<span class="sd">        start: ``manager.bind_cpus`` on and two or more domains); otherwise empty. Slots and GPUs in no domain</span>
+<span class="sd">        are unlocalized.</span>
+<span class="sd">    """</span>
+
+<div class="viewcode-block" id="NodeView.host">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView.host">[docs]</a>
+    <span class="n">host</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="NodeView.local">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView.local">[docs]</a>
+    <span class="n">local</span><span class="p">:</span> <span class="nb">bool</span></div>
+
+<div class="viewcode-block" id="NodeView.gpu_variable">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView.gpu_variable">[docs]</a>
+    <span class="n">gpu_variable</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="NodeView.procs">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView.procs">[docs]</a>
+    <span class="n">procs</span><span class="p">:</span> <span class="nb">int</span></div>
+
+<div class="viewcode-block" id="NodeView.mem">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView.mem">[docs]</a>
+    <span class="n">mem</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="NodeView.gpus">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView.gpus">[docs]</a>
+    <span class="n">gpus</span><span class="p">:</span> <span class="nb">int</span></div>
+
+<div class="viewcode-block" id="NodeView.free_procs">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView.free_procs">[docs]</a>
+    <span class="n">free_procs</span><span class="p">:</span> <span class="nb">int</span></div>
+
+<div class="viewcode-block" id="NodeView.free_mem">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView.free_mem">[docs]</a>
+    <span class="n">free_mem</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="NodeView.free_gpus">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView.free_gpus">[docs]</a>
+    <span class="n">free_gpus</span><span class="p">:</span> <span class="nb">int</span></div>
+
+<div class="viewcode-block" id="NodeView.free_gpu_ids">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView.free_gpu_ids">[docs]</a>
+    <span class="n">free_gpu_ids</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="NodeView.free_cpu_slots">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView.free_cpu_slots">[docs]</a>
+    <span class="n">free_cpu_slots</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="NodeView.holders">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView.holders">[docs]</a>
+    <span class="n">holders</span><span class="p">:</span> <span class="nb">int</span></div>
+
+<div class="viewcode-block" id="NodeView.whole">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView.whole">[docs]</a>
+    <span class="n">whole</span><span class="p">:</span> <span class="nb">bool</span></div>
+
+<div class="viewcode-block" id="NodeView.shares_gpus">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView.shares_gpus">[docs]</a>
+    <span class="n">shares_gpus</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span></div>
+
+<div class="viewcode-block" id="NodeView.step_exclusive">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView.step_exclusive">[docs]</a>
+    <span class="n">step_exclusive</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span></div>
+
+<div class="viewcode-block" id="NodeView.gpu_devices">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView.gpu_devices">[docs]</a>
+    <span class="n">gpu_devices</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">GpuView</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">()</span></div>
+
+<div class="viewcode-block" id="NodeView.domains">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView.domains">[docs]</a>
+    <span class="n">domains</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">DomainView</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">()</span></div>
+</div>
+
+
+
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">eq</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+<div class="viewcode-block" id="ReadyJob">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ReadyJob">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">ReadyJob</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""One eligible ready job of the manager's current discovery window.</span>
+
+<span class="sd">    Views are compared by identity: an algorithm that remembers jobs across passes keys them by ``job_id``.</span>
+
+<span class="sd">    :param job_id: The job UUID.</span>
+<span class="sd">    :param job_key: The job key.</span>
+<span class="sd">    :param priority: The current priority (lower runs first).</span>
+<span class="sd">    :param order_key: The sort key within one priority (the job directory's listing cursor); stable within one</span>
+<span class="sd">        pass only, since every claim or release renames the directory.</span>
+<span class="sd">    :param placement: The job's placement path.</span>
+<span class="sd">    :param pool: The job's claim pool.</span>
+<span class="sd">    :param workflow_id: The effective workflow id.</span>
+<span class="sd">    :param workflow_name: The effective workflow name.</span>
+<span class="sd">    :param step: The step the next attempt runs.</span>
+<span class="sd">    :param requirement: The effective resource requirement, this manager's fair share included.</span>
+<span class="sd">    :param maxtime: The ``maxtime`` in seconds, or ``None``.</span>
+<span class="sd">    :param mintime: The ``mintime`` in seconds, or ``None``.</span>
+<span class="sd">    :param warntime: The ``warntime`` in seconds, or ``None``.</span>
+<span class="sd">    :param waiting_since: This manager's estimate of when the job started waiting (epoch seconds).</span>
+<span class="sd">    :param definition: The job's ``job.json``.</span>
+<span class="sd">    :param state: The job's ``state.json``, or ``None`` before its first claim.</span>
+<span class="sd">    """</span>
+
+<div class="viewcode-block" id="ReadyJob.job_id">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ReadyJob.job_id">[docs]</a>
+    <span class="n">job_id</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="ReadyJob.job_key">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ReadyJob.job_key">[docs]</a>
+    <span class="n">job_key</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="ReadyJob.priority">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ReadyJob.priority">[docs]</a>
+    <span class="n">priority</span><span class="p">:</span> <span class="nb">int</span></div>
+
+<div class="viewcode-block" id="ReadyJob.order_key">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ReadyJob.order_key">[docs]</a>
+    <span class="n">order_key</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="ReadyJob.placement">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ReadyJob.placement">[docs]</a>
+    <span class="n">placement</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="ReadyJob.pool">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ReadyJob.pool">[docs]</a>
+    <span class="n">pool</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="ReadyJob.workflow_id">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ReadyJob.workflow_id">[docs]</a>
+    <span class="n">workflow_id</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="ReadyJob.workflow_name">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ReadyJob.workflow_name">[docs]</a>
+    <span class="n">workflow_name</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="ReadyJob.step">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ReadyJob.step">[docs]</a>
+    <span class="n">step</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="ReadyJob.requirement">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ReadyJob.requirement">[docs]</a>
+    <span class="n">requirement</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span></div>
+
+<div class="viewcode-block" id="ReadyJob.maxtime">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ReadyJob.maxtime">[docs]</a>
+    <span class="n">maxtime</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="ReadyJob.mintime">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ReadyJob.mintime">[docs]</a>
+    <span class="n">mintime</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="ReadyJob.warntime">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ReadyJob.warntime">[docs]</a>
+    <span class="n">warntime</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="ReadyJob.waiting_since">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ReadyJob.waiting_since">[docs]</a>
+    <span class="n">waiting_since</span><span class="p">:</span> <span class="nb">float</span></div>
+
+<div class="viewcode-block" id="ReadyJob.definition">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ReadyJob.definition">[docs]</a>
+    <span class="n">definition</span><span class="p">:</span> <span class="n">JobDefinition</span></div>
+
+<div class="viewcode-block" id="ReadyJob.state">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ReadyJob.state">[docs]</a>
+    <span class="n">state</span><span class="p">:</span> <span class="n">StateDoc</span> <span class="o">|</span> <span class="kc">None</span></div>
+</div>
+
+
+
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">eq</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+<div class="viewcode-block" id="BlockedJob">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.BlockedJob">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">BlockedJob</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""One ready job of the manager's current discovery window that this manager may not run.</span>
+
+<span class="sd">    :param job_id: The job UUID.</span>
+<span class="sd">    :param job_key: The job key.</span>
+<span class="sd">    :param priority: The current priority (lower runs first).</span>
+<span class="sd">    :param placement: The job's placement path.</span>
+<span class="sd">    :param blocker: Why this manager may not run it.</span>
+<span class="sd">    :param definition: The job's ``job.json``.</span>
+<span class="sd">    :param state: The job's ``state.json``, or ``None`` before its first claim.</span>
+<span class="sd">    """</span>
+
+<div class="viewcode-block" id="BlockedJob.job_id">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.BlockedJob.job_id">[docs]</a>
+    <span class="n">job_id</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="BlockedJob.job_key">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.BlockedJob.job_key">[docs]</a>
+    <span class="n">job_key</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="BlockedJob.priority">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.BlockedJob.priority">[docs]</a>
+    <span class="n">priority</span><span class="p">:</span> <span class="nb">int</span></div>
+
+<div class="viewcode-block" id="BlockedJob.placement">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.BlockedJob.placement">[docs]</a>
+    <span class="n">placement</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="BlockedJob.blocker">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.BlockedJob.blocker">[docs]</a>
+    <span class="n">blocker</span><span class="p">:</span> <span class="n">Blocker</span></div>
+
+<div class="viewcode-block" id="BlockedJob.definition">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.BlockedJob.definition">[docs]</a>
+    <span class="n">definition</span><span class="p">:</span> <span class="n">JobDefinition</span></div>
+
+<div class="viewcode-block" id="BlockedJob.state">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.BlockedJob.state">[docs]</a>
+    <span class="n">state</span><span class="p">:</span> <span class="n">StateDoc</span> <span class="o">|</span> <span class="kc">None</span></div>
+</div>
+
+
+
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">eq</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+<div class="viewcode-block" id="LiveAttempt">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">LiveAttempt</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""One attempt this manager runs.</span>
+
+<span class="sd">    Views are compared by identity: an algorithm that remembers attempts across passes keys them by</span>
+<span class="sd">    ``attempt_id``.</span>
+
+<span class="sd">    :param attempt_id: The attempt id.</span>
+<span class="sd">    :param job_id: The job UUID.</span>
+<span class="sd">    :param job_key: The job key.</span>
+<span class="sd">    :param priority: The priority the job was claimed with.</span>
+<span class="sd">    :param workflow_id: The workflow id the attempt runs.</span>
+<span class="sd">    :param step: The step it runs.</span>
+<span class="sd">    :param definition: The job's ``job.json``.</span>
+<span class="sd">    :param state: The job's ``state.json`` as written at launch.</span>
+<span class="sd">    :param reservation: The resources charged against the manager now.</span>
+<span class="sd">    :param requirement: The requirement at launch.</span>
+<span class="sd">    :param binding: Its node shares, or ``None`` without an inventory.</span>
+<span class="sd">    :param started_at: When it was launched (epoch seconds).</span>
+<span class="sd">    :param elapsed: Seconds since its launch.</span>
+<span class="sd">    :param maxtime: Its ``maxtime`` in seconds, or ``None``.</span>
+<span class="sd">    :param deadline: The epoch second the runner was told to end by, or ``None``.</span>
+<span class="sd">    :param stop_warning: The epoch second the runner was told to start stopping, or ``None``.</span>
+<span class="sd">    :param pid: The launcher's pid (its session and process group).</span>
+<span class="sd">    :param launch: The rendered parallel-launch prefix, or ``None``.</span>
+<span class="sd">    :param confined: Whether the attempt is confined.</span>
+<span class="sd">    :param suspended: Whether it is suspended (see :meth:`SchedulingInterface.suspend`).</span>
+<span class="sd">    :param stopping: Why the manager stops it, ``exiting`` when its runner already exited, or ``None``.</span>
+<span class="sd">    :param requeues_if_stopped: Whether a stop would retry the job (``owner_lost`` in its ``retry_on`` and the</span>
+<span class="sd">        budgets allowing another attempt).</span>
+<span class="sd">    :param phase: Whether it is still starting or runs.</span>
+<span class="sd">    """</span>
+
+<div class="viewcode-block" id="LiveAttempt.attempt_id">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.attempt_id">[docs]</a>
+    <span class="n">attempt_id</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.job_id">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.job_id">[docs]</a>
+    <span class="n">job_id</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.job_key">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.job_key">[docs]</a>
+    <span class="n">job_key</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.priority">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.priority">[docs]</a>
+    <span class="n">priority</span><span class="p">:</span> <span class="nb">int</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.workflow_id">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.workflow_id">[docs]</a>
+    <span class="n">workflow_id</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.step">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.step">[docs]</a>
+    <span class="n">step</span><span class="p">:</span> <span class="nb">str</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.definition">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.definition">[docs]</a>
+    <span class="n">definition</span><span class="p">:</span> <span class="n">JobDefinition</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.state">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.state">[docs]</a>
+    <span class="n">state</span><span class="p">:</span> <span class="n">StateDoc</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.reservation">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.reservation">[docs]</a>
+    <span class="n">reservation</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.requirement">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.requirement">[docs]</a>
+    <span class="n">requirement</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.binding">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.binding">[docs]</a>
+    <span class="n">binding</span><span class="p">:</span> <span class="n">ResourceBinding</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.started_at">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.started_at">[docs]</a>
+    <span class="n">started_at</span><span class="p">:</span> <span class="nb">float</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.elapsed">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.elapsed">[docs]</a>
+    <span class="n">elapsed</span><span class="p">:</span> <span class="nb">float</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.maxtime">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.maxtime">[docs]</a>
+    <span class="n">maxtime</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.deadline">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.deadline">[docs]</a>
+    <span class="n">deadline</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.stop_warning">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.stop_warning">[docs]</a>
+    <span class="n">stop_warning</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.pid">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.pid">[docs]</a>
+    <span class="n">pid</span><span class="p">:</span> <span class="nb">int</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.launch">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.launch">[docs]</a>
+    <span class="n">launch</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.confined">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.confined">[docs]</a>
+    <span class="n">confined</span><span class="p">:</span> <span class="nb">bool</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.suspended">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.suspended">[docs]</a>
+    <span class="n">suspended</span><span class="p">:</span> <span class="nb">bool</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.stopping">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.stopping">[docs]</a>
+    <span class="n">stopping</span><span class="p">:</span> <span class="n">StopCause</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.requeues_if_stopped">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.requeues_if_stopped">[docs]</a>
+    <span class="n">requeues_if_stopped</span><span class="p">:</span> <span class="nb">bool</span></div>
+
+<div class="viewcode-block" id="LiveAttempt.phase">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt.phase">[docs]</a>
+    <span class="n">phase</span><span class="p">:</span> <span class="n">AttemptPhase</span></div>
+</div>
+
+
+
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<div class="viewcode-block" id="AttemptEnding">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.AttemptEnding">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">AttemptEnding</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""How an attempt :meth:`SchedulingAlgorithm.attempt_starting` saw ended.</span>
+
+<span class="sd">    :param launched: Whether its runner was let run (the launch gate opened).</span>
+<span class="sd">    :param exit_status: The launcher's exit status, when reaped.</span>
+<span class="sd">    :param classification: The failure code, ``"outcome"`` or ``"cancelled"``, when known.</span>
+<span class="sd">    :param manager_stopping: Whether it was still running when the manager stopped.</span>
+<span class="sd">    """</span>
+
+<div class="viewcode-block" id="AttemptEnding.launched">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.AttemptEnding.launched">[docs]</a>
+    <span class="n">launched</span><span class="p">:</span> <span class="nb">bool</span></div>
+
+<div class="viewcode-block" id="AttemptEnding.exit_status">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.AttemptEnding.exit_status">[docs]</a>
+    <span class="n">exit_status</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="AttemptEnding.classification">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.AttemptEnding.classification">[docs]</a>
+    <span class="n">classification</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="AttemptEnding.manager_stopping">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.AttemptEnding.manager_stopping">[docs]</a>
+    <span class="n">manager_stopping</span><span class="p">:</span> <span class="nb">bool</span></div>
+</div>
+
+
+
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<div class="viewcode-block" id="StartResult">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.StartResult">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">StartResult</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""The result of :meth:`SchedulingInterface.start`.</span>
+
+<span class="sd">    :param status: How the start ended; ``started`` confirms admission, not runner success. ``stale`` arises</span>
+<span class="sd">        only for a start with an explicit binding or launch options, when the owned job's requirement or</span>
+<span class="sd">        ``job.json`` digest no longer matches the view, or the binding or environment no longer validates</span>
+<span class="sd">        against it. ``vetoed`` means</span>
+<span class="sd">        :meth:`SchedulingAlgorithm.attempt_starting` raised: the job went back to ``ready`` without charging an</span>
+<span class="sd">        attempt, and its next launch reuses the attempt id.</span>
+<span class="sd">    :param attempt: The started attempt, with ``started``.</span>
+<span class="sd">    :param detail: An explanation, when there is one.</span>
+<span class="sd">    """</span>
+
+<div class="viewcode-block" id="StartResult.status">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.StartResult.status">[docs]</a>
+    <span class="n">status</span><span class="p">:</span> <span class="n">StartStatus</span></div>
+
+<div class="viewcode-block" id="StartResult.attempt">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.StartResult.attempt">[docs]</a>
+    <span class="n">attempt</span><span class="p">:</span> <span class="n">LiveAttempt</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="StartResult.detail">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.StartResult.detail">[docs]</a>
+    <span class="n">detail</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span></div>
+</div>
+
+
+
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<div class="viewcode-block" id="StopResult">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.StopResult">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">StopResult</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""The result of :meth:`SchedulingInterface.stop`.</span>
+
+<span class="sd">    :param status: How the stop ended.</span>
+<span class="sd">    :param detail: An explanation, when there is one.</span>
+<span class="sd">    """</span>
+
+<div class="viewcode-block" id="StopResult.status">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.StopResult.status">[docs]</a>
+    <span class="n">status</span><span class="p">:</span> <span class="n">StopStatus</span></div>
+
+<div class="viewcode-block" id="StopResult.detail">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.StopResult.detail">[docs]</a>
+    <span class="n">detail</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span></div>
+</div>
+
+
+
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<div class="viewcode-block" id="PriorityResult">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.PriorityResult">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">PriorityResult</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""The result of :meth:`SchedulingInterface.set_priority`.</span>
+
+<span class="sd">    :param status: How the change ended.</span>
+<span class="sd">    :param job: The job's new view, with ``changed``.</span>
+<span class="sd">    :param detail: An explanation, when there is one.</span>
+<span class="sd">    """</span>
+
+<div class="viewcode-block" id="PriorityResult.status">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.PriorityResult.status">[docs]</a>
+    <span class="n">status</span><span class="p">:</span> <span class="n">PriorityStatus</span></div>
+
+<div class="viewcode-block" id="PriorityResult.job">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.PriorityResult.job">[docs]</a>
+    <span class="n">job</span><span class="p">:</span> <span class="n">ReadyJob</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span></div>
+
+<div class="viewcode-block" id="PriorityResult.detail">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.PriorityResult.detail">[docs]</a>
+    <span class="n">detail</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span></div>
+</div>
+
+
+
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<div class="viewcode-block" id="ControlResult">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ControlResult">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">ControlResult</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""The result of :meth:`SchedulingInterface.suspend` or :meth:`SchedulingInterface.resume`.</span>
+
+<span class="sd">    :param status: How the action ended.</span>
+<span class="sd">    :param detail: An explanation, when there is one.</span>
+<span class="sd">    """</span>
+
+<div class="viewcode-block" id="ControlResult.status">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ControlResult.status">[docs]</a>
+    <span class="n">status</span><span class="p">:</span> <span class="n">ControlStatus</span></div>
+
+<div class="viewcode-block" id="ControlResult.detail">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ControlResult.detail">[docs]</a>
+    <span class="n">detail</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span></div>
+</div>
+
+
+
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<div class="viewcode-block" id="GpuModeResult">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuModeResult">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">GpuModeResult</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""The result of :meth:`SchedulingInterface.set_gpu_mode`.</span>
+
+<span class="sd">    :param status: Whether the mode changed.</span>
+<span class="sd">    :param detail: An explanation, when there is one.</span>
+<span class="sd">    """</span>
+
+<div class="viewcode-block" id="GpuModeResult.status">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuModeResult.status">[docs]</a>
+    <span class="n">status</span><span class="p">:</span> <span class="n">GpuModeStatus</span></div>
+
+<div class="viewcode-block" id="GpuModeResult.detail">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuModeResult.detail">[docs]</a>
+    <span class="n">detail</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span></div>
+</div>
+
+
+
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<div class="viewcode-block" id="RebindResult">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.RebindResult">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">RebindResult</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""The result of :meth:`SchedulingInterface.rebind`.</span>
+
+<span class="sd">    :param status: How the rebind ended.</span>
+<span class="sd">    :param applied: The threads whose affinity was set.</span>
+<span class="sd">    :param failed: ``(tid, errno)`` of the threads whose affinity could not be set.</span>
+<span class="sd">    :param complete: Whether a final rescan found no thread left unseen.</span>
+<span class="sd">    :param detail: An explanation, when there is one.</span>
+<span class="sd">    """</span>
+
+<div class="viewcode-block" id="RebindResult.status">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.RebindResult.status">[docs]</a>
+    <span class="n">status</span><span class="p">:</span> <span class="n">RebindStatus</span></div>
+
+<div class="viewcode-block" id="RebindResult.applied">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.RebindResult.applied">[docs]</a>
+    <span class="n">applied</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">0</span></div>
+
+<div class="viewcode-block" id="RebindResult.failed">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.RebindResult.failed">[docs]</a>
+    <span class="n">failed</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">],</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">()</span></div>
+
+<div class="viewcode-block" id="RebindResult.complete">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.RebindResult.complete">[docs]</a>
+    <span class="n">complete</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span></div>
+
+<div class="viewcode-block" id="RebindResult.detail">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.RebindResult.detail">[docs]</a>
+    <span class="n">detail</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span></div>
+</div>
+
+
+
+<div class="viewcode-block" id="SchedulingInterface">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">SchedulingInterface</span><span class="p">(</span><span class="n">ABC</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""What a scheduling algorithm reads and does through its manager.</span>
+
+<span class="sd">    Queries about the manager and its running attempts may be used at any time</span>
+<span class="sd">    on the manager thread. Listing the window (:meth:`ready_jobs`,</span>
+<span class="sd">    :meth:`blocked_jobs`) is a pass operation, and :meth:`refresh` is legal in</span>
+<span class="sd">    a pass and in the attempt hooks. Mutating actions (:meth:`start` and the</span>
+<span class="sd">    other actions, except :meth:`rebind` and :meth:`request_wakeup`) are legal</span>
+<span class="sd">    only inside :meth:`SchedulingAlgorithm.schedule`, and not inside an attempt</span>
+<span class="sd">    hook even when it runs during a pass; elsewhere they raise</span>
+<span class="sd">    :class:`SchedulingError`. Once a call observed that the manager lost its</span>
+<span class="sd">    ownership, every later action raises that again and the manager stops after</span>
+<span class="sd">    the pass or hook, whatever the algorithm caught.</span>
+
+<span class="sd">    Views passed to queries and actions must be ones the interface returned: a</span>
+<span class="sd">    fabricated view may fail the manager.</span>
+<span class="sd">    """</span>
+
+    <span class="c1">#: The logger algorithms report through (a child of ``httk.workflow``).</span>
+<div class="viewcode-block" id="SchedulingInterface.logger">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.logger">[docs]</a>
+    <span class="n">logger</span><span class="p">:</span> <span class="n">logging</span><span class="o">.</span><span class="n">Logger</span></div>
+
+
+    <span class="nd">@property</span>
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.manager">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.manager">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">manager</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">ManagerView</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""The manager, as it is now."""</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.now">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.now">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">now</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Return the current epoch time in seconds.</span>
+
+<span class="sd">        :return: The time.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.monotonic">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.monotonic">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">monotonic</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Return a monotonic clock reading in seconds.</span>
+
+<span class="sd">        :return: The reading.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.free">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.free">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">free</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""Return the manager's free capacity per resource.</span>
+
+<span class="sd">        :return: The free capacity.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.workers_free">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.workers_free">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">workers_free</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Return the free worker slots.</span>
+
+<span class="sd">        :return: The count.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.has_room">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.has_room">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">has_room</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Return whether a start could succeed now.</span>
+
+<span class="sd">        That needs a free worker slot, ``procs`` and ``mem`` not exhausted, a</span>
+<span class="sd">        manager that is not draining, and confinement available.</span>
+
+<span class="sd">        :return: Whether there is room to start anything.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.suspended_count">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.suspended_count">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">suspended_count</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Return how many of the manager's attempts are suspended.</span>
+
+<span class="sd">        :return: The count.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.nodes">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.nodes">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">nodes</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">NodeView</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""Return the nodes of the manager's inventory (empty without one).</span>
+
+<span class="sd">        :return: The nodes.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.ready_jobs">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.ready_jobs">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">ready_jobs</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">ReadyJob</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""Return the eligible jobs of the current discovery window, in ``(priority, order_key)`` order.</span>
+
+<span class="sd">        Listing is a pass operation (it advances the manager's discovery cursor): the window is listed at most</span>
+<span class="sd">        once per pass, later calls return the same views, and outside a pass it raises.</span>
+
+<span class="sd">        :return: The jobs.</span>
+<span class="sd">        :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.blocked_jobs">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.blocked_jobs">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">blocked_jobs</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">BlockedJob</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""Return the jobs of the current window this manager may not run, with why (a pass operation).</span>
+
+<span class="sd">        The window is the one :meth:`ready_jobs` lists: calling either first lists it.</span>
+
+<span class="sd">        :return: The jobs, in ``(priority, order_key)`` order.</span>
+<span class="sd">        :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.refresh">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.refresh">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">refresh</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">job</span><span class="p">:</span> <span class="n">ReadyJob</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">ReadyJob</span> <span class="o">|</span> <span class="n">Blocker</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Re-read one ready job without claiming it (one locate and one read; legal in a pass and in the hooks).</span>
+
+<span class="sd">        :param job: The job's earlier view.</span>
+<span class="sd">        :return: Its current view, its blocker, or ``None`` when it is no longer ready.</span>
+<span class="sd">        :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule` and the attempt hooks.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.fits">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.fits">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">fits</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">job</span><span class="p">:</span> <span class="n">ReadyJob</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">released</span><span class="p">:</span> <span class="n">Sequence</span><span class="p">[</span><span class="n">LiveAttempt</span><span class="p">]</span> <span class="o">=</span> <span class="p">())</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Return whether the job's requirement fits the free resources.</span>
+
+<span class="sd">        :param job: The job.</span>
+<span class="sd">        :param released: Answer as if these running attempts had ended.</span>
+<span class="sd">        :return: Whether it fits.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.admissible">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.admissible">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">admissible</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">job</span><span class="p">:</span> <span class="n">ReadyJob</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Return whether :meth:`start` could start the job now: :meth:`has_room` and it fits.</span>
+
+<span class="sd">        :param job: The job.</span>
+<span class="sd">        :return: Whether it is admissible.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.default_binding">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.default_binding">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">default_binding</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">job</span><span class="p">:</span> <span class="n">ReadyJob</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">released</span><span class="p">:</span> <span class="n">Sequence</span><span class="p">[</span><span class="n">LiveAttempt</span><span class="p">]</span> <span class="o">=</span> <span class="p">())</span> <span class="o">-&gt;</span> <span class="n">ResourceBinding</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Return the binding the built-in placement would give the job now.</span>
+
+<span class="sd">        :param job: The job.</span>
+<span class="sd">        :param released: Answer as if these running attempts had ended.</span>
+<span class="sd">        :return: The binding, or ``None`` when it does not fit or there is no inventory.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.running">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.running">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">running</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">LiveAttempt</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""Return the attempts this manager runs.</span>
+
+<span class="sd">        :return: The attempts.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.pids">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.pids">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">pids</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">attempt</span><span class="p">:</span> <span class="n">LiveAttempt</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""Return the processes of the attempt's execution scope on this host (legal in a pass and in the hooks).</span>
+
+<span class="sd">        The scope is the launcher, its process group and session, every process whose parent chain reaches it</span>
+<span class="sd">        and every process whose initial environment carries the attempt's control directory, among the</span>
+<span class="sd">        processes of the manager's uid. It is best effort: a process of the job that starts a new session and</span>
+<span class="sd">        scrubs its environment leaves it, and any process carrying the attempt's control-directory variable counts</span>
+<span class="sd">        as its own.</span>
+
+<span class="sd">        :param attempt: The attempt.</span>
+<span class="sd">        :return: The pids, empty once it ended.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.hold">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.hold">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">hold</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">reason</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Declare that this pass deliberately withholds the eligible jobs it did not start.</span>
+
+<span class="sd">        While a hold is declared and nothing runs, the work census reports those</span>
+<span class="sd">        jobs under ``ready_blocked["scheduling"]``. It expires with the pass.</span>
+
+<span class="sd">        :param reason: Why, for the census.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.request_wakeup">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.request_wakeup">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">request_wakeup</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">seconds</span><span class="p">:</span> <span class="nb">float</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Ask for the next pass no later than *seconds* from now (at least 0.1 s; the next sleep only).</span>
+
+<span class="sd">        :param seconds: The delay.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.start">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.start">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">start</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span> <span class="n">job</span><span class="p">:</span> <span class="n">ReadyJob</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">binding</span><span class="p">:</span> <span class="n">ResourceBinding</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span> <span class="n">options</span><span class="p">:</span> <span class="n">LaunchOptions</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">StartResult</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Claim the job and launch its next attempt.</span>
+
+<span class="sd">        Once owned, the job is assessed again and launched if it is still</span>
+<span class="sd">        eligible and fits. With an explicit *binding* or *options*, which were</span>
+<span class="sd">        decided for the view, a job whose requirement or ``job.json`` digest</span>
+<span class="sd">        changed meanwhile is released untouched instead (``stale``).</span>
+
+<span class="sd">        An explicit *binding* needs a node inventory and names node shares as</span>
+<span class="sd">        :meth:`default_binding` returns them (whose output it accepts</span>
+<span class="sd">        unchanged); it is reserved by the slot and GPU identities it names.</span>
+<span class="sd">        Shares that do not match the job's requirement or the nodes raise</span>
+<span class="sd">        :class:`ValueError` before the claim; resources that are taken now give</span>
+<span class="sd">        ``no_room`` without claiming.</span>
+
+<span class="sd">        :param job: The job.</span>
+<span class="sd">        :param binding: The exact binding to reserve, or ``None`` for the built-in placement.</span>
+<span class="sd">        :param options: Launch steering, or ``None``.</span>
+<span class="sd">        :return: How it ended.</span>
+<span class="sd">        :raises ValueError: For a binding or options that cannot apply to the view.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.stop">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.stop">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">stop</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">attempt</span><span class="p">:</span> <span class="n">LiveAttempt</span><span class="p">,</span> <span class="n">reason</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">allow_failure</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">StopResult</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Stop a running attempt: ``SIGTERM``, then ``SIGKILL`` after the manager's cancel grace.</span>
+
+<span class="sd">        Without a published outcome it ends ``owner_lost``, unclean, and is retried only through the job's</span>
+<span class="sd">        ``retry_on`` and charged to its budgets; an outcome it still publishes wins. Without *allow_failure* an</span>
+<span class="sd">        attempt whose :attr:`LiveAttempt.requeues_if_stopped` is false is not stopped (``would_fail``).</span>
+
+<span class="sd">        :param attempt: The attempt.</span>
+<span class="sd">        :param reason: Why, for the job's failure message.</span>
+<span class="sd">        :param allow_failure: Stop it even when that fails the job.</span>
+<span class="sd">        :return: How it ended.</span>
+<span class="sd">        :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.set_priority">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.set_priority">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">set_priority</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">job</span><span class="p">:</span> <span class="n">ReadyJob</span><span class="p">,</span> <span class="n">priority</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">PriorityResult</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Change a ready job's priority durably: claim it, reconcile it and release it under *priority*.</span>
+
+<span class="sd">        No attempt runs and no budget is charged; the job's history names the algorithm.</span>
+
+<span class="sd">        :param job: The job.</span>
+<span class="sd">        :param priority: The new priority, from 0 to 999.</span>
+<span class="sd">        :return: How it ended; with ``changed``, the job's new view when it is still eligible here.</span>
+<span class="sd">        :raises ValueError: For a priority outside 0 to 999.</span>
+<span class="sd">        :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.suspend">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.suspend">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">suspend</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">attempt</span><span class="p">:</span> <span class="n">LiveAttempt</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">ControlResult</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Suspend a running attempt, freeing its worker slot and processors.</span>
+
+<span class="sd">        Every process of its execution scope (:meth:`pids`) gets ``SIGSTOP``; the suspension is ``done`` once</span>
+<span class="sd">        all of them are stopped within 1 s (the scope is scanned once more for processes started meanwhile),</span>
+<span class="sd">        otherwise everything is continued again and it is ``failed``. A suspended attempt holds no worker slot</span>
+<span class="sd">        and releases its ``procs`` (with a node inventory, the CPU slots of its share; a whole node stays its</span>
+<span class="sd">        own) while it keeps its ``mem``, ``gpus`` and other labels. At most ``maximum_workers`` attempts are</span>
+<span class="sd">        suspended at once (``limit``). Its ``maxtime`` keeps counting wall-clock time: suspended time counts,</span>
+<span class="sd">        and an attempt that reaches it while suspended is stopped. Stopping a suspended attempt (a cancel, its</span>
+<span class="sd">        ``maxtime``, :meth:`stop`, a drain or the manager closing) resumes it first when its processor slots</span>
+<span class="sd">        are still free, so it gets the normal ``SIGTERM`` grace; when they went to another attempt its scope is</span>
+<span class="sd">        killed with ``SIGKILL`` at once, without running a ``SIGTERM`` handler. A suspension record in the</span>
+<span class="sd">        manager's launch area and a guard process continue the stopped processes if the manager dies. The</span>
+<span class="sd">        Python :class:`~httk.workflow.supervision.ProcessSupervisor` does not count stopped time against its</span>
+<span class="sd">        followed files' inactivity timeouts; its total ``timeout`` and the timers of the other SDKs and of the</span>
+<span class="sd">        job's own programs are not rebased. A scope continued from outside resumes the attempt when its slots</span>
+<span class="sd">        can be reserved and is stopped again otherwise; after 3 consecutive failed :meth:`schedule</span>
+<span class="sd">        &lt;SchedulingAlgorithm.schedule&gt;` passes the manager resumes every suspended attempt it can. ``unsupported``</span>
+<span class="sd">        for an attempt still starting, with a rendered parallel-launch prefix or confined launches, or not</span>
+<span class="sd">        solely on this host; ``failed`` for one being stopped.</span>
+
+<span class="sd">        :param attempt: The attempt.</span>
+<span class="sd">        :return: How it ended.</span>
+<span class="sd">        :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.resume">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.resume">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">resume</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">attempt</span><span class="p">:</span> <span class="n">LiveAttempt</span><span class="p">,</span> <span class="n">binding</span><span class="p">:</span> <span class="n">ResourceBinding</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">ControlResult</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Resume a suspended attempt: reserve its processor slots again (by identity) and a worker slot, then</span>
+<span class="sd">        ``SIGCONT`` its scope.</span>
+
+<span class="sd">        ``no_room`` when the slots or a worker slot are taken (nothing changes); ``already`` when it is not</span>
+<span class="sd">        suspended. With *binding* (the attempt's binding with other CPU slots in the share on its node, which</span>
+<span class="sd">        must be free) it resumes there, and its scope's affinity moves to them as :meth:`rebind` moves it.</span>
+
+<span class="sd">        :param attempt: The attempt.</span>
+<span class="sd">        :param binding: Other free CPU slots to resume it on, or ``None`` for its own.</span>
+<span class="sd">        :return: How it ended.</span>
+<span class="sd">        :raises ValueError: For a binding that differs from the attempt's in more than those slots, or whose slots</span>
+<span class="sd">            are not as many distinct slots of the node as the share has processors.</span>
+<span class="sd">        :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.set_gpu_mode">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.set_gpu_mode">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">set_gpu_mode</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">host</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">gpu_id</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">mode</span><span class="p">:</span> <span class="n">GpuMode</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">GpuModeResult</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Set how a GPU may be placed: ``whole`` (no GPU shares), ``shared`` (only GPU shares) or ``auto`` (both,</span>
+<span class="sd">        the default).</span>
+
+<span class="sd">        The mode governs future placements only: running attempts are never moved or stopped. :class:`NodeView`</span>
+<span class="sd">        and :class:`GpuView` objects returned earlier predate the change (call :meth:`nodes` again); :meth:`fits`,</span>
+<span class="sd">        :meth:`admissible` and :meth:`default_binding` answer with the new mode at once. With ``whole``, the GPU's</span>
+<span class="sd">        idle MPS daemon stops promptly once no share runs on it. With ``shared``, the GPU is unavailable to</span>
+<span class="sd">        whole-GPU placements; a whole-node placement still takes every GPU of an idle node whatever its mode.</span>
+
+<span class="sd">        A job that only modes keep from fitting stays ready and claimable (static eligibility ignores modes): when</span>
+<span class="sd">        deliberately keeping it waiting, declare :meth:`hold`, but only when nothing else explains the wait (no MPS</span>
+<span class="sd">        daemon on the node and every GPU's health ``ok``); otherwise the manager may go idle while a daemon would</span>
+<span class="sd">        stop, or hide a GPU health problem. GPU health that the modes leave no way around blocks a job as usual.</span>
+<span class="sd">        An algorithm that reserves for a waiting job (like ``aging``) must not protect a job its own modes exclude:</span>
+<span class="sd">        such a job stays eligible but never fits.</span>
+
+<span class="sd">        Modes cannot be set in :meth:`SchedulingAlgorithm.attach`; set them in every pass (an ``unchanged`` call</span>
+<span class="sd">        is free and silent), before listing its jobs: :meth:`ready_jobs` and :meth:`blocked_jobs` assess with the</span>
+<span class="sd">        modes at listing time. A mode lasts for the manager's lifetime; it is not kept across restarts.</span>
+
+<span class="sd">        :param host: The node's host name.</span>
+<span class="sd">        :param gpu_id: The GPU's device id.</span>
+<span class="sd">        :param mode: The mode.</span>
+<span class="sd">        :return: Whether the mode changed.</span>
+<span class="sd">        :raises ValueError: For an unknown host or GPU id, a mode that is not a :data:`GpuMode`, or ``shared`` on a</span>
+<span class="sd">            node that does not share its GPUs.</span>
+<span class="sd">        :raises SchedulingError: Outside :meth:`SchedulingAlgorithm.schedule`.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingInterface.rebind">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.rebind">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">rebind</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">attempt</span><span class="p">:</span> <span class="n">LiveAttempt</span><span class="p">,</span> <span class="n">cpus</span><span class="p">:</span> <span class="nb">frozenset</span><span class="p">[</span><span class="nb">int</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">RebindResult</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Move a running attempt to other CPUs (legal in a pass and in the hooks).</span>
+
+<span class="sd">        Every thread of every process of the attempt's execution scope (:meth:`pids`) gets the affinity *cpus*.</span>
+<span class="sd">        The scope is best effort (see :meth:`pids`). Where the attempt's share has CPU slot identities, *cpus*</span>
+<span class="sd">        must be exactly a union of as many whole slots as it holds, each its own or free, and its reservation</span>
+<span class="sd">        moves to them. The attempt's ``binding.json`` and runner context keep their launch-time values.</span>
+<span class="sd">        ``unsupported`` for an attempt still starting (steer it through :meth:`start`), with a rendered</span>
+<span class="sd">        parallel-launch prefix or confined launches, or not solely on this host.</span>
+
+<span class="sd">        :param attempt: The attempt.</span>
+<span class="sd">        :param cpus: The CPUs, a non-empty subset of :attr:`ManagerView.permitted_cpus`.</span>
+<span class="sd">        :return: How it ended.</span>
+<span class="sd">        :raises ValueError: For CPUs outside that set or, on slotted nodes, not such a union of slots.</span>
+<span class="sd">        """</span></div>
+</div>
+
+
+
+<div class="viewcode-block" id="SchedulingAlgorithm">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingAlgorithm">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">SchedulingAlgorithm</span><span class="p">(</span><span class="n">ABC</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""A scheduling algorithm: decides which ready jobs a manager starts, and when.</span>
+
+<span class="sd">    One instance serves one manager for its lifetime. Every callback runs</span>
+<span class="sd">    synchronously on the manager thread and delays supervision while it runs.</span>
+
+<span class="sd">    :param options: The algorithm's options; kept as a read-only copy in :attr:`options`.</span>
+<span class="sd">    """</span>
+
+    <span class="c1">#: The algorithm's identity (its registry name when registered).</span>
+<div class="viewcode-block" id="SchedulingAlgorithm.name">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingAlgorithm.name">[docs]</a>
+    <span class="n">name</span><span class="p">:</span> <span class="n">ClassVar</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span></div>
+
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">options</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<div class="viewcode-block" id="SchedulingAlgorithm.options">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingAlgorithm.options">[docs]</a>
+        <span class="bp">self</span><span class="o">.</span><span class="n">options</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="n">MappingProxyType</span><span class="p">(</span><span class="nb">dict</span><span class="p">(</span><span class="n">options</span><span class="p">))</span></div>
+
+
+<div class="viewcode-block" id="SchedulingAlgorithm.attach">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingAlgorithm.attach">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">attach</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">interface</span><span class="p">:</span> <span class="n">SchedulingInterface</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Prepare for serving the manager, once it is registered; raising refuses the manager's start.</span>
+
+<span class="sd">        :param interface: The manager's interface.</span>
+<span class="sd">        """</span></div>
+
+
+    <span class="nd">@abstractmethod</span>
+<div class="viewcode-block" id="SchedulingAlgorithm.schedule">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingAlgorithm.schedule">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">schedule</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">interface</span><span class="p">:</span> <span class="n">SchedulingInterface</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Make one scheduling pass.</span>
+
+<span class="sd">        :param interface: The manager's interface.</span>
+<span class="sd">        """</span></div>
+
+
+<div class="viewcode-block" id="SchedulingAlgorithm.attempt_starting">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingAlgorithm.attempt_starting">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">attempt_starting</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">interface</span><span class="p">:</span> <span class="n">SchedulingInterface</span><span class="p">,</span> <span class="n">attempt</span><span class="p">:</span> <span class="n">LiveAttempt</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Observe an attempt about to run, before its runner starts; raising vetoes the launch.</span>
+
+<span class="sd">        :param interface: The manager's interface.</span>
+<span class="sd">        :param attempt: The attempt.</span>
+<span class="sd">        """</span></div>
+
+
+<div class="viewcode-block" id="SchedulingAlgorithm.attempt_ended">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingAlgorithm.attempt_ended">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">attempt_ended</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">interface</span><span class="p">:</span> <span class="n">SchedulingInterface</span><span class="p">,</span> <span class="n">attempt</span><span class="p">:</span> <span class="n">LiveAttempt</span><span class="p">,</span> <span class="n">ending</span><span class="p">:</span> <span class="n">AttemptEnding</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Observe the end of an attempt :meth:`attempt_starting` saw, called after its result is committed.</span>
+
+<span class="sd">        When the manager closes with the attempt still running, or the commit fails, ``ending.classification``</span>
+<span class="sd">        is ``None``.</span>
+
+<span class="sd">        :param interface: The manager's interface.</span>
+<span class="sd">        :param attempt: The attempt.</span>
+<span class="sd">        :param ending: How it ended.</span>
+<span class="sd">        """</span></div>
+
+
+<div class="viewcode-block" id="SchedulingAlgorithm.detach">
+<a class="viewcode-back" href="../../../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingAlgorithm.detach">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">detach</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">interface</span><span class="p">:</span> <span class="n">SchedulingInterface</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Release what :meth:`attach` acquired; the manager is closing.</span>
+
+<span class="sd">        :param interface: The manager's interface.</span>
+<span class="sd">        """</span></div>
+</div>
+
+</pre></div>
+        </article>
+      </div>
+      <footer>
+        
+        <div class="related-pages">
+          
+          
+        </div>
+        <div class="bottom-of-page">
+          <div class="left-details">
+            <div class="copyright">
+                Copyright &#169; 2026, The httk-workflow AUTHORS
+            </div>
+            Made with <a href="https://www.sphinx-doc.org/">Sphinx</a> and <a class="muted-link" href="https://pradyunsg.me">@pradyunsg</a>'s
+            
+            <a href="https://github.com/pradyunsg/furo">Furo</a>
+            
+          </div>
+          <div class="right-details">
+            
+          </div>
+        </div>
+        
+      </footer>
+    </div>
+    <aside class="toc-drawer no-toc">
+      
+      
+      
+    </aside>
+  </div>
+</div><script src="../../../_static/documentation_options.js?v=952df46a"></script>
+    <script src="../../../_static/doctools.js?v=fd6eb6e6"></script>
+    <script src="../../../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../../../_static/scripts/furo.js?v=46bd48cc"></script>
+    <script src="../../../_static/clipboard.min.js?v=a7894cd8"></script>
+    <script src="../../../_static/copybutton.js?v=fd10adb8"></script>
+    <script src="../../../_static/selector.js?v=d8e9b3ce"></script>
+    <script>window.HTTK_DOCS_VERSIONING = {"channel":"dev","version":"dev:develop","versionPathDepth":2};</script>
+    </body>
+</html>

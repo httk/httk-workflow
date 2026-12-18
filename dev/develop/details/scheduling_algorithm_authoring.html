@@ -1,0 +1,1074 @@
+<!doctype html>
+<html class="no-js" lang="en" data-content_root="../">
+  <head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Remotes" href="remotes.html"><link rel="prev" title="Writing a manager launcher in detail" href="launcher_authoring.html">
+
+    <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
+        <title>Writing a scheduling algorithm in detail - httk-workflow dev:develop documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=d111a655" />
+    <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=7bdb33bb" />
+    <link rel="stylesheet" type="text/css" href="../_static/sphinx_autodoc_typehints.css?v=057ac668" />
+    <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
+    <link rel="stylesheet" type="text/css" href="../_static/mystnb.11b39860a7a0cbfd473a3ad8a317855267ff0bd372690045ca344a6b62be495e.css" />
+    <link rel="stylesheet" type="text/css" href="../_static/graphviz.css?v=4ae1632d" />
+    <link rel="stylesheet" type="text/css" href="../_static/selector.css?v=626bada3" />
+    <link rel="stylesheet" type="text/css" href="../_static/styles/furo-extensions.css?v=8dab3a3b" />
+    
+    
+
+
+<style>
+  body {
+    --color-code-background: #f2f2f2;
+  --color-code-foreground: #1e1e1e;
+  
+  }
+  @media not print {
+    body[data-theme="dark"] {
+      --color-code-background: #202020;
+  --color-code-foreground: #d0d0d0;
+  
+    }
+    @media (prefers-color-scheme: dark) {
+      body:not([data-theme="light"]) {
+        --color-code-background: #202020;
+  --color-code-foreground: #d0d0d0;
+  
+      }
+    }
+  }
+</style></head>
+  <body>
+    
+    <script>
+      document.body.dataset.theme = localStorage.getItem("theme") || "auto";
+    </script>
+    
+
+<svg xmlns="http://www.w3.org/2000/svg" style="display: none;">
+  <symbol id="svg-toc" viewBox="0 0 24 24">
+    <title>Contents</title>
+    <svg stroke="currentColor" fill="currentColor" stroke-width="0" viewBox="0 0 1024 1024">
+      <path d="M408 442h480c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8H408c-4.4 0-8 3.6-8 8v56c0 4.4 3.6 8 8 8zm-8 204c0 4.4 3.6 8 8 8h480c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8H408c-4.4 0-8 3.6-8 8v56zm504-486H120c-4.4 0-8 3.6-8 8v56c0 4.4 3.6 8 8 8h784c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8zm0 632H120c-4.4 0-8 3.6-8 8v56c0 4.4 3.6 8 8 8h784c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8zM115.4 518.9L271.7 642c5.8 4.6 14.4.5 14.4-6.9V388.9c0-7.4-8.5-11.5-14.4-6.9L115.4 505.1a8.74 8.74 0 0 0 0 13.8z"/>
+    </svg>
+  </symbol>
+  <symbol id="svg-menu" viewBox="0 0 24 24">
+    <title>Menu</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather-menu">
+      <line x1="3" y1="12" x2="21" y2="12"></line>
+      <line x1="3" y1="6" x2="21" y2="6"></line>
+      <line x1="3" y1="18" x2="21" y2="18"></line>
+    </svg>
+  </symbol>
+  <symbol id="svg-arrow-right" viewBox="0 0 24 24">
+    <title>Expand</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather-chevron-right">
+      <polyline points="9 18 15 12 9 6"></polyline>
+    </svg>
+  </symbol>
+  <symbol id="svg-sun" viewBox="0 0 24 24">
+    <title>Light mode</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="feather-sun">
+      <circle cx="12" cy="12" r="5"></circle>
+      <line x1="12" y1="1" x2="12" y2="3"></line>
+      <line x1="12" y1="21" x2="12" y2="23"></line>
+      <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+      <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+      <line x1="1" y1="12" x2="3" y2="12"></line>
+      <line x1="21" y1="12" x2="23" y2="12"></line>
+      <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+      <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+    </svg>
+  </symbol>
+  <symbol id="svg-moon" viewBox="0 0 24 24">
+    <title>Dark mode</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="icon-tabler-moon">
+      <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+      <path d="M12 3c.132 0 .263 0 .393 0a7.5 7.5 0 0 0 7.92 12.446a9 9 0 1 1 -8.313 -12.454z" />
+    </svg>
+  </symbol>
+  <symbol id="svg-sun-with-moon" viewBox="0 0 24 24">
+    <title>Auto light/dark, in light mode</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round"
+      class="icon-custom-derived-from-feather-sun-and-tabler-moon">
+      <path style="opacity: 50%" d="M 5.411 14.504 C 5.471 14.504 5.532 14.504 5.591 14.504 C 3.639 16.319 4.383 19.569 6.931 20.352 C 7.693 20.586 8.512 20.551 9.25 20.252 C 8.023 23.207 4.056 23.725 2.11 21.184 C 0.166 18.642 1.702 14.949 4.874 14.536 C 5.051 14.512 5.231 14.5 5.411 14.5 L 5.411 14.504 Z"/>
+      <line x1="14.5" y1="3.25" x2="14.5" y2="1.25"/>
+      <line x1="14.5" y1="15.85" x2="14.5" y2="17.85"/>
+      <line x1="10.044" y1="5.094" x2="8.63" y2="3.68"/>
+      <line x1="19" y1="14.05" x2="20.414" y2="15.464"/>
+      <line x1="8.2" y1="9.55" x2="6.2" y2="9.55"/>
+      <line x1="20.8" y1="9.55" x2="22.8" y2="9.55"/>
+      <line x1="10.044" y1="14.006" x2="8.63" y2="15.42"/>
+      <line x1="19" y1="5.05" x2="20.414" y2="3.636"/>
+      <circle cx="14.5" cy="9.55" r="3.6"/>
+    </svg>
+  </symbol>
+  <symbol id="svg-moon-with-sun" viewBox="0 0 24 24">
+    <title>Auto light/dark, in dark mode</title>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round"
+      class="icon-custom-derived-from-feather-sun-and-tabler-moon">
+      <path d="M 8.282 7.007 C 8.385 7.007 8.494 7.007 8.595 7.007 C 5.18 10.184 6.481 15.869 10.942 17.24 C 12.275 17.648 13.706 17.589 15 17.066 C 12.851 22.236 5.91 23.143 2.505 18.696 C -0.897 14.249 1.791 7.786 7.342 7.063 C 7.652 7.021 7.965 7 8.282 7 L 8.282 7.007 Z"/>
+      <line style="opacity: 50%" x1="18" y1="3.705" x2="18" y2="2.5"/>
+      <line style="opacity: 50%" x1="18" y1="11.295" x2="18" y2="12.5"/>
+      <line style="opacity: 50%" x1="15.316" y1="4.816" x2="14.464" y2="3.964"/>
+      <line style="opacity: 50%" x1="20.711" y1="10.212" x2="21.563" y2="11.063"/>
+      <line style="opacity: 50%" x1="14.205" y1="7.5" x2="13.001" y2="7.5"/>
+      <line style="opacity: 50%" x1="21.795" y1="7.5" x2="23" y2="7.5"/>
+      <line style="opacity: 50%" x1="15.316" y1="10.184" x2="14.464" y2="11.036"/>
+      <line style="opacity: 50%" x1="20.711" y1="4.789" x2="21.563" y2="3.937"/>
+      <circle style="opacity: 50%" cx="18" cy="7.5" r="2.169"/>
+    </svg>
+  </symbol>
+  <symbol id="svg-pencil" viewBox="0 0 24 24">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="icon-tabler-pencil-code">
+      <path d="M4 20h4l10.5 -10.5a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4" />
+      <path d="M13.5 6.5l4 4" />
+      <path d="M20 21l2 -2l-2 -2" />
+      <path d="M17 17l-2 2l2 2" />
+    </svg>
+  </symbol>
+  <symbol id="svg-eye" viewBox="0 0 24 24">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="icon-tabler-eye-code">
+      <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+      <path d="M10 12a2 2 0 1 0 4 0a2 2 0 0 0 -4 0" />
+      <path
+        d="M11.11 17.958c-3.209 -.307 -5.91 -2.293 -8.11 -5.958c2.4 -4 5.4 -6 9 -6c3.6 0 6.6 2 9 6c-.21 .352 -.427 .688 -.647 1.008" />
+      <path d="M20 21l2 -2l-2 -2" />
+      <path d="M17 17l-2 2l2 2" />
+    </svg>
+  </symbol>
+</svg>
+
+<input type="checkbox" class="sidebar-toggle" name="__navigation" id="__navigation" aria-label="Toggle site navigation sidebar">
+<input type="checkbox" class="sidebar-toggle" name="__toc" id="__toc" aria-label="Toggle table of contents sidebar">
+<label class="overlay sidebar-overlay" for="__navigation"></label>
+<label class="overlay toc-overlay" for="__toc"></label>
+
+<a class="skip-to-content muted-link" href="#furo-main-content">Skip to content</a>
+
+<div class="announcement">
+  <aside class="announcement-content">
+     Development documentation (dev:develop) — built from the GitHub develop branch; content may differ from any release. 
+  </aside>
+</div>
+
+<div class="page">
+  <header class="mobile-header">
+    <div class="header-left">
+      <label class="nav-overlay-icon" for="__navigation">
+        <span class="icon"><svg><use href="#svg-menu"></use></svg></span>
+      </label>
+    </div>
+    <div class="header-center">
+      <a href="../index.html"><div class="brand">httk-workflow dev:develop documentation</div></a>
+    </div>
+    <div class="header-right">
+      <div class="theme-toggle-container theme-toggle-header">
+        <button class="theme-toggle" aria-label="Toggle Light / Dark / Auto color theme">
+          <svg class="theme-icon-when-auto-light"><use href="#svg-sun-with-moon"></use></svg>
+          <svg class="theme-icon-when-auto-dark"><use href="#svg-moon-with-sun"></use></svg>
+          <svg class="theme-icon-when-dark"><use href="#svg-moon"></use></svg>
+          <svg class="theme-icon-when-light"><use href="#svg-sun"></use></svg>
+        </button>
+      </div>
+      <label class="toc-overlay-icon toc-header-icon" for="__toc">
+        <span class="icon"><svg><use href="#svg-toc"></use></svg></span>
+      </label>
+    </div>
+  </header>
+  <aside class="sidebar-drawer">
+    <div class="sidebar-container">
+      
+      <div class="sidebar-sticky"><a class="sidebar-brand" href="../index.html">
+  
+  <span class="sidebar-brand-text">httk-workflow dev:develop documentation</span>
+  
+</a><form class="sidebar-search-container" method="get" action="../search.html" role="search">
+  <input class="sidebar-search" placeholder="Search" name="q" aria-label="Search">
+  <input type="hidden" name="check_keywords" value="yes">
+  <input type="hidden" name="area" value="default">
+</form>
+<div id="searchbox"></div><div class="sidebar-scroll"><div class="sidebar-tree">
+  <p class="caption" role="heading"><span class="caption-text">Documentation</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../quickstart.html">Quickstart</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../workspaces.html">Setting up workspaces</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../running.html">Running workflows</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../restarting_jobs.html">Restarting and resuming jobs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../runtime_helpers.html">Writing runners</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../sdks/index.html">Runner SDKs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../workflow_packages.html">Workflow packages and URIs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../vasp_runners.html">VASP workflows</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../code_support.html">Supporting a simulation code</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../collecting.html">Collecting results</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../provenance.html">Provenance, declarations, and stable ids</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../workflow_compat.html">Compatibility with other workflow systems</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../campaigns.html">Campaigns</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../workflow_cli.html">The command line</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../workflow_filesystem_api.html">The filesystem protocol</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../httk_v1_migration_guide.html">Migrating an <em>httk</em> v1 workflow to <em>httk₂</em></a></li>
+<li class="toctree-l1"><a class="reference internal" href="../reference/index.html">Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../notebooks/examples.html">Examples</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Details</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="taskmanager.html">Task-manager usage in detail</a></li>
+<li class="toctree-l1"><a class="reference internal" href="workflow_cli.html">Project and workflow command line in detail</a></li>
+<li class="toctree-l1"><a class="reference internal" href="launchers.html">Launchers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="launcher_authoring.html">Writing a manager launcher in detail</a></li>
+<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Writing a scheduling algorithm in detail</a></li>
+<li class="toctree-l1"><a class="reference internal" href="remotes.html">Remotes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="adapter_authoring.html">Writing a remote adapter in detail</a></li>
+<li class="toctree-l1"><a class="reference internal" href="workspace_daemon.html">Confined workspace daemon</a></li>
+<li class="toctree-l1"><a class="reference internal" href="howto_example.html">Example configuration of mount access to the NSC Sigma HPC system</a></li>
+<li class="toctree-l1"><a class="reference internal" href="sealing.html">Sealing jobs, workspaces, and projects</a></li>
+<li class="toctree-l1"><a class="reference internal" href="monitor.html">Workflow monitor</a></li>
+<li class="toctree-l1"><a class="reference internal" href="runtime_helpers.html">Native runner helpers in detail</a></li>
+<li class="toctree-l1"><a class="reference internal" href="composing_workflows.html">Composing workflows</a></li>
+<li class="toctree-l1"><a class="reference internal" href="workflow_packages.html">Workflow packages in detail</a></li>
+<li class="toctree-l1"><a class="reference internal" href="workflow_uris.html">Workflows by URI</a></li>
+<li class="toctree-l1"><a class="reference internal" href="collecting.html">Collecting results</a></li>
+<li class="toctree-l1"><a class="reference internal" href="declarations.html">Workflow declarations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="provenance.html">Run provenance</a></li>
+<li class="toctree-l1"><a class="reference internal" href="stable_ids.html">Stable ids</a></li>
+<li class="toctree-l1"><a class="reference internal" href="workflow_compat.html">Compatibility with other workflow systems</a></li>
+<li class="toctree-l1"><a class="reference internal" href="v1_compatibility.html"><em>httk</em> v1 task compatibility</a></li>
+<li class="toctree-l1"><a class="reference internal" href="httk_v1_migration_guide.html">Migrating an <em>httk</em> v1 workflow to <em>httk₂</em> in detail</a></li>
+<li class="toctree-l1"><a class="reference internal" href="benchmarks.html">Scale benchmarks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="workflow_filesystem_api.html">Workflow filesystem API in detail</a></li>
+</ul>
+
+</div>
+</div>
+
+      </div>
+      
+    </div>
+  </aside>
+  <div class="main">
+    <div class="content">
+      <div class="article-container">
+        <a href="#" class="back-to-top muted-link">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+            <path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8v12z"></path>
+          </svg>
+          <span>Back to top</span>
+        </a>
+        <div class="content-icon-container">
+          <div class="view-this-page">
+  <a class="muted-link" href="../_sources/details/scheduling_algorithm_authoring.md.txt" title="View this page">
+    <svg><use href="#svg-eye"></use></svg>
+    <span class="visually-hidden">View this page</span>
+  </a>
+</div>
+<div class="theme-toggle-container theme-toggle-content">
+            <button class="theme-toggle" aria-label="Toggle Light / Dark / Auto color theme">
+              <svg class="theme-icon-when-auto-light"><use href="#svg-sun-with-moon"></use></svg>
+              <svg class="theme-icon-when-auto-dark"><use href="#svg-moon-with-sun"></use></svg>
+              <svg class="theme-icon-when-dark"><use href="#svg-moon"></use></svg>
+              <svg class="theme-icon-when-light"><use href="#svg-sun"></use></svg>
+            </button>
+          </div>
+          <label class="toc-overlay-icon toc-content-icon" for="__toc">
+            <span class="icon"><svg><use href="#svg-toc"></use></svg></span>
+          </label>
+        </div>
+        <article role="main" id="furo-main-content">
+          <section class="tex2jax_ignore mathjax_ignore" id="writing-a-scheduling-algorithm-in-detail">
+<h1>Writing a scheduling algorithm in detail<a class="headerlink" href="#writing-a-scheduling-algorithm-in-detail" title="Link to this heading">¶</a></h1>
+<p>A manager’s scheduling algorithm decides which ready jobs start, and when (see
+<a class="reference internal" href="taskmanager.html#scheduling-algorithms"><span class="std std-ref">scheduling algorithms</span></a> for choosing
+one). <em>httk-workflow</em> ships <code class="docutils literal notranslate"><span class="pre">greedy</span></code> and <code class="docutils literal notranslate"><span class="pre">aging</span></code>; any installed distribution
+can add more. This guide covers writing one and packaging it. The API is
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#module-httk.workflow.scheduling" title="httk.workflow.scheduling"><code class="xref py py-mod docutils literal notranslate"><span class="pre">httk.workflow.scheduling</span></code></a>; <a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling_algorithms/index.html#httk.workflow.scheduling_algorithms.AgingScheduling" title="httk.workflow.scheduling_algorithms.AgingScheduling"><code class="xref py py-class docutils literal notranslate"><span class="pre">AgingScheduling</span></code></a>
+is written against the same public API and doubles as a larger example.</p>
+<section id="the-model">
+<h2>The model<a class="headerlink" href="#the-model" title="Link to this heading">¶</a></h2>
+<p>The algorithm <em>decides</em> and the manager <em>does</em>. A manager constructs one
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingAlgorithm" title="httk.workflow.scheduling.SchedulingAlgorithm"><code class="xref py py-class docutils literal notranslate"><span class="pre">SchedulingAlgorithm</span></code></a> for its lifetime
+and calls it through a <a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface" title="httk.workflow.scheduling.SchedulingInterface"><code class="xref py py-class docutils literal notranslate"><span class="pre">SchedulingInterface</span></code></a>,
+which answers queries and performs actions. Every action re-checks the
+manager’s invariants itself (worker slots, resources, drain point, job
+ownership), so an algorithm cannot overcommit the manager or touch a job it
+does not own; it can only choose among what is legal.</p>
+<p>The callbacks, all on the manager thread:</p>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Callback</p></th>
+<th class="head"><p>When</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingAlgorithm.attach" title="httk.workflow.scheduling.SchedulingAlgorithm.attach"><code class="xref py py-meth docutils literal notranslate"><span class="pre">attach()</span></code></a></p></td>
+<td><p>once, after the manager registered as an owner; raising refuses the manager’s start</p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingAlgorithm.schedule" title="httk.workflow.scheduling.SchedulingAlgorithm.schedule"><code class="xref py py-meth docutils literal notranslate"><span class="pre">schedule()</span></code></a></p></td>
+<td><p>once per tick while the manager is not draining, after it supervised its running attempts: one <em>pass</em></p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingAlgorithm.attempt_starting" title="httk.workflow.scheduling.SchedulingAlgorithm.attempt_starting"><code class="xref py py-meth docutils literal notranslate"><span class="pre">attempt_starting()</span></code></a></p></td>
+<td><p>for every attempt the manager launches, before its runner runs; raising vetoes the launch</p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingAlgorithm.attempt_ended" title="httk.workflow.scheduling.SchedulingAlgorithm.attempt_ended"><code class="xref py py-meth docutils literal notranslate"><span class="pre">attempt_ended()</span></code></a></p></td>
+<td><p>once for every attempt <code class="docutils literal notranslate"><span class="pre">attempt_starting</span></code> saw, after its result is committed; when the manager closes with it still running, or the commit fails, <code class="docutils literal notranslate"><span class="pre">ending.classification</span></code> is <code class="docutils literal notranslate"><span class="pre">None</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingAlgorithm.detach" title="httk.workflow.scheduling.SchedulingAlgorithm.detach"><code class="xref py py-meth docutils literal notranslate"><span class="pre">detach()</span></code></a></p></td>
+<td><p>when the manager closes (not after a fail-stop)</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>Callbacks run synchronously and delay supervision while they run: keep them
+quick, and give system commands timeouts. Mutating actions
+(<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.start" title="httk.workflow.scheduling.SchedulingInterface.start"><code class="xref py py-meth docutils literal notranslate"><span class="pre">start()</span></code></a>,
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.stop" title="httk.workflow.scheduling.SchedulingInterface.stop"><code class="xref py py-meth docutils literal notranslate"><span class="pre">stop()</span></code></a>,
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.set_priority" title="httk.workflow.scheduling.SchedulingInterface.set_priority"><code class="xref py py-meth docutils literal notranslate"><span class="pre">set_priority()</span></code></a>,
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.suspend" title="httk.workflow.scheduling.SchedulingInterface.suspend"><code class="xref py py-meth docutils literal notranslate"><span class="pre">suspend()</span></code></a>,
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.resume" title="httk.workflow.scheduling.SchedulingInterface.resume"><code class="xref py py-meth docutils literal notranslate"><span class="pre">resume()</span></code></a>,
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.hold" title="httk.workflow.scheduling.SchedulingInterface.hold"><code class="xref py py-meth docutils literal notranslate"><span class="pre">hold()</span></code></a>,
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.set_gpu_mode" title="httk.workflow.scheduling.SchedulingInterface.set_gpu_mode"><code class="xref py py-meth docutils literal notranslate"><span class="pre">set_gpu_mode()</span></code></a>) are legal only
+inside <code class="docutils literal notranslate"><span class="pre">schedule</span></code> and never inside an attempt hook, even one that runs during
+a pass; listing the window
+(<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.ready_jobs" title="httk.workflow.scheduling.SchedulingInterface.ready_jobs"><code class="xref py py-meth docutils literal notranslate"><span class="pre">ready_jobs()</span></code></a>,
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.blocked_jobs" title="httk.workflow.scheduling.SchedulingInterface.blocked_jobs"><code class="xref py py-meth docutils literal notranslate"><span class="pre">blocked_jobs()</span></code></a>) is legal
+only during a pass. Elsewhere they raise
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingError" title="httk.workflow.scheduling.SchedulingError"><code class="xref py py-class docutils literal notranslate"><span class="pre">SchedulingError</span></code></a>.
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.refresh" title="httk.workflow.scheduling.SchedulingInterface.refresh"><code class="xref py py-meth docutils literal notranslate"><span class="pre">refresh()</span></code></a>,
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.pids" title="httk.workflow.scheduling.SchedulingInterface.pids"><code class="xref py py-meth docutils literal notranslate"><span class="pre">pids()</span></code></a> and
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.rebind" title="httk.workflow.scheduling.SchedulingInterface.rebind"><code class="xref py py-meth docutils literal notranslate"><span class="pre">rebind()</span></code></a> are legal in a
+pass and in the hooks, and the other queries at any time on the manager
+thread.</p>
+<p>The queries:</p>
+<ul class="simple">
+<li><p><a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.manager" title="httk.workflow.scheduling.SchedulingInterface.manager"><code class="xref py py-attr docutils literal notranslate"><span class="pre">manager</span></code></a>: a
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ManagerView" title="httk.workflow.scheduling.ManagerView"><code class="xref py py-class docutils literal notranslate"><span class="pre">ManagerView</span></code></a> with the manager’s id, host,
+pools, capabilities, worker slots, capacity, allocation end and drain point,
+the CPUs it may run on (<code class="docutils literal notranslate"><span class="pre">permitted_cpus</span></code>), whether it has a node inventory and
+confines attempts, and its cancel grace.</p></li>
+<li><p><a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.free" title="httk.workflow.scheduling.SchedulingInterface.free"><code class="xref py py-meth docutils literal notranslate"><span class="pre">free()</span></code></a>,
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.workers_free" title="httk.workflow.scheduling.SchedulingInterface.workers_free"><code class="xref py py-meth docutils literal notranslate"><span class="pre">workers_free()</span></code></a>,
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.has_room" title="httk.workflow.scheduling.SchedulingInterface.has_room"><code class="xref py py-meth docutils literal notranslate"><span class="pre">has_room()</span></code></a> (a start
+could succeed now: a free worker slot, <code class="docutils literal notranslate"><span class="pre">procs</span></code> and <code class="docutils literal notranslate"><span class="pre">mem</span></code> not exhausted, not
+draining, confinement available),
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.suspended_count" title="httk.workflow.scheduling.SchedulingInterface.suspended_count"><code class="xref py py-meth docutils literal notranslate"><span class="pre">suspended_count()</span></code></a> and
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.nodes" title="httk.workflow.scheduling.SchedulingInterface.nodes"><code class="xref py py-meth docutils literal notranslate"><span class="pre">nodes()</span></code></a> (one
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeView" title="httk.workflow.scheduling.NodeView"><code class="xref py py-class docutils literal notranslate"><span class="pre">NodeView</span></code></a> per inventory node, with free
+processor slots, GPU ids and CPU slots, its GPUs as described in
+<a class="reference internal" href="#gpu-sharing">GPU sharing</a>, and its NUMA domains as described in
+<a class="reference internal" href="#locality">Locality</a>; empty without an inventory).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ready_jobs()</span></code>: the eligible jobs of the manager’s current discovery window
+(at most <code class="docutils literal notranslate"><span class="pre">discovery_budget</span></code> jobs, resumed from a cursor next pass), as
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ReadyJob" title="httk.workflow.scheduling.ReadyJob"><code class="xref py py-class docutils literal notranslate"><span class="pre">ReadyJob</span></code></a> views in <code class="docutils literal notranslate"><span class="pre">(priority,</span> <span class="pre">order_key)</span></code> order. Listing advances the cursor; the window is listed at most
+once per pass and later calls return the same views. A <code class="docutils literal notranslate"><span class="pre">ReadyJob</span></code> carries the
+job’s effective requirement, <code class="docutils literal notranslate"><span class="pre">maxtime</span></code>/<code class="docutils literal notranslate"><span class="pre">mintime</span></code>/<code class="docutils literal notranslate"><span class="pre">warntime</span></code>, workflow, step,
+<code class="docutils literal notranslate"><span class="pre">job.json</span></code>, <code class="docutils literal notranslate"><span class="pre">state.json</span></code> and <code class="docutils literal notranslate"><span class="pre">waiting_since</span></code>, the manager’s estimate of when
+the job started waiting. <code class="docutils literal notranslate"><span class="pre">blocked_jobs()</span></code> lists the window’s jobs this manager
+may not run, each with its blocker <code class="docutils literal notranslate"><span class="pre">(kind,</span> <span class="pre">name)</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">refresh(job)</span></code>: re-read one job by id without claiming it, returning its
+current view, its blocker, or <code class="docutils literal notranslate"><span class="pre">None</span></code> once it is no longer ready. This is how
+an algorithm checks a job it remembers from an earlier window.</p></li>
+<li><p><a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.fits" title="httk.workflow.scheduling.SchedulingInterface.fits"><code class="xref py py-meth docutils literal notranslate"><span class="pre">fits()</span></code></a>,
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.admissible" title="httk.workflow.scheduling.SchedulingInterface.admissible"><code class="xref py py-meth docutils literal notranslate"><span class="pre">admissible()</span></code></a> (<code class="docutils literal notranslate"><span class="pre">has_room()</span></code>
+and it fits) and
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.default_binding" title="httk.workflow.scheduling.SchedulingInterface.default_binding"><code class="xref py py-meth docutils literal notranslate"><span class="pre">default_binding()</span></code></a>
+(what the built-in placement would reserve now). <code class="docutils literal notranslate"><span class="pre">fits</span></code> and
+<code class="docutils literal notranslate"><span class="pre">default_binding</span></code> take <code class="docutils literal notranslate"><span class="pre">released=</span></code>, a what-if: the answer as if those running
+attempts had ended, so a preempting algorithm need not reimplement placement.</p></li>
+<li><p><a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.running" title="httk.workflow.scheduling.SchedulingInterface.running"><code class="xref py py-meth docutils literal notranslate"><span class="pre">running()</span></code></a>: one
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LiveAttempt" title="httk.workflow.scheduling.LiveAttempt"><code class="xref py py-class docutils literal notranslate"><span class="pre">LiveAttempt</span></code></a> per attempt, with its
+reservation, binding, start time, deadline, launcher pid, rendered launch
+prefix (<code class="docutils literal notranslate"><span class="pre">launch</span></code>), <code class="docutils literal notranslate"><span class="pre">suspended</span></code>, <code class="docutils literal notranslate"><span class="pre">stopping</span></code> (<code class="docutils literal notranslate"><span class="pre">cancel</span></code>, <code class="docutils literal notranslate"><span class="pre">timeout</span></code>, <code class="docutils literal notranslate"><span class="pre">drain</span></code>,
+<code class="docutils literal notranslate"><span class="pre">scheduling</span></code>, <code class="docutils literal notranslate"><span class="pre">exiting</span></code> once its runner exited, or <code class="docutils literal notranslate"><span class="pre">None</span></code>), <code class="docutils literal notranslate"><span class="pre">phase</span></code>
+(<code class="docutils literal notranslate"><span class="pre">starting</span></code> during <code class="docutils literal notranslate"><span class="pre">attempt_starting</span></code>, then <code class="docutils literal notranslate"><span class="pre">running</span></code>) and
+<code class="docutils literal notranslate"><span class="pre">requeues_if_stopped</span></code>.</p></li>
+<li><p><a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.now" title="httk.workflow.scheduling.SchedulingInterface.now"><code class="xref py py-meth docutils literal notranslate"><span class="pre">now()</span></code></a>,
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.monotonic" title="httk.workflow.scheduling.SchedulingInterface.monotonic"><code class="xref py py-meth docutils literal notranslate"><span class="pre">monotonic()</span></code></a> (read
+time through these, so tests can replace them) and <code class="docutils literal notranslate"><span class="pre">interface.logger</span></code>, a
+child of <code class="docutils literal notranslate"><span class="pre">httk.workflow</span></code> whose records reach the manager log.</p></li>
+</ul>
+<p>Views are immutable snapshots of the pass that produced them, compared by
+identity: key what you remember across passes by <code class="docutils literal notranslate"><span class="pre">job_id</span></code> or <code class="docutils literal notranslate"><span class="pre">attempt_id</span></code>, not
+by view. Pass only views the interface returned; every action re-validates the
+view it is given, so a view from an earlier pass is accepted but may be found
+stale. <code class="docutils literal notranslate"><span class="pre">order_key</span></code> is stable within one pass only.</p>
+<p><a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.request_wakeup" title="httk.workflow.scheduling.SchedulingInterface.request_wakeup"><code class="xref py py-meth docutils literal notranslate"><span class="pre">request_wakeup()</span></code></a> asks
+for the next pass no later than the given number of seconds (at least 0.1 s).
+The shortest request wins, it applies to the next sleep only (renew it every
+pass), and it never lengthens the manager’s poll interval.</p>
+</section>
+<section id="a-complete-example">
+<h2>A complete example<a class="headerlink" href="#a-complete-example" title="Link to this heading">¶</a></h2>
+<p>This algorithm starts the jobs of the window that need the fewest processor
+slots first, with an option naming the resource to sort by:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># src/site_scheduling/smallest_first.py</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Mapping</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">ClassVar</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">httk.workflow.scheduling</span><span class="w"> </span><span class="kn">import</span> <span class="n">SchedulingAlgorithm</span><span class="p">,</span> <span class="n">SchedulingInterface</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">SmallestFirstScheduling</span><span class="p">(</span><span class="n">SchedulingAlgorithm</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Start the fitting jobs of the window that need the least of one resource first.</span>
+
+<span class="sd">    :param options: ``resource``, the resource to sort by (default ``procs``).</span>
+<span class="sd">    """</span>
+
+    <span class="n">name</span><span class="p">:</span> <span class="n">ClassVar</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"smallest_first"</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">options</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="n">options</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">resource</span> <span class="o">=</span> <span class="n">options</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"resource"</span><span class="p">,</span> <span class="s2">"procs"</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">schedule</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">interface</span><span class="p">:</span> <span class="n">SchedulingInterface</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Start the fitting jobs, smallest first.</span>
+
+<span class="sd">        :param interface: The manager's interface.</span>
+<span class="sd">        """</span>
+
+        <span class="c1"># A full manager lists nothing: listing reads the job directories.</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">interface</span><span class="o">.</span><span class="n">workers_free</span><span class="p">()</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">interface</span><span class="o">.</span><span class="n">has_room</span><span class="p">():</span>
+            <span class="k">return</span>
+        <span class="n">jobs</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(</span>
+            <span class="n">interface</span><span class="o">.</span><span class="n">ready_jobs</span><span class="p">(),</span>
+            <span class="n">key</span><span class="o">=</span><span class="k">lambda</span> <span class="n">job</span><span class="p">:</span> <span class="p">(</span><span class="n">job</span><span class="o">.</span><span class="n">requirement</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">resource</span><span class="p">,</span> <span class="mi">0</span><span class="p">),</span> <span class="n">job</span><span class="o">.</span><span class="n">priority</span><span class="p">,</span> <span class="n">job</span><span class="o">.</span><span class="n">order_key</span><span class="p">),</span>
+        <span class="p">)</span>
+        <span class="k">for</span> <span class="n">job</span> <span class="ow">in</span> <span class="n">jobs</span><span class="p">:</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">interface</span><span class="o">.</span><span class="n">has_room</span><span class="p">():</span>
+                <span class="k">break</span>
+            <span class="k">if</span> <span class="n">interface</span><span class="o">.</span><span class="n">fits</span><span class="p">(</span><span class="n">job</span><span class="p">):</span>
+                <span class="n">interface</span><span class="o">.</span><span class="n">start</span><span class="p">(</span><span class="n">job</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>The class attribute <code class="docutils literal notranslate"><span class="pre">name</span></code> is the algorithm’s identity: it must match
+<code class="docutils literal notranslate"><span class="pre">[a-z][a-z0-9_]*</span></code> and equal the name it is registered under, and <code class="docutils literal notranslate"><span class="pre">__init__</span></code>
+must call <code class="docutils literal notranslate"><span class="pre">super().__init__(options)</span></code>. The manager calls the registered factory
+(a class or any callable) with a read-only mapping of the configured options,
+all strings; raise <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> for a malformed option, which refuses the
+manager’s start with your message. <code class="docutils literal notranslate"><span class="pre">schedule</span></code> is the only method an algorithm
+must implement.</p>
+<p>The registration package records the name, the factory as a
+<code class="docutils literal notranslate"><span class="pre">&quot;module:attribute&quot;</span></code> string and the declared options:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># src/httk/registry/scheduling/site_scheduling/__init__.py</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">httk.core.register</span><span class="w"> </span><span class="kn">import</span> <span class="n">register_scheduling_algorithm</span>
+
+<span class="n">register_scheduling_algorithm</span><span class="p">(</span>
+    <span class="s2">"smallest_first"</span><span class="p">,</span> <span class="n">factory</span><span class="o">=</span><span class="s2">"site_scheduling.smallest_first:SmallestFirstScheduling"</span><span class="p">,</span> <span class="n">options</span><span class="o">=</span><span class="p">(</span><span class="s2">"resource"</span><span class="p">,)</span>
+<span class="p">)</span>
+</pre></div>
+</div>
+<p>The distribution ships both:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>site-scheduling/
+├── pyproject.toml
+└── src/
+    ├── site_scheduling/
+    │   ├── __init__.py
+    │   └── smallest_first.py
+    └── httk/                     no __init__.py
+        └── registry/             no __init__.py
+            └── scheduling/       no __init__.py
+                └── site_scheduling/
+                    └── __init__.py
+</pre></div>
+</div>
+<div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[build-system]</span>
+<span class="n">requires</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"setuptools&gt;=77"</span><span class="p">]</span>
+<span class="n">build-backend</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"setuptools.build_meta"</span>
+
+<span class="k">[project]</span>
+<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"site-scheduling"</span>
+<span class="n">version</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"0.1.0"</span>
+<span class="n">requires-python</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"&gt;=3.12"</span>
+<span class="n">dependencies</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"httk-workflow"</span><span class="p">]</span>
+
+<span class="k">[tool.setuptools.packages.find]</span>
+<span class="n">where</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"src"</span><span class="p">]</span>
+<span class="n">namespaces</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">httk</span></code>, <code class="docutils literal notranslate"><span class="pre">httk.registry</span></code> and <code class="docutils literal notranslate"><span class="pre">httk.registry.scheduling</span></code> are PEP 420 namespace
+packages shared by every distribution, so they never get an <code class="docutils literal notranslate"><span class="pre">__init__.py</span></code>. At
+<code class="docutils literal notranslate"><span class="pre">import</span> <span class="pre">httk.core</span></code>, which every <code class="docutils literal notranslate"><span class="pre">httk</span></code> command runs, discovery imports every
+package directly below <code class="docutils literal notranslate"><span class="pre">httk.registry.scheduling</span></code> (a package directory with an
+<code class="docutils literal notranslate"><span class="pre">__init__.py</span></code>; a plain module there is ignored), so a registration error fails
+every command at once. The registration package must therefore stay cheap and
+lazy: import only <code class="docutils literal notranslate"><span class="pre">register_scheduling_algorithm</span></code>, never the algorithm module,
+which is imported only when a manager selects the algorithm. Name the
+registration package after your distribution so it cannot collide with
+another’s. Registering a name again with identical values is a no-op; with
+different values it is an error.</p>
+<p>After <code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span></code>, select it like a built-in:</p>
+<div class="highlight-console notranslate"><div class="highlight"><pre><span></span><span class="go">httk workspace set -w WORKSPACE manager.scheduling=smallest_first</span>
+<span class="go">httk workspace set -w WORKSPACE manager.scheduling.smallest_first.resource=mem</span>
+<span class="go">httk run --workspace WORKSPACE --scheduling smallest_first --scheduling-option resource=gpus</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">httk</span> <span class="pre">workspace</span> <span class="pre">show</span></code> marks <code class="docutils literal notranslate"><span class="pre">manager.scheduling.smallest_first.resource</span></code> as
+recognized by the algorithm, and an option it does not declare as
+<em>unrecognized</em>: a manager refuses to start with it. For tests, pass an
+instance directly: <code class="docutils literal notranslate"><span class="pre">TaskManager(workspace,</span> <span class="pre">scheduling=SmallestFirstScheduling({}))</span></code>
+(see <a class="reference internal" href="../reference/autoapi/httk/workflow/index.html#httk.workflow.TaskManager" title="httk.workflow.TaskManager"><code class="xref py py-class docutils literal notranslate"><span class="pre">TaskManager</span></code></a>); one instance serves one manager.</p>
+</section>
+<section id="actions">
+<h2>Actions<a class="headerlink" href="#actions" title="Link to this heading">¶</a></h2>
+<p>Every action returns a result whose <code class="docutils literal notranslate"><span class="pre">status</span></code> says how it ended, with an
+optional <code class="docutils literal notranslate"><span class="pre">detail</span></code> text; none raises for an ordinary refusal. Plugin mistakes
+(a binding or options that cannot apply, a priority outside 0 to 999) raise
+<code class="docutils literal notranslate"><span class="pre">ValueError</span></code> before anything is touched.</p>
+<section id="starting">
+<h3>Starting<a class="headerlink" href="#starting" title="Link to this heading">¶</a></h3>
+<p><a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.start" title="httk.workflow.scheduling.SchedulingInterface.start"><code class="xref py py-meth docutils literal notranslate"><span class="pre">start()</span></code></a> claims the job,
+reconciles it (applying pending operator requests), assesses it again and
+launches its next attempt. <a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.StartResult" title="httk.workflow.scheduling.StartResult"><code class="xref py py-class docutils literal notranslate"><span class="pre">StartResult</span></code></a>
+statuses:</p>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Status</p></th>
+<th class="head"><p>Meaning</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">started</span></code></p></td>
+<td><p>launched; <code class="docutils literal notranslate"><span class="pre">attempt</span></code> is its <code class="docutils literal notranslate"><span class="pre">LiveAttempt</span></code> (admission, not runner success)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">lost</span></code></p></td>
+<td><p>another owner claimed it first, or it is no longer ready</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">consumed</span></code></p></td>
+<td><p>claimed, but reconciliation left nothing to launch (a request applied, a recovery, a damaged job): it is no longer as observed</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">stale</span></code></p></td>
+<td><p>with an explicit binding or options only: the job’s requirement or <code class="docutils literal notranslate"><span class="pre">job.json</span></code> digest changed, or they no longer validate; released untouched</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ineligible</span></code></p></td>
+<td><p>a blocker appeared once owned; released</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">no_room</span></code></p></td>
+<td><p>no worker slot or resources, checked before the claim and again after reconciliation; released or never claimed</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">held</span></code></p></td>
+<td><p>confinement is unavailable, or a GPU share waits for its MPS daemon (<a class="reference internal" href="#gpu-sharing">GPU sharing</a>); released</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">budget_exhausted</span></code></p></td>
+<td><p>failed by the job’s retry budget</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">launch_failed</span></code></p></td>
+<td><p>the launch failed and was committed as such (which may retry the job)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">vetoed</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">attempt_starting</span></code> raised: back in <code class="docutils literal notranslate"><span class="pre">ready</span></code>, no attempt charged, and its next launch reuses the attempt id</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>An explicit <code class="docutils literal notranslate"><span class="pre">binding=</span></code> (a <a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ResourceBinding" title="httk.workflow.scheduling.ResourceBinding"><code class="xref py py-class docutils literal notranslate"><span class="pre">ResourceBinding</span></code></a>
+of <a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeBinding" title="httk.workflow.scheduling.NodeBinding"><code class="xref py py-class docutils literal notranslate"><span class="pre">NodeBinding</span></code></a> shares) needs a node
+inventory. It names shares as <code class="docutils literal notranslate"><span class="pre">default_binding</span></code> returns them, whose output it
+accepts unchanged, and is reserved by the processor-slot and GPU identities it
+names. A binding that does not match the job’s requirement or the nodes raises
+<code class="docutils literal notranslate"><span class="pre">ValueError</span></code> before the claim; one whose resources are taken now gives
+<code class="docutils literal notranslate"><span class="pre">no_room</span></code> without claiming.</p>
+</section>
+<section id="steering-a-launch">
+<h3>Steering a launch<a class="headerlink" href="#steering-a-launch" title="Link to this heading">¶</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">options=</span></code> takes <a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LaunchOptions" title="httk.workflow.scheduling.LaunchOptions"><code class="xref py py-class docutils literal notranslate"><span class="pre">LaunchOptions</span></code></a>,
+validated before the claim:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">cpus</span></code>: the CPU affinity of the launcher, set before its runner runs, for
+attempts whose binding has no CPU slot identities on this host; a subset of
+<code class="docutils literal notranslate"><span class="pre">manager.permitted_cpus</span></code>. Where the binding has them, choose CPUs through its
+<code class="docutils literal notranslate"><span class="pre">cpu_slots</span></code> instead (an explicit binding’s slots pin the attempt even without
+<code class="docutils literal notranslate"><span class="pre">manager.bind_cpus</span></code>); giving <code class="docutils literal notranslate"><span class="pre">cpus</span></code> there raises <code class="docutils literal notranslate"><span class="pre">ValueError</span></code>. One
+vocabulary per situation, never two.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">environment</span></code>: extra runner variables, winning over the manager’s own (such
+as <code class="docutils literal notranslate"><span class="pre">PATH</span></code>, or the <code class="docutils literal notranslate"><span class="pre">CUDA_VISIBLE_DEVICES</span></code> that hides GPUs from an attempt
+given none). Names must not start with <code class="docutils literal notranslate"><span class="pre">HTTK_</span></code>. For a confined attempt, a
+variable the confinement would drop or replace (<code class="docutils literal notranslate"><span class="pre">HOME</span></code>, <code class="docutils literal notranslate"><span class="pre">TMPDIR</span></code>, <code class="docutils literal notranslate"><span class="pre">SLURM_*</span></code>,
+<code class="docutils literal notranslate"><span class="pre">PMI_*</span></code>, …) raises <code class="docutils literal notranslate"><span class="pre">ValueError</span></code>; the variables do not reach the ranks of
+confined parallel launches.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">wrapper</span></code>: an argv the launcher execs after its gate opens and before the
+sandbox and the command (<code class="docutils literal notranslate"><span class="pre">launcher</span> <span class="pre">→</span> <span class="pre">wrapper</span> <span class="pre">→</span> <span class="pre">[bwrap</span> <span class="pre">…]</span> <span class="pre">→</span> <span class="pre">command</span></code>), in the
+same process and session with the same descriptors, outside the sandbox.
+It runs with the working directory <code class="docutils literal notranslate"><span class="pre">/</span></code> (the attempt’s working directory is
+entered after it), its program is resolved to an absolute path with the
+manager’s <code class="docutils literal notranslate"><span class="pre">PATH</span></code>, and it must exec its remaining arguments, for example
+<code class="docutils literal notranslate"><span class="pre">(&quot;numactl&quot;,</span> <span class="pre">&quot;--cpunodebind=0&quot;,</span> <span class="pre">&quot;--membind=0&quot;,</span> <span class="pre">&quot;--&quot;)</span></code>. A wrapper that cannot
+apply fails the attempt itself, which makes it the place for mandatory
+launch conditions.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">launch_arguments</span></code>: words added to the attempt’s rendered parallel-launch
+prefix, after any <code class="docutils literal notranslate"><span class="pre">manager.launch_arguments</span></code> words, at a <code class="docutils literal notranslate"><span class="pre">{launch_arguments}</span></code>
+word of <code class="docutils literal notranslate"><span class="pre">manager.launch_template</span></code> or else at its end (see <a class="reference internal" href="launchers.html"><span class="doc">Launchers</span></a>);
+for a confined attempt, to every launch
+the manager renders for it. No effect without a rendered prefix
+(<code class="docutils literal notranslate"><span class="pre">LiveAttempt.launch</span></code> is <code class="docutils literal notranslate"><span class="pre">None</span></code>).</p></li>
+</ul>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">httk.workflow.scheduling</span><span class="w"> </span><span class="kn">import</span> <span class="n">LaunchOptions</span>
+
+<span class="n">interface</span><span class="o">.</span><span class="n">start</span><span class="p">(</span><span class="n">job</span><span class="p">,</span> <span class="n">options</span><span class="o">=</span><span class="n">LaunchOptions</span><span class="p">(</span><span class="n">wrapper</span><span class="o">=</span><span class="p">(</span><span class="s2">"numactl"</span><span class="p">,</span> <span class="s2">"--cpunodebind=0"</span><span class="p">,</span> <span class="s2">"--membind=0"</span><span class="p">,</span> <span class="s2">"--"</span><span class="p">)))</span>
+</pre></div>
+</div>
+</section>
+<section id="stopping-and-reprioritizing">
+<h3>Stopping and reprioritizing<a class="headerlink" href="#stopping-and-reprioritizing" title="Link to this heading">¶</a></h3>
+<p><a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.stop" title="httk.workflow.scheduling.SchedulingInterface.stop"><code class="xref py py-meth docutils literal notranslate"><span class="pre">stop()</span></code></a> follows the
+<em>drain rule</em>: <code class="docutils literal notranslate"><span class="pre">SIGTERM</span></code> to the attempt (and every confined launch it made),
+<code class="docutils literal notranslate"><span class="pre">SIGKILL</span></code> after the manager’s cancel grace. Without a published outcome the
+attempt ends <code class="docutils literal notranslate"><span class="pre">owner_lost</span></code>, unclean, with the message
+<code class="docutils literal notranslate"><span class="pre">the</span> <span class="pre">scheduling</span> <span class="pre">algorithm</span> <span class="pre">NAME</span> <span class="pre">stopped</span> <span class="pre">the</span> <span class="pre">attempt:</span> <span class="pre">REASON</span></code>; it is retried only
+if the job’s <code class="docutils literal notranslate"><span class="pre">retry_policy.retry_on</span></code> lists <code class="docutils literal notranslate"><span class="pre">owner_lost</span></code>, and it is charged to
+the job’s budgets. An outcome the runner still publishes wins. Because the
+default <code class="docutils literal notranslate"><span class="pre">retry_on</span></code> is empty, a stop that would fail the job is refused
+(<code class="docutils literal notranslate"><span class="pre">would_fail</span></code>) unless you pass <code class="docutils literal notranslate"><span class="pre">allow_failure=True</span></code>;
+<code class="docutils literal notranslate"><span class="pre">LiveAttempt.requeues_if_stopped</span></code> tells in advance.
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.StopResult" title="httk.workflow.scheduling.StopResult"><code class="xref py py-class docutils literal notranslate"><span class="pre">StopResult</span></code></a> statuses are <code class="docutils literal notranslate"><span class="pre">stopping</span></code>,
+<code class="docutils literal notranslate"><span class="pre">already_stopping</span></code> (another stop is under way, named in <code class="docutils literal notranslate"><span class="pre">detail</span></code>), <code class="docutils literal notranslate"><span class="pre">ended</span></code> and
+<code class="docutils literal notranslate"><span class="pre">would_fail</span></code>. A stop cause, once set, is not replaced.</p>
+<p><a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.set_priority" title="httk.workflow.scheduling.SchedulingInterface.set_priority"><code class="xref py py-meth docutils literal notranslate"><span class="pre">set_priority()</span></code></a> claims a
+ready job, reconciles it and releases it under the new priority (0 to 999),
+running nothing and charging nothing; the job’s history records the change
+(<code class="docutils literal notranslate"><span class="pre">scheduling_priority</span></code>, naming the algorithm). It is durable and every manager
+sees it. <a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.PriorityResult" title="httk.workflow.scheduling.PriorityResult"><code class="xref py py-class docutils literal notranslate"><span class="pre">PriorityResult</span></code></a> statuses:
+<code class="docutils literal notranslate"><span class="pre">changed</span></code> (with the job’s new view while it is still eligible here), <code class="docutils literal notranslate"><span class="pre">lost</span></code>,
+<code class="docutils literal notranslate"><span class="pre">consumed</span></code> and <code class="docutils literal notranslate"><span class="pre">unchanged</span></code>. An algorithm that only reorders, like <code class="docutils literal notranslate"><span class="pre">aging</span></code>, need
+not change priorities durably.</p>
+</section>
+<section id="holding">
+<h3>Holding<a class="headerlink" href="#holding" title="Link to this heading">¶</a></h3>
+<p><a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.hold" title="httk.workflow.scheduling.SchedulingInterface.hold"><code class="xref py py-meth docutils literal notranslate"><span class="pre">hold()</span></code></a> declares that
+this pass deliberately withholds the eligible jobs it did not start. It expires
+with the pass, so renew it every pass. While a hold is declared and nothing
+runs, the idle census reports those jobs as <em>held by the scheduling algorithm</em>
+with your reason, and <code class="docutils literal notranslate"><span class="pre">httk</span> <span class="pre">run</span></code> ends idle instead of waiting for its idle
+timeout. An algorithm that withholds work while nothing runs without declaring
+a hold keeps a run-until-idle manager waiting until its timeout.</p>
+</section>
+<section id="suspending-and-resuming">
+<h3>Suspending and resuming<a class="headerlink" href="#suspending-and-resuming" title="Link to this heading">¶</a></h3>
+<p><a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.suspend" title="httk.workflow.scheduling.SchedulingInterface.suspend"><code class="xref py py-meth docutils literal notranslate"><span class="pre">suspend()</span></code></a> sends
+<code class="docutils literal notranslate"><span class="pre">SIGSTOP</span></code> to every process of the attempt’s execution scope and returns <code class="docutils literal notranslate"><span class="pre">done</span></code>
+once all of them are stopped within 1 s (otherwise everything is continued
+again: <code class="docutils literal notranslate"><span class="pre">failed</span></code>). A suspended attempt gives back its worker slot and its
+processors (with an inventory, the CPU slots of its share; a whole node stays
+its own) and keeps its <code class="docutils literal notranslate"><span class="pre">mem</span></code>, <code class="docutils literal notranslate"><span class="pre">gpus</span></code> and other labels. At most
+<code class="docutils literal notranslate"><span class="pre">maximum_workers</span></code> attempts are suspended at once (<code class="docutils literal notranslate"><span class="pre">limit</span></code>). Its <code class="docutils literal notranslate"><span class="pre">maxtime</span></code> keeps
+counting wall-clock time.
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.resume" title="httk.workflow.scheduling.SchedulingInterface.resume"><code class="xref py py-meth docutils literal notranslate"><span class="pre">resume()</span></code></a> reserves the
+same slots again (or, with <code class="docutils literal notranslate"><span class="pre">binding=</span></code>, other free CPU slots on its node) and a
+worker slot, then sends <code class="docutils literal notranslate"><span class="pre">SIGCONT</span></code>; <code class="docutils literal notranslate"><span class="pre">no_room</span></code> when they are taken, <code class="docutils literal notranslate"><span class="pre">already</span></code>
+when it is not suspended. <a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.ControlResult" title="httk.workflow.scheduling.ControlResult"><code class="xref py py-class docutils literal notranslate"><span class="pre">ControlResult</span></code></a>
+statuses are <code class="docutils literal notranslate"><span class="pre">done</span></code>, <code class="docutils literal notranslate"><span class="pre">already</span></code>, <code class="docutils literal notranslate"><span class="pre">ended</span></code>, <code class="docutils literal notranslate"><span class="pre">no_room</span></code>, <code class="docutils literal notranslate"><span class="pre">limit</span></code>, <code class="docutils literal notranslate"><span class="pre">failed</span></code> and
+<code class="docutils literal notranslate"><span class="pre">unsupported</span></code>.</p>
+<p>The manager keeps suspensions safe without the algorithm’s help:</p>
+<ul class="simple">
+<li><p>Stopping a suspended attempt (a cancel, its <code class="docutils literal notranslate"><span class="pre">maxtime</span></code>, <code class="docutils literal notranslate"><span class="pre">stop</span></code>, a drain or the
+manager closing) resumes it first when its slots are still free, so it gets
+the normal <code class="docutils literal notranslate"><span class="pre">SIGTERM</span></code> grace; when they went to another attempt, its processes
+are killed with <code class="docutils literal notranslate"><span class="pre">SIGKILL</span></code> at once, without running a <code class="docutils literal notranslate"><span class="pre">SIGTERM</span></code> handler.</p></li>
+<li><p>A suspension record in the attempt’s launch directory below the manager’s
+owner record and a guard process continue the stopped processes if the
+manager dies; the job is then recovered like any job of a dead manager.</p></li>
+<li><p>An attempt continued from outside (for example by <code class="docutils literal notranslate"><span class="pre">scontrol</span> <span class="pre">resume</span></code>) is
+resumed when its slots can be reserved, and stopped again otherwise.</p></li>
+<li><p>After 3 consecutive failing passes the manager resumes every suspended
+attempt it can.</p></li>
+</ul>
+<p>The Python <a class="reference internal" href="../reference/autoapi/httk/workflow/supervision/index.html#httk.workflow.supervision.ProcessSupervisor" title="httk.workflow.supervision.ProcessSupervisor"><code class="xref py py-class docutils literal notranslate"><span class="pre">ProcessSupervisor</span></code></a> does not
+count stopped time against its inactivity timeouts; its total <code class="docutils literal notranslate"><span class="pre">timeout</span></code> and the
+timers of other SDKs and of the job’s own programs are not rebased.</p>
+</section>
+<section id="execution-scope-pids-and-rebind">
+<h3>Execution scope, <code class="docutils literal notranslate"><span class="pre">pids</span></code> and <code class="docutils literal notranslate"><span class="pre">rebind</span></code><a class="headerlink" href="#execution-scope-pids-and-rebind" title="Link to this heading">¶</a></h3>
+<p>The <em>execution scope</em> of an attempt is the launcher, its process group and
+session, every process whose parent chain reaches it, and every process whose
+initial environment carries the attempt’s control directory, among the
+processes of the manager’s user. <code class="docutils literal notranslate"><span class="pre">pids(attempt)</span></code> returns it.
+<code class="docutils literal notranslate"><span class="pre">rebind(attempt,</span> <span class="pre">cpus)</span></code> sets the affinity of every thread of every process in
+it; where the attempt’s share has CPU slot identities, <code class="docutils literal notranslate"><span class="pre">cpus</span></code> must be exactly
+a union of as many whole slots as it holds, each its own or free, and its
+reservation moves to them. <a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.RebindResult" title="httk.workflow.scheduling.RebindResult"><code class="xref py py-class docutils literal notranslate"><span class="pre">RebindResult</span></code></a>
+reports <code class="docutils literal notranslate"><span class="pre">status</span></code> (<code class="docutils literal notranslate"><span class="pre">applied</span></code>, <code class="docutils literal notranslate"><span class="pre">ended</span></code>, <code class="docutils literal notranslate"><span class="pre">unsupported</span></code>), <code class="docutils literal notranslate"><span class="pre">applied</span></code> (threads set),
+<code class="docutils literal notranslate"><span class="pre">failed</span></code> (<code class="docutils literal notranslate"><span class="pre">(tid,</span> <span class="pre">errno)</span></code> pairs) and <code class="docutils literal notranslate"><span class="pre">complete</span></code> (a final rescan found no unseen
+thread). The attempt’s <code class="docutils literal notranslate"><span class="pre">binding.json</span></code> and runner context keep their launch-time
+values.</p>
+<p><code class="docutils literal notranslate"><span class="pre">suspend</span></code>, <code class="docutils literal notranslate"><span class="pre">resume</span></code> and <code class="docutils literal notranslate"><span class="pre">rebind</span></code> are <code class="docutils literal notranslate"><span class="pre">unsupported</span></code> for an attempt still
+starting (steer it through <code class="docutils literal notranslate"><span class="pre">start</span></code> instead), one with a rendered
+parallel-launch prefix or confined launches, and one not solely on this host.</p>
+</section>
+</section>
+<section id="gpu-sharing">
+<h2>GPU sharing<a class="headerlink" href="#gpu-sharing" title="Link to this heading">¶</a></h2>
+<p>A manager with <code class="docutils literal notranslate"><span class="pre">manager.gpu_sharing=mps</span></code> places <code class="docutils literal notranslate"><span class="pre">gpu_share</span></code> jobs on the GPUs of
+its own node (see <a class="reference internal" href="taskmanager.html#sharing-gpus-nvidia-mps"><span class="std std-ref">Sharing GPUs</span></a> for
+the feature and its placement rules). An algorithm sees every GPU and can keep
+GPUs for one kind of use.</p>
+<section id="the-gpus-of-a-node">
+<h3>The GPUs of a node<a class="headerlink" href="#the-gpus-of-a-node" title="Link to this heading">¶</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">NodeView.shares_gpus</span></code> says whether the node places GPU shares, and
+<code class="docutils literal notranslate"><span class="pre">NodeView.gpu_devices</span></code> lists its GPUs in allocation order, held or not, as
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuView" title="httk.workflow.scheduling.GpuView"><code class="xref py py-class docutils literal notranslate"><span class="pre">GpuView</span></code></a>s (empty when the node does not
+know its GPU ids):</p>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Field</p></th>
+<th class="head"><p>Meaning</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">gpu_id</span></code></p></td>
+<td><p>the device id, as in <code class="docutils literal notranslate"><span class="pre">free_gpu_ids</span></code> and bindings</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">uuid</span></code></p></td>
+<td><p>the full UUID on the node that shares its GPUs, else <code class="docutils literal notranslate"><span class="pre">None</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">use</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">idle</span></code> (held by no placement), <code class="docutils literal notranslate"><span class="pre">whole</span></code> (held by a whole-GPU or whole-node placement) or <code class="docutils literal notranslate"><span class="pre">shared</span></code> (holding GPU shares)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">share_used</span></code></p></td>
+<td><p>the sum of the shares it holds, in percent (0 unless <code class="docutils literal notranslate"><span class="pre">shared</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">mode</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">whole</span></code> or <code class="docutils literal notranslate"><span class="pre">shared</span></code>, set by the algorithm (below)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">health</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ok</span></code>, <code class="docutils literal notranslate"><span class="pre">unavailable</span></code> (no shares until a retry) or <code class="docutils literal notranslate"><span class="pre">quarantined</span></code> (no placements until resolved)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">daemon</span></code></p></td>
+<td><p>the state of its MPS control daemon (<code class="docutils literal notranslate"><span class="pre">starting</span></code>, <code class="docutils literal notranslate"><span class="pre">running</span></code>, <code class="docutils literal notranslate"><span class="pre">stopping</span></code>), or <code class="docutils literal notranslate"><span class="pre">None</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">domain</span></code></p></td>
+<td><p>the NUMA domain it is attached to, on a node the manager <a class="reference internal" href="#locality">places by locality</a>, else <code class="docutils literal notranslate"><span class="pre">None</span></code></p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">free_gpu_ids</span></code> keeps its meaning, the GPUs held by no placement: a GPU leaves
+it with its first share and returns after its last. A free GPU can still refuse
+a whole-GPU placement, because it is kept <code class="docutils literal notranslate"><span class="pre">shared</span></code>, has an MPS daemon or is
+quarantined; its <code class="docutils literal notranslate"><span class="pre">GpuView</span></code> says which. On a node with <code class="docutils literal notranslate"><span class="pre">NodeView.step_exclusive</span></code>
+(in a scheduler allocation, where launch steps choose their own GPUs), a
+whole-GPU placement also waits for every MPS daemon on the node to end. Every
+<code class="docutils literal notranslate"><span class="pre">nodes()</span></code> call reads the current state.</p>
+</section>
+<section id="gpu-modes">
+<h3>GPU modes<a class="headerlink" href="#gpu-modes" title="Link to this heading">¶</a></h3>
+<p><a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.SchedulingInterface.set_gpu_mode" title="httk.workflow.scheduling.SchedulingInterface.set_gpu_mode"><code class="xref py py-meth docutils literal notranslate"><span class="pre">set_gpu_mode()</span></code></a> sets how
+one GPU may be placed: <code class="docutils literal notranslate"><span class="pre">whole</span></code> (no GPU shares), <code class="docutils literal notranslate"><span class="pre">shared</span></code> (only GPU shares, on
+a node that shares its GPUs) or <code class="docutils literal notranslate"><span class="pre">auto</span></code> (both, the default). It is a mutating
+action and returns a
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.GpuModeResult" title="httk.workflow.scheduling.GpuModeResult"><code class="xref py py-class docutils literal notranslate"><span class="pre">GpuModeResult</span></code></a> whose <code class="docutils literal notranslate"><span class="pre">status</span></code> is <code class="docutils literal notranslate"><span class="pre">changed</span></code>
+or <code class="docutils literal notranslate"><span class="pre">unchanged</span></code>; an unknown host or GPU id, an unknown mode, <code class="docutils literal notranslate"><span class="pre">shared</span></code> on a
+node that does not share its GPUs, or a manager without a node inventory raises
+<code class="docutils literal notranslate"><span class="pre">ValueError</span></code>. Modes cannot be set in <code class="docutils literal notranslate"><span class="pre">attach</span></code>: set them in every pass, where a
+call that changes nothing returns <code class="docutils literal notranslate"><span class="pre">unchanged</span></code> and costs nothing (only changes
+are logged). <code class="docutils literal notranslate"><span class="pre">greedy</span></code> and <code class="docutils literal notranslate"><span class="pre">aging</span></code> never set modes.</p>
+<p>A mode governs future placements only:</p>
+<ul class="simple">
+<li><p>Nothing running is moved or stopped: shares on a GPU set to <code class="docutils literal notranslate"><span class="pre">whole</span></code>, or a
+whole-GPU attempt on a GPU set to <code class="docutils literal notranslate"><span class="pre">shared</span></code>, run to their end. Once a <code class="docutils literal notranslate"><span class="pre">whole</span></code>
+GPU holds no share, its MPS daemon stops at the end of the tick, even while
+shares wait.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">fits</span></code>, <code class="docutils literal notranslate"><span class="pre">admissible</span></code> and <code class="docutils literal notranslate"><span class="pre">default_binding</span></code> answer with the new mode at once.
+Views taken before the change predate it; call <code class="docutils literal notranslate"><span class="pre">nodes()</span></code> again. <code class="docutils literal notranslate"><span class="pre">fits</span></code> and
+<code class="docutils literal notranslate"><span class="pre">default_binding</span></code> with <code class="docutils literal notranslate"><span class="pre">released=</span></code> keep modes and health and assume no MPS
+daemons, so under
+<code class="docutils literal notranslate"><span class="pre">auto</span></code> they are optimistic about a daemon’s idle stop: to free a GPU for a
+whole-GPU job by stopping its shares, set it <code class="docutils literal notranslate"><span class="pre">whole</span></code> in the same pass.</p></li>
+<li><p>Static eligibility ignores modes: a job that only modes keep from fitting
+stays in <code class="docutils literal notranslate"><span class="pre">ready_jobs()</span></code>, <code class="docutils literal notranslate"><span class="pre">refresh</span></code> returns it as ready, and the census counts
+it as claimable. GPU health is planned with the modes kept: a job whose only
+GPUs left by the modes are unhealthy is blocked (below).</p></li>
+<li><p>Set modes before <code class="docutils literal notranslate"><span class="pre">ready_jobs()</span></code> or <code class="docutils literal notranslate"><span class="pre">blocked_jobs()</span></code>: the window is assessed
+(GPU health included) with the modes at listing time.</p></li>
+<li><p>An algorithm that reserves capacity for a waiting job, as <code class="docutils literal notranslate"><span class="pre">aging</span></code> does, must
+not protect a job its own modes exclude: it stays eligible but never fits,
+and everything else waits behind it.</p></li>
+<li><p>Explain a wait the modes cause with a <a class="reference internal" href="#holding">hold</a>, but only while the
+node has no MPS daemon (<code class="docutils literal notranslate"><span class="pre">daemon</span></code> is <code class="docutils literal notranslate"><span class="pre">None</span></code> for every GPU) and every GPU’s
+<code class="docutils literal notranslate"><span class="pre">health</span></code> is <code class="docutils literal notranslate"><span class="pre">ok</span></code>. Otherwise a job may be waiting for a daemon to start or
+stop, or for GPU health, and a hold declared while nothing runs would let
+<code class="docutils literal notranslate"><span class="pre">httk</span> <span class="pre">run</span></code> end idle with runnable work. The cost is that an idle exit can
+wait for a daemon’s idle stop, up to about 60 seconds.</p></li>
+<li><p>A whole-node placement takes every GPU of an idle node whatever its modes.
+Among idle GPUs, a share prefers one whose daemon runs, then one kept
+<code class="docutils literal notranslate"><span class="pre">shared</span></code>.</p></li>
+</ul>
+<p>This algorithm keeps the first GPU of the sharing node for shares and the
+others for whole-GPU jobs, and otherwise schedules like <code class="docutils literal notranslate"><span class="pre">greedy</span></code>:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># src/site_scheduling/split_gpus.py</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">ClassVar</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">httk.workflow.scheduling</span><span class="w"> </span><span class="kn">import</span> <span class="n">SchedulingInterface</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">httk.workflow.scheduling_algorithms</span><span class="w"> </span><span class="kn">import</span> <span class="n">GreedyScheduling</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">SplitGpusScheduling</span><span class="p">(</span><span class="n">GreedyScheduling</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Keep the first GPU of the sharing node for GPU shares and the others whole, then schedule like greedy."""</span>
+
+    <span class="n">name</span><span class="p">:</span> <span class="n">ClassVar</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"split_gpus"</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">schedule</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">interface</span><span class="p">:</span> <span class="n">SchedulingInterface</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Pin the GPU modes, then start the fitting jobs.</span>
+
+<span class="sd">        :param interface: The manager's interface.</span>
+<span class="sd">        """</span>
+
+        <span class="c1"># Before the window is listed, which assesses it with the modes of that moment.</span>
+        <span class="n">sharing</span> <span class="o">=</span> <span class="p">[</span><span class="n">node</span> <span class="k">for</span> <span class="n">node</span> <span class="ow">in</span> <span class="n">interface</span><span class="o">.</span><span class="n">nodes</span><span class="p">()</span> <span class="k">if</span> <span class="n">node</span><span class="o">.</span><span class="n">shares_gpus</span><span class="p">]</span>
+        <span class="k">for</span> <span class="n">node</span> <span class="ow">in</span> <span class="n">sharing</span><span class="p">:</span>
+            <span class="k">for</span> <span class="n">index</span><span class="p">,</span> <span class="n">gpu</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">node</span><span class="o">.</span><span class="n">gpu_devices</span><span class="p">):</span>
+                <span class="n">interface</span><span class="o">.</span><span class="n">set_gpu_mode</span><span class="p">(</span><span class="n">node</span><span class="o">.</span><span class="n">host</span><span class="p">,</span> <span class="n">gpu</span><span class="o">.</span><span class="n">gpu_id</span><span class="p">,</span> <span class="s2">"shared"</span> <span class="k">if</span> <span class="n">index</span> <span class="o">==</span> <span class="mi">0</span> <span class="k">else</span> <span class="s2">"whole"</span><span class="p">)</span>
+        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">schedule</span><span class="p">(</span><span class="n">interface</span><span class="p">)</span>
+        <span class="c1"># Jobs the modes keep waiting stay ready: name the wait, but only when no daemon or GPU health explains it.</span>
+        <span class="n">gpus</span> <span class="o">=</span> <span class="p">[</span><span class="n">gpu</span> <span class="k">for</span> <span class="n">node</span> <span class="ow">in</span> <span class="n">interface</span><span class="o">.</span><span class="n">nodes</span><span class="p">()</span> <span class="k">if</span> <span class="n">node</span><span class="o">.</span><span class="n">shares_gpus</span> <span class="k">for</span> <span class="n">gpu</span> <span class="ow">in</span> <span class="n">node</span><span class="o">.</span><span class="n">gpu_devices</span><span class="p">]</span>
+        <span class="k">if</span> <span class="n">sharing</span> <span class="ow">and</span> <span class="nb">all</span><span class="p">(</span><span class="n">gpu</span><span class="o">.</span><span class="n">daemon</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">gpu</span><span class="o">.</span><span class="n">health</span> <span class="o">==</span> <span class="s2">"ok"</span> <span class="k">for</span> <span class="n">gpu</span> <span class="ow">in</span> <span class="n">gpus</span><span class="p">):</span>
+            <span class="n">interface</span><span class="o">.</span><span class="n">hold</span><span class="p">(</span><span class="s2">"the first GPU is kept for GPU shares"</span><span class="p">)</span>
+</pre></div>
+</div>
+</section>
+<section id="starting-gpu-shares">
+<h3>Starting GPU shares<a class="headerlink" href="#starting-gpu-shares" title="Link to this heading">¶</a></h3>
+<p>An explicit <code class="docutils literal notranslate"><span class="pre">binding=</span></code> for a <code class="docutils literal notranslate"><span class="pre">gpu_share</span></code> job is one
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.NodeBinding" title="httk.workflow.scheduling.NodeBinding"><code class="xref py py-class docutils literal notranslate"><span class="pre">NodeBinding</span></code></a> on the sharing node, not
+<code class="docutils literal notranslate"><span class="pre">whole</span></code>, with <code class="docutils literal notranslate"><span class="pre">gpus</span></code> 0, the job’s <code class="docutils literal notranslate"><span class="pre">gpu_share</span></code>, the one GPU in <code class="docutils literal notranslate"><span class="pre">gpu_ids</span></code>, and
+its <code class="docutils literal notranslate"><span class="pre">procs</span></code>, <code class="docutils literal notranslate"><span class="pre">mem</span></code> and CPU slots, as <code class="docutils literal notranslate"><span class="pre">default_binding</span></code> returns it; any other
+shape raises <code class="docutils literal notranslate"><span class="pre">ValueError</span></code>. A binding whose GPU refuses the placement now (its
+mode, health or daemon, or a full GPU) gives <code class="docutils literal notranslate"><span class="pre">no_room</span></code> with the reason in
+<code class="docutils literal notranslate"><span class="pre">detail</span></code>, as does a whole-GPU binding naming a GPU kept <code class="docutils literal notranslate"><span class="pre">shared</span></code> or one with an
+MPS daemon.</p>
+<p>When a share’s GPU has no MPS daemon yet, <code class="docutils literal notranslate"><span class="pre">start</span></code> starts one and returns <code class="docutils literal notranslate"><span class="pre">held</span></code>
+with the detail <code class="docutils literal notranslate"><span class="pre">starting</span> <span class="pre">MPS</span> <span class="pre">for</span> <span class="pre">GPU</span> <span class="pre">&lt;id&gt;</span></code> (or <code class="docutils literal notranslate"><span class="pre">GPU</span> <span class="pre">&lt;id&gt;:</span> <span class="pre">&lt;why&gt;</span></code> when the
+daemon cannot start). The job is released, nothing is charged, and it
+stays ready; it fits again once the daemon runs. Treat <code class="docutils literal notranslate"><span class="pre">held</span></code> as a transient
+refusal, as <code class="docutils literal notranslate"><span class="pre">aging</span></code> does for its protected job.</p>
+<p><code class="docutils literal notranslate"><span class="pre">blocked_jobs()</span></code> and <code class="docutils literal notranslate"><span class="pre">refresh</span></code> report the jobs the manager cannot serve with
+the blocker <code class="docutils literal notranslate"><span class="pre">(&quot;gpu_sharing&quot;,</span> <span class="pre">reason)</span></code>, with the reasons listed under
+<a class="reference internal" href="taskmanager.html#sharing-gpus-nvidia-mps"><span class="std std-ref">Sharing GPUs</span></a>: <code class="docutils literal notranslate"><span class="pre">off</span></code>, <code class="docutils literal notranslate"><span class="pre">no_inventory</span></code>,
+<code class="docutils literal notranslate"><span class="pre">confined</span></code>, <code class="docutils literal notranslate"><span class="pre">too_large</span></code> and <code class="docutils literal notranslate"><span class="pre">invalid</span></code> for shares, and <code class="docutils literal notranslate"><span class="pre">unavailable</span></code> and
+<code class="docutils literal notranslate"><span class="pre">quarantined</span></code> for any job needing GPUs that GPU health, with the current modes
+kept, keeps from fitting idle nodes.</p>
+</section>
+</section>
+<section id="locality">
+<h2>Locality<a class="headerlink" href="#locality" title="Link to this heading">¶</a></h2>
+<p>A manager that <a class="reference internal" href="taskmanager.html#placing-by-locality-numa"><span class="std std-ref">places by locality</span></a>
+(decided at its start: <code class="docutils literal notranslate"><span class="pre">manager.bind_cpus</span></code> on and two or more NUMA domains on
+its own node) describes that node’s domains in <code class="docutils literal notranslate"><span class="pre">NodeView.domains</span></code>, one
+<a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.DomainView" title="httk.workflow.scheduling.DomainView"><code class="xref py py-class docutils literal notranslate"><span class="pre">DomainView</span></code></a> per domain; on other nodes and
+without locality it is empty, and <code class="docutils literal notranslate"><span class="pre">GpuView.domain</span></code> is <code class="docutils literal notranslate"><span class="pre">None</span></code>.</p>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Field</p></th>
+<th class="head"><p>Meaning</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">index</span></code></p></td>
+<td><p>the NUMA node number</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">cpus</span></code></p></td>
+<td><p>all of its CPUs, as a cpulist; it may include CPUs outside <code class="docutils literal notranslate"><span class="pre">ManagerView.permitted_cpus</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">mem</span></code></p></td>
+<td><p>its physical memory in MiB, or <code class="docutils literal notranslate"><span class="pre">None</span></code> when unknown</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kernel_mem_free</span></code></p></td>
+<td><p>the kernel’s <code class="docutils literal notranslate"><span class="pre">MemFree</span></code> of the NUMA node when the view was built, in MiB, or <code class="docutils literal notranslate"><span class="pre">None</span></code> when unreadable</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">gpu_ids</span></code></p></td>
+<td><p>the node’s GPUs attached to it</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">cpu_slots</span></code></p></td>
+<td><p>the node’s processor slots within it, as cpulists</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">free_cpu_slots</span></code></p></td>
+<td><p>those of its slots that are free</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">kernel_mem_free</span></code> excludes reclaimable page cache and counts every process on
+the host, so it is not <code class="docutils literal notranslate"><span class="pre">NodeView.free_mem</span></code>, the manager’s own accounting.
+Slots and GPUs in no domain are unlocalized.</p>
+<p>The built-in choice already prefers locality: <code class="docutils literal notranslate"><span class="pre">start</span></code> without a binding, and
+<code class="docutils literal notranslate"><span class="pre">default_binding</span></code>, take CPU slots in the domains of the attempt’s GPUs and
+trade idle, interchangeable GPUs for ones near free slots, without changing
+what fits. An algorithm that never names slots or GPUs keeps the guarantee
+that locality never changes which jobs a pass admits.</p>
+<p>Strict policies stay with plugins: an explicit <code class="docutils literal notranslate"><span class="pre">NodeBinding</span></code> with
+<code class="docutils literal notranslate"><span class="pre">cpu_slots</span></code> and <code class="docutils literal notranslate"><span class="pre">gpu_ids</span></code> at start, <code class="docutils literal notranslate"><span class="pre">rebind()</span></code> and <code class="docutils literal notranslate"><span class="pre">resume(binding=)</span></code> for
+running and suspended attempts, and a <code class="docutils literal notranslate"><span class="pre">LaunchOptions.wrapper</span></code> such as
+<code class="docutils literal notranslate"><span class="pre">(&quot;numactl&quot;,</span> <span class="pre">&quot;--membind=N&quot;,</span> <span class="pre">&quot;--&quot;)</span></code> for memory. Explicit bindings and the other
+actions that name slot or GPU identities are outside the guarantee above;
+passing a <code class="docutils literal notranslate"><span class="pre">default_binding</span></code> result to <code class="docutils literal notranslate"><span class="pre">start(binding=)</span></code> names them, so it is
+an explicit binding.</p>
+</section>
+<section id="errors">
+<h2>Errors<a class="headerlink" href="#errors" title="Link to this heading">¶</a></h2>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>What raises</p></th>
+<th class="head"><p>What happens</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">attach</span></code>, or the factory</p></td>
+<td><p>the manager refuses to start</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">schedule</span></code></p></td>
+<td><p>logged as <code class="docutils literal notranslate"><span class="pre">scheduling_failed</span></code> (with a traceback the first time, then at most once a minute per exception type, with a count); what the pass did stands; the next tick tries again; consecutive failures show in the idle summary and timeout message, and after 3 the manager resumes suspended attempts</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">attempt_starting</span></code></p></td>
+<td><p>vetoes this launch without charging an attempt (<code class="docutils literal notranslate"><span class="pre">start</span></code> returns <code class="docutils literal notranslate"><span class="pre">vetoed</span></code>); <a class="reference internal" href="../reference/autoapi/httk/workflow/scheduling/index.html#httk.workflow.scheduling.LaunchVeto" title="httk.workflow.scheduling.LaunchVeto"><code class="xref py py-class docutils literal notranslate"><span class="pre">LaunchVeto</span></code></a> is logged at info level, anything else as an error</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">attempt_ended</span></code>, <code class="docutils literal notranslate"><span class="pre">detach</span></code></p></td>
+<td><p>logged and ignored: the attempt’s result is already committed</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>Only exceptions from your code are caught. An exception that escapes the
+manager’s own code inside an action is the manager’s: it is latched and raised
+again after the pass or hook, whatever your code caught, and stops the manager.
+So is the loss of the manager’s ownership: once an action observed it, every
+later action raises it again and the manager fail-stops. Exceptions outside
+<code class="docutils literal notranslate"><span class="pre">Exception</span></code> (such as <code class="docutils literal notranslate"><span class="pre">KeyboardInterrupt</span></code>) propagate.</p>
+</section>
+<section id="trust">
+<h2>Trust<a class="headerlink" href="#trust" title="Link to this heading">¶</a></h2>
+<p>Algorithm code is trusted at the same level as <em>httk-workflow</em> itself: it runs
+unconfined in the manager process, may run system commands, and there is no
+security boundary around it. Jobs are not trusted. A job directory is written
+by the job, so <code class="docutils literal notranslate"><span class="pre">ReadyJob.definition</span></code> and <code class="docutils literal notranslate"><span class="pre">state</span></code> are job-controlled data:
+never resolve a program, path or command from them or from a job’s directory
+in algorithm code. Algorithm options are application settings that attempts
+receive in their settings snapshot, so they must not carry secrets.</p>
+</section>
+<section id="limitations">
+<h2>Limitations<a class="headerlink" href="#limitations" title="Link to this heading">¶</a></h2>
+<ul class="simple">
+<li><p>The execution scope is best effort: a process of the job that starts a new
+session and scrubs its environment leaves it, and any process carrying the
+attempt’s control-directory variable counts as the attempt’s.</p></li>
+<li><p>Steering at start (the hooks, <code class="docutils literal notranslate"><span class="pre">wrapper</span></code>, <code class="docutils literal notranslate"><span class="pre">cpus</span></code>, <code class="docutils literal notranslate"><span class="pre">environment</span></code>) applies to
+the runner’s process tree. The ranks of a confined attempt’s parallel
+launches, started later by the manager, are steered only through
+<code class="docutils literal notranslate"><span class="pre">launch_arguments</span></code>; when the attempt is pinned (its slots or <code class="docutils literal notranslate"><span class="pre">cpus</span></code>), so are
+they, but they are not wrapped.</p></li>
+<li><p>Each manager schedules alone: reservations, GPU modes and waiting ages live
+in its memory, and nothing coordinates algorithms across managers or
+survives a manager restart.</p></li>
+</ul>
+</section>
+</section>
+
+        </article>
+      </div>
+      <footer>
+        
+        <div class="related-pages">
+          <a class="next-page" href="remotes.html">
+              <div class="page-info">
+                <div class="context">
+                  <span>Next</span>
+                </div>
+                <div class="title">Remotes</div>
+              </div>
+              <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
+            </a>
+          <a class="prev-page" href="launcher_authoring.html">
+              <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
+              <div class="page-info">
+                <div class="context">
+                  <span>Previous</span>
+                </div>
+                
+                <div class="title">Writing a manager launcher in detail</div>
+                
+              </div>
+            </a>
+        </div>
+        <div class="bottom-of-page">
+          <div class="left-details">
+            <div class="copyright">
+                Copyright &#169; 2026, The httk-workflow AUTHORS
+            </div>
+            Made with <a href="https://www.sphinx-doc.org/">Sphinx</a> and <a class="muted-link" href="https://pradyunsg.me">@pradyunsg</a>'s
+            
+            <a href="https://github.com/pradyunsg/furo">Furo</a>
+            
+          </div>
+          <div class="right-details">
+            
+          </div>
+        </div>
+        
+      </footer>
+    </div>
+    <aside class="toc-drawer">
+      
+      
+      <div class="toc-sticky toc-scroll">
+        <div class="toc-title-container">
+          <span class="toc-title">
+            On this page
+          </span>
+        </div>
+        <div class="toc-tree-container">
+          <div class="toc-tree">
+            <ul>
+<li><a class="reference internal" href="#">Writing a scheduling algorithm in detail</a><ul>
+<li><a class="reference internal" href="#the-model">The model</a></li>
+<li><a class="reference internal" href="#a-complete-example">A complete example</a></li>
+<li><a class="reference internal" href="#actions">Actions</a><ul>
+<li><a class="reference internal" href="#starting">Starting</a></li>
+<li><a class="reference internal" href="#steering-a-launch">Steering a launch</a></li>
+<li><a class="reference internal" href="#stopping-and-reprioritizing">Stopping and reprioritizing</a></li>
+<li><a class="reference internal" href="#holding">Holding</a></li>
+<li><a class="reference internal" href="#suspending-and-resuming">Suspending and resuming</a></li>
+<li><a class="reference internal" href="#execution-scope-pids-and-rebind">Execution scope, <code class="docutils literal notranslate"><span class="pre">pids</span></code> and <code class="docutils literal notranslate"><span class="pre">rebind</span></code></a></li>
+</ul>
+</li>
+<li><a class="reference internal" href="#gpu-sharing">GPU sharing</a><ul>
+<li><a class="reference internal" href="#the-gpus-of-a-node">The GPUs of a node</a></li>
+<li><a class="reference internal" href="#gpu-modes">GPU modes</a></li>
+<li><a class="reference internal" href="#starting-gpu-shares">Starting GPU shares</a></li>
+</ul>
+</li>
+<li><a class="reference internal" href="#locality">Locality</a></li>
+<li><a class="reference internal" href="#errors">Errors</a></li>
+<li><a class="reference internal" href="#trust">Trust</a></li>
+<li><a class="reference internal" href="#limitations">Limitations</a></li>
+</ul>
+</li>
+</ul>
+
+          </div>
+        </div>
+      </div>
+      
+      
+    </aside>
+  </div>
+</div><script src="../_static/documentation_options.js?v=952df46a"></script>
+    <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+    <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
+    <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
+    <script src="../_static/copybutton.js?v=fd10adb8"></script>
+    <script src="../_static/selector.js?v=d8e9b3ce"></script>
+    <script>window.HTTK_DOCS_VERSIONING = {"channel":"dev","version":"dev:develop","versionPathDepth":2};</script>
+    </body>
+</html>

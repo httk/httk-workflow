@@ -1,0 +1,65 @@
+httk.workflow.serving
+=====================
+
+.. py:module:: httk.workflow.serving
+
+.. autoapi-nested-parse::
+
+   The seam ``httk serve`` uses to serve a workspace's files and resolve ``--run`` selectors.
+
+   *httk-serve* imports this module lazily and only through these functions, so it
+   needs no private imports and no knowledge of identity formats. The module stays
+   light: it never imports the collection or storage stack, and the selector
+   machinery is imported only when :func:`job_run_sources` is called.
+
+
+
+Functions
+---------
+
+.. autoapisummary::
+
+   httk.workflow.serving.serving_workspace
+   httk.workflow.serving.workspace_data_name
+   httk.workflow.serving.job_run_sources
+
+
+Module Contents
+---------------
+
+.. py:function:: serving_workspace(workspace, cwd)
+
+   Return the workspace ``httk serve`` serves, never creating one.
+
+   An explicit *workspace* resolves as the command line's ``-w`` does: a
+   registered name wins, else a workspace root directory (relative to *cwd*,
+   no upward discovery). Without one, the workspace enclosing *cwd* is used,
+   else the project's or per-user default workspace if it already exists.
+
+   :param workspace: A registered workspace name or a workspace root directory, or None.
+   :param cwd: The directory relative paths and discovery start from.
+   :return: The workspace, or None when *workspace* is None and none is found.
+   :raises ValueError: If *workspace* names no workspace, or a remote-bound one.
+
+
+.. py:function:: workspace_data_name(workspace)
+
+   Return the ``NAME`` of *workspace* in stored file URLs ``data/NAME/...``.
+
+   :param workspace: The workspace.
+   :return: Its registered name, or its root directory's name when it is unregistered.
+
+
+.. py:function:: job_run_sources(workspace, selectors, *, cwd)
+
+   Return ``(job key, run source id)`` for each job *selectors* name, in resolution order.
+
+   The source id is the one ``httk collect`` stores the job's run under.
+
+   :param workspace: The workspace the selectors resolve in.
+   :param selectors: Job selectors, as the job commands accept them.
+   :param cwd: The directory relative path selectors resolve from.
+   :return: One pair per distinct job.
+   :raises ValueError: If a selector is unknown or ambiguous.
+
+
