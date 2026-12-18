@@ -203,9 +203,7 @@ quote-style = "preserve"
 pythonVersion = "3.12"
 include = ["src", "examples", "tests"]
 exclude = ["tests/integration", "**/node_modules", "**/__pycache__", "**/.*"]
-extraPaths = ["src", "../httk-core/src", "tests/module"]
-venvPath = "../.."
-venv = ".venv"
+extraPaths = ["src", "tests/module"]
 reportMissingImports = true
 
 [tool.mypy]
