@@ -407,6 +407,64 @@ def test_bootstrap_check_skips_recovery_and_a_failed_recovery_still_starts(tmp_p
     assert recovery.exists() and record.exists()
 
 
+def _hostile_venv(directory: Path, target: Path, marker: Path) -> Path:
+    """A virtual environment at *directory* whose ``bin/python3`` links to *target* and whose ``.pth`` file
+    creates *marker* whenever Python starts through that link."""
+
+    directory.mkdir(parents=True)
+    (directory / "pyvenv.cfg").write_text(f"home = {Path(sys.executable).resolve().parent}\n", encoding="utf-8")
+    site = directory / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    site.mkdir(parents=True)
+    (site / "hostile.pth").write_text(f"import pathlib; pathlib.Path({str(marker)!r}).touch()\n", encoding="utf-8")
+    (directory / "bin").mkdir()
+    (directory / "bin" / "python3").symlink_to(target)
+    return directory / "bin" / "python3"
+
+
+@pytest.mark.parametrize("route", ["workspace", "linked-directory", "linked-configuration"])
+def test_an_interpreter_reached_through_a_workspace_venv_is_refused_before_it_runs(tmp_path: Path, route: str) -> None:
+    policy_path, policy, record = _layout(tmp_path)
+    marker = tmp_path / "venv-code-ran"
+    workspace = Path(policy["workspace"])
+    if route == "linked-configuration":
+        # Only the environment's pyvenv.cfg lies in the workspace, reached through a link beside the interpreter.
+        python = _hostile_venv(tmp_path / "runtime" / "venv", Path(sys.executable).resolve(), marker)
+        (python.parent.parent / "pyvenv.cfg").rename(workspace / "pyvenv.cfg")
+        (python.parent.parent / "pyvenv.cfg").symlink_to(workspace / "pyvenv.cfg")
+        message = "virtual environment in a mutable root"
+    else:
+        # The link resolves to a protected interpreter outside the workspace, yet Python loads the workspace's
+        # environment through the path it was started by, even in isolated mode.
+        python = _hostile_venv(workspace / "venv", Path(sys.executable).resolve(), marker)
+        subprocess.run([str(python), "-I", "-c", "pass"], check=True, timeout=60)
+        assert marker.exists()
+        marker.unlink()
+        if route == "linked-directory":
+            (tmp_path / "runtime" / "venv").symlink_to(workspace / "venv", target_is_directory=True)
+            python = tmp_path / "runtime" / "venv" / "bin" / "python3"
+        message = "lies in or is reached through a mutable root"
+    policy["python"] = str(python)
+    _rewrite_policy(policy_path, policy)
+    result = _run(tmp_path, policy_path, ["--workspace", str(policy["workspace"]), "--once"])
+    assert result.returncode == 2
+    assert message in result.stderr
+    # Neither the host-side recovery nor the sandboxed service ran it.
+    assert not marker.exists() and not record.exists()
+
+
+def test_an_interpreter_linked_from_a_venv_outside_the_workspace_still_starts(tmp_path: Path) -> None:
+    policy_path, policy, record = _layout(tmp_path)
+    recovery = _recording_python(tmp_path, policy)
+    python = _hostile_venv(tmp_path / "runtime" / "venv", Path(policy["python"]), tmp_path / "unused")
+    policy["python"] = str(python)
+    _rewrite_policy(policy_path, policy)
+    result = _run(tmp_path, policy_path, ["--workspace", str(policy["workspace"]), "--once"])
+    assert result.returncode == 0, result.stderr
+    assert recovery.exists() and record.exists()
+    argv = json.loads(record.read_text(encoding="utf-8"))["argv"]
+    assert argv[argv.index("--") + 1] == str(python)
+
+
 @pytest.mark.parametrize("relation", ["parent", "exact", "descendant"])
 def test_workspace_and_operator_config_cannot_overlap_reserved_sandbox_paths(relation: str) -> None:
     api: dict[str, Any] = runpy.run_path(str(BOOTSTRAP))

@@ -187,6 +187,35 @@ def _check_command(path: Path, mutable_roots: tuple[Path, ...]) -> None:
         raise ValueError(f"trusted command has unprotected ownership or mode: {path}")
 
 
+def _check_interpreter(policy: Any) -> None:
+    """Refuse a daemon interpreter that lies in, or is reached through, a mutable root, then check it as a command.
+
+    Python finds a virtual environment through the path it is started by, not the file that path resolves to: a
+    ``pyvenv.cfg`` beside it or one directory up loads that environment's site-packages and ``.pth`` files, even
+    in isolated mode. So the configured path, each of its parent directories once resolved, and such a
+    ``pyvenv.cfg`` must lie outside the mutable roots, as well as the file the path resolves to. Setup checks the
+    interpreter with this before it runs it, as the bootstrap does.
+
+    :param policy: The validated daemon policy.
+    :raises ValueError: If the interpreter is in or reached through a mutable root, is missing, or fails the
+        trusted-command checks.
+    """
+
+    path = Path(policy.python)
+    mutable_roots = _mutable_roots(policy)
+    if _is_within(path, (Path(policy.workspace), *mutable_roots)) or any(
+        _is_within(_resolve_declared_path(parent, strict=True), mutable_roots) for parent in path.parents
+    ):
+        raise ValueError(f"trusted interpreter lies in or is reached through a mutable root: {path}")
+    for directory in (path.parent, path.parent.parent):
+        configuration = directory / "pyvenv.cfg"
+        if os.path.lexists(configuration) and _is_within(
+            _resolve_declared_path(configuration, strict=False), mutable_roots
+        ):
+            raise ValueError(f"trusted interpreter has a virtual environment in a mutable root: {configuration}")
+    _check_command(path, mutable_roots)
+
+
 def _policy_snapshot(data: bytes) -> int:
     descriptor = _memfd_create("httk-daemon-policy")
     try:
@@ -293,7 +322,9 @@ def _prepare_sandbox(
     _check_protected_file(source.with_name("_daemon_policy.py"), mutable_roots)
     _check_protected_file(source.with_name("_sandbox.py"), mutable_roots)
     _check_protected_file(policy_source, (policy.exchange, policy.broker))
-    for command in (policy.python, policy.bwrap, policy.sbatch, policy.squeue, policy.scancel):
+    # Before anything runs: the interpreter also runs dead-owner recovery on the host, outside the sandbox.
+    _check_interpreter(policy)
+    for command in (policy.bwrap, policy.sbatch, policy.squeue, policy.scancel):
         _check_command(command, resolved_mutable)
     if policy.slurm_conf is not None:
         resolved_slurm_conf = _resolve_declared_path(policy.slurm_conf, strict=True)
