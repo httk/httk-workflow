@@ -1,6 +1,5 @@
 """Bounded mounted-mailbox client for the confined workspace daemon."""
 
-import base64
 import errno
 import json
 import logging
@@ -16,11 +15,20 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Self, cast
 
-from httk.core.identity import identity_public_key
 from httk.core.userdirs import data_home
+
+# Names a released httk-core lacks are imported inside this guard, so an older httk-core is named with its remedy
+# rather than surfacing as a bare ImportError.
+try:
+    from httk.core.crypto import signature_algorithm_available
+    from httk.core.format_messages import missing_backend_message, require_document_version
+    from httk.core.identity import identity_key_paths, identity_private_key, identity_public_key, read_identity_config
+except ImportError as _missing:
+    raise ImportError("httk-core is too old for this httk-workflow; upgrade httk-core") from _missing
 
 from . import _fs
 from ._daemon_auth import sign_request, verify_request, verify_response
+from ._daemon_keys import canonical_public_key
 from ._daemon_mailbox import MailboxDirectory, read_regular
 from ._daemon_policy import PUBLISHED_LAUNCHER_SETTINGS, valid_published_value
 from ._daemon_protocol import Request, Response, decode_request, decode_response, encode_request, request_digest
@@ -31,12 +39,17 @@ _ID_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
 _CONFIGURATION_PATTERN = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 _DIGEST_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 _DAEMON_FORMAT = "httk-workspace-daemon"
-_DAEMON_FORMAT_VERSION = 3
+#: The ``daemon.json`` versions this client reads: version 3 predates ``signature_algorithms`` (Ed25519 only).
+_DAEMON_FORMAT_VERSIONS = (3, 4)
+#: What a version 3 ``daemon.json``, written before daemons published it, can verify.
+_LEGACY_SIGNATURE_ALGORITHMS = ("ed25519",)
+_ALGORITHM_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
 _DAEMON_PROTOCOL_VERSION = 5
 _DAEMON_FILE = "daemon.json"
 _EXCHANGE_FORMAT = "httk-workspace-exchange"
 _EXCHANGE_FILE = "exchange.json"
-_MAX_DOCUMENT_BYTES = 64 * 1024
+#: The largest ``exchange.json`` and ``daemon.json`` a client reads, which the daemon also enforces when it writes.
+MAX_DAEMON_DOCUMENT_BYTES = 64 * 1024
 _SUBDIRECTORIES = ("requests", "responses", "inbox", "outbox", "launchers")
 #: The content file of a request cache entry, the record directory ``daemon-requests/<enrollment>/<request id>/``.
 #: The content file of a cache entry: the file :func:`httk.workflow._fs.publish_record` writes.
@@ -55,7 +68,8 @@ _OUTCOMES = {
 _BOMS = (b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00", b"\xef\xbb\xbf", b"\xfe\xff", b"\xff\xfe")
 _CACHE_FORMAT = "httk-workspace-daemon-request-cache"
 _CACHE_FORMAT_VERSION = 1
-_MAX_CACHE_DOCUMENT_BYTES = 16 * 1024
+#: The largest request cache envelope: a composite-signed request and its binding take about 18 KB.
+_MAX_CACHE_DOCUMENT_BYTES = 64 * 1024
 #: How old a cache staging a crash left must be to be swept.
 _STAGING_MAXIMUM_AGE = 3600.0
 
@@ -85,18 +99,22 @@ def _absolute_path(value: object, name: str) -> Path:
 
 
 def _canonical_public_key(value: object, name: str) -> str:
-    """Return one canonical Ed25519 public key."""
+    """Return one canonical public key text of a supported algorithm."""
 
-    if not isinstance(value, str) or not value.startswith("ed25519:"):
-        raise ValueError(f"{name} must be a canonical Ed25519 public key")
-    encoded = value.removeprefix("ed25519:")
-    try:
-        raw = base64.b64decode(encoded, validate=True)
-    except ValueError as exc:
-        raise ValueError(f"{name} must be a canonical Ed25519 public key") from exc
-    if len(raw) != 32 or base64.b64encode(raw).decode("ascii") != encoded:
-        raise ValueError(f"{name} must be a canonical Ed25519 public key")
-    return value
+    return canonical_public_key(value, name).text
+
+
+def _signature_algorithms(value: object) -> tuple[str, ...]:
+    """Return the nonempty unique algorithm names a daemon verifies; names this httk does not know are kept."""
+
+    if (
+        not isinstance(value, list)
+        or not value
+        or any(type(name) is not str or _ALGORITHM_PATTERN.fullmatch(name) is None for name in value)
+        or len(set(value)) != len(value)
+    ):
+        raise ValueError("signature_algorithms must be a nonempty array of unique algorithm names")
+    return tuple(value)
 
 
 def _published_settings(value: object, name: str) -> Mapping[str, object]:
@@ -206,7 +224,7 @@ def read_exchange(exchange: Path) -> dict[str, object]:
 
     with MailboxDirectory(exchange) as directory:
         try:
-            value = _read_json_file(directory, _EXCHANGE_FILE, _MAX_DOCUMENT_BYTES)
+            value = _read_json_file(directory, _EXCHANGE_FILE, MAX_DAEMON_DOCUMENT_BYTES)
         except FileNotFoundError:
             raise ValueError(
                 f"{_EXCHANGE_FILE} not found in {exchange}: point the remote at the mounted WORKSPACE/exchange "
@@ -226,19 +244,21 @@ def read_daemon(exchange: Path) -> dict[str, object]:
     """Read and strictly validate ``daemon.json`` of one mounted exchange directory.
 
     :param exchange: Absolute path of the mounted exchange directory.
-    :return: The validated daemon document, with ``configurations`` as an immutable mapping.
+    :return: The validated daemon document, with ``configurations`` as an immutable mapping and
+        ``signature_algorithms`` as a tuple (``("ed25519",)`` for a version 3 document, which predates it).
     :raises OSError: If the directory or file cannot be opened without following symlinks.
-    :raises ValueError: If the file is not a bounded, strict, valid version 3 daemon document for protocol 5.
+    :raises ValueError: If the file is not a bounded, strict, valid version 3 or 4 daemon document for protocol 5.
     """
 
     with MailboxDirectory(exchange) as directory:
-        value = _read_json_file(directory, _DAEMON_FILE, _MAX_DOCUMENT_BYTES)
+        value = _read_json_file(directory, _DAEMON_FILE, MAX_DAEMON_DOCUMENT_BYTES)
     if not isinstance(value, dict):
         raise ValueError("invalid daemon.json fields")
     if value.get("format") != _DAEMON_FORMAT:
         raise ValueError("invalid daemon.json format")
-    if type(value.get("format_version")) is not int or value["format_version"] != _DAEMON_FORMAT_VERSION:
-        raise ValueError("unsupported daemon.json version")
+    version = require_document_version(
+        value, location=exchange / _DAEMON_FILE, format_name=_DAEMON_FORMAT, supported=_DAEMON_FORMAT_VERSIONS
+    )
     if type(value.get("protocol_version")) is not int or value["protocol_version"] != _DAEMON_PROTOCOL_VERSION:
         raise ValueError("unsupported daemon protocol version; update the client and re-enroll the daemon")
     fields = {
@@ -252,6 +272,8 @@ def read_daemon(exchange: Path) -> dict[str, object]:
         "configurations",
         "request_max_age",
     }
+    if version >= 4:
+        fields.add("signature_algorithms")
     if set(value) != fields:
         raise ValueError("invalid daemon.json fields")
     _canonical_uuid(value["workspace_id"], "workspace_id")
@@ -265,6 +287,9 @@ def read_daemon(exchange: Path) -> dict[str, object]:
     _canonical_public_key(value["daemon_public_key"], "daemon_public_key")
     value["configurations"] = _configurations(value["configurations"])
     value["request_max_age"] = _request_max_age(value["request_max_age"])
+    value["signature_algorithms"] = (
+        _signature_algorithms(value["signature_algorithms"]) if version >= 4 else _LEGACY_SIGNATURE_ALGORITHMS
+    )
     return value
 
 
@@ -579,9 +604,15 @@ def _cache_document(endpoint: "Endpoint", request: Request) -> dict[str, object]
 
 
 def _cache_bytes(endpoint: "Endpoint", request: Request) -> bytes:
-    """Encode one canonical signed-request cache envelope."""
+    """Encode one canonical signed-request cache envelope, bounded as the reader bounds it."""
 
-    return json.dumps(_cache_document(endpoint, request), sort_keys=True, separators=(",", ":")).encode("ascii")
+    data = json.dumps(_cache_document(endpoint, request), sort_keys=True, separators=(",", ":")).encode("ascii")
+    if len(data) > _MAX_CACHE_DOCUMENT_BYTES:
+        raise ValueError(
+            f"the daemon request cache envelope is {len(data)} bytes, more than the {_MAX_CACHE_DOCUMENT_BYTES} "
+            "the cache reads"
+        )
+    return data
 
 
 def _decode_cache(data: bytes, endpoint: "Endpoint") -> Request:
@@ -717,9 +748,50 @@ def _adopt_cached(endpoint: "Endpoint", cached: bytes, intent: Request, seed_pat
         raise ValueError("cached daemon request intent conflicts")
     current_key = identity_public_key(seed_path)
     if current_key is None or current_key != saved.operator_key:
-        raise ValueError("cached daemon request signer conflicts with the local identity")
+        raise ValueError(f"cached daemon request signer conflicts with the local identity{_signer_hint(saved)}")
     verify_request(saved, [current_key])
     return saved
+
+
+def _signer_hint(saved: Request) -> str:
+    """Name the local identity that signed a cached request, typically the one an identity rekey renamed, and how
+    to retry with it: job commands select it with ``--operator``; manager commands sign with the default identity.
+    """
+
+    def retry(short: str) -> str:
+        if saved.operation == "job_request":
+            return f"retry with --operator {short}"
+        return f"make it the default identity for the retry (httk identity default {short}), then switch back"
+
+    try:
+        identities = read_identity_config().get("identities")
+        names = sorted(identities) if isinstance(identities, Mapping) else []
+        for short in names:
+            if identity_public_key(identity_key_paths(short)[0]) == saved.operator_key:
+                return f"; it was signed by identity {short!r}: {retry(short)}"
+    except (OSError, ValueError, RuntimeError):
+        pass  # only a hint: an unreadable identity configuration leaves the generic remedy
+    return (
+        "; it was signed by another key: after 'httk identity rekey' the old key is the identity SHORT-ALGORITHM "
+        f"the rekey printed: {retry('SHORT-ALGORITHM')}; or use a new request id"
+    )
+
+
+def _require_algorithms(live: Mapping[str, object], endpoint: "Endpoint", seed_path: Path | None) -> None:
+    """Refuse, before signing, a local key the daemon cannot verify or a daemon key this host cannot verify."""
+
+    key = identity_private_key(seed_path)
+    supported = cast(tuple[str, ...], live["signature_algorithms"])
+    if key is not None and key.algorithm not in supported:
+        raise ValueError(
+            f"signature algorithm {key.algorithm!r} is not supported by the daemon at {endpoint.exchange} "
+            f"(it verifies: {', '.join(supported)}); the daemon probably runs an older httk: upgrade httk on the "
+            "daemon host and restart the daemon, or sign with an identity of a supported algorithm (job commands: "
+            "--operator SHORT; manager commands sign with the default identity: httk identity default SHORT)"
+        )
+    daemon_algorithm = canonical_public_key(live["daemon_public_key"], "daemon_public_key").algorithm
+    if not signature_algorithm_available(daemon_algorithm):
+        raise ValueError(missing_backend_message(daemon_algorithm, operation="verifying the daemon's responses with"))
 
 
 def prepare_request(endpoint: "Endpoint", intent: Request, *, seed_path: Path | None = None) -> Request:
@@ -773,6 +845,7 @@ def prepare_request(endpoint: "Endpoint", intent: Request, *, seed_path: Path | 
             raise ValueError("daemon configuration digest does not match the approved endpoint catalog")
     elif intent.operation == "job_request" and intent.configuration_digest != live["configuration_digest"]:
         raise ValueError("daemon configuration digest does not match the active endpoint snapshot")
+    _require_algorithms(live, endpoint, seed_path)
     signed = sign_request(intent, seed_path=seed_path, lifetime=min(3600, cast(int, live["request_max_age"])))
     current_key = identity_public_key(seed_path)
     if current_key is None or signed.operator_key != current_key:

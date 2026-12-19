@@ -52,6 +52,13 @@ def test_config_import_v1_writes_identity_and_config(tmp_path: Path, monkeypatch
     assert (legacy / "keys" / "key1.seed").read_bytes() == b"legacy-private-key"
 
 
+def _signed_body(manifest: Path) -> tuple[list[bytes], str]:
+    """The manifest's lines before its signature trailer, and the body digest that trailer records."""
+
+    lines = bz2.decompress(manifest.read_bytes()).splitlines()
+    return lines[:-1], str(json.loads(lines[-1])["body_shake256"])
+
+
 def test_manifest_determinism_special_names_exclusions_and_tampering(tmp_path: Path) -> None:
     project = tmp_path / "project"
     initialize_project(project, name="manifest-test", manifest_exclusions=("ignored*",))
@@ -61,15 +68,15 @@ def test_manifest_determinism_special_names_exclusions_and_tampering(tmp_path: P
     (project / "link").symlink_to("space and\nnewline")
     (project / "ignored-secret").write_text("private", encoding="utf-8")
     manifest = create_manifest(project)
-    first = manifest.read_bytes()
+    first = _signed_body(manifest)
     assert verify_manifest(project)
-    assert create_manifest(project).read_bytes() == first
+    # The body is deterministic; a composite (ML-DSA) signature over it is randomized.
+    assert _signed_body(create_manifest(project)) == first
     (project / "ignored-secret").write_text("changed", encoding="utf-8")
     assert verify_manifest(project)
     (project / "space and\nnewline").write_bytes(b"tampered")
     assert not verify_manifest(project)
-    body = bz2.decompress(first)
-    assert b"space and\\nnewline" in body
+    assert any(b"space and\\nnewline" in line for line in first[0])
 
 
 def test_manifest_refuses_active_workspace(tmp_path: Path) -> None:

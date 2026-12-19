@@ -57,11 +57,14 @@ dev = [
   "ruff>=0.16,<0.17",
   "pyright",
   "mypy",
-  "pydoclint>=0.9,<1"
+  "pydoclint>=0.9,<1",
+  # The composite (ML-DSA-87 + Ed448) signature tests need its backend; they
+  # skip without it, and the backend-unavailable paths are tested by patching.
+  "cryptography>=48",
 ]
 # Full-source type checks and the language tests cover these optional workflow
 # language integrations; the full CI gate installs [dev,ci].
-ci = ["httk-workflow[cwl,jobflow,atomate2]"]
+ci = ["httk-workflow[cwl,jobflow,atomate2]", "cryptography>=48"]
 docs = [
   "sphinx",
   "furo",

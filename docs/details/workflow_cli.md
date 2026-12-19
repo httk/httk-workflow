@@ -138,9 +138,9 @@ Remote-capable commands (workspace status, settings, `gc`, `check`, `repair`,
 | `workspace check [NAME...]` | check the job tree, read-only, for what the kernel cannot resolve; only while nothing else uses the workspace | `--json` |
 | `workspace repair NAME...` | check like `workspace check`, then quarantine unparsable entries and fix the exchange index, after confirmation; quiescent workspace only | `--yes`, `--json` |
 | `workspace gc [NAME...]` | collect what the retention policy allows and recover dead owners (remote: over the adapter) | `--dry-run`, `--category CATEGORY` (repeatable), `--json` |
-| `workspace seal [NAME...]` | record every job's seal digest under one signed workspace seal, listing the unsealed jobs | `--keys REFS` |
+| `workspace seal [NAME...]` | record every job's seal digest under one signed workspace seal, listing the unsealed jobs; `--upgrade` upgrades a version 1 seal in place (see {doc}`sealing`) | `--keys REFS`, `--upgrade`, `--trusted-key` (with `--upgrade`) |
 | `workspace unseal [NAME...]` | remove a workspace's seal, refused while its project is sealed | `--yes` skips the confirmation |
-| `workspace verify [NAME...]` | verify a workspace seal and list the jobs that drifted since it; drift exits `1` | `--trusted-key`, `--json`, `--deep` (also verify each recorded job seal), `--content` (implies `--deep`, also checks uncompressed digests) |
+| `workspace verify [NAME...]` | verify a workspace seal and list the jobs that drifted since it; drift exits `1`, an unverifiable signature `4` | `--trusted-key`, `--json`, `--deep` (also verify each recorded job seal), `--content` (implies `--deep`, also checks uncompressed digests) |
 
 ### Creating, moving, and removing workspaces
 
@@ -353,7 +353,7 @@ manager's platform stays `ready` and unclaimed there.
 | `job why JOB...` | explain why jobs are not progressing (remote: over the adapter) | `--workspace`, `--json` |
 | `job precheck` | check pending jobs before they start, without changing the workspace | `--workspace`, `--placement`, `--json` |
 | `job debug JOB` | drive one job to a terminal state in the foreground | `--workspace`, `--start-step`, `--placement`, `--follow-children`, `--timeout`, `--log-level` |
-| `job verify JOB...` | verify job seals against their payloads; a JOB that is a payload directory (holding `job.json`) is verified where it is, also outside any workspace | `--workspace`, `--content`, `--trusted-key`, `--json` |
+| `job verify JOB...` | verify job seals against their payloads (exit `3` untrusted, `4` unverifiable, `1` invalid); a JOB that is a payload directory (holding `job.json`) is verified where it is, also outside any workspace | `--workspace`, `--content`, `--trusted-key`, `--json` |
 | `httk push [SRC] DST` | move the `ready` jobs (as `job move --tree --state ready`); the omitted SRC is the enclosing or default workspace | `--job`, `--state`, `--step`, `--placement`, `--json`, `-q`/`--quiet`, `--adapter-timeout` |
 | `httk pull SRC [DST]` | move the `succeeded` jobs (as `job move --tree --state succeeded`); the omitted DST is the enclosing or default workspace | `--job`, `--state`, `--step`, `--placement`, `--json`, `-q`/`--quiet`, `--adapter-timeout` |
 | `job move SRC DST` | move jobs between two workspaces | `--job`, `--state`, `--step`, `--placement`, `--tree`, `--resume`, `--release`, `--destination-id`, `--json`, `-q`/`--quiet`, `--adapter-timeout` |
@@ -1849,7 +1849,8 @@ httk project verify --manifest --trusted-key keys/collaborator.pub
 The *httk₂* manifest is deterministic canonical JSON lines compressed with
 bzip2. It records sorted POSIX paths, regular-file sizes and SHA-256 hashes,
 empty directories, and symlink targets; special files are rejected. A
-domain-separated body digest is signed with Ed25519. A member workspace is left
+domain-separated body digest is signed with the project key (Ed25519 or
+`mldsa87-ed448-shake256`). A member workspace is left
 out of the project manifest: it is covered through the workspace seal chain
 instead.
 
@@ -1885,7 +1886,14 @@ A request verb records the selected identity's `Name <email>` label and signs th
 request with that identity's key. Omitting `--operator` selects the default
 identity. A selector containing `<` is a literal `Name <email>` label, signed
 with the default identity's key; any other selector must be a configured short
-name. For remote requests the control-center identity signs locally. If a
+name. For remote requests the control-center identity signs locally; every
+request is built and signed before any is sent, and the signed requests travel
+in as many remote commands as their size needs, in order (a remote command is
+one argument, at most 128 KiB). Every batch is preflighted (its documents
+checked and their jobs located) before any is posted, and with `--wait` only
+the pauses still pending when posted (not those of jobs already paused) are
+awaited together, under one deadline, once all batches are posted.
+If a
 configured identity's key file is missing or unreadable, the request fails
 loudly.
 
@@ -1952,7 +1960,7 @@ httk workflow transfer-session
 httk job move --release TRANSFER_ID [--release TRANSFER_ID …] [--keep [--destination-id ID]] WS
 httk workspace status --json WS
 httk job request-envelopes ACTION --workspace WS --operator LABEL --reason TEXT [--priority N] [--override-step S] [--workflow W] [--destination D] [--max-attempts-per-activation N|unlimited] [--max-total-attempts N|unlimited] [--max-activations N|unlimited] [--force] [--keep-budget] [--tree] JOB_ID …
-httk job publish-requests --workspace WS --document JSON [--document JSON …] [--wait] [--timeout S] [--sequential]
+httk job publish-requests --workspace WS (--document JSON … [--wait] [--timeout S] [--sequential] [--preflight] [--report-pending] | --await JOB_ID:REQUEST_ID:PLACEMENT … --wait [--timeout S])
 httk workspace status --by-path --json PATH
 httk run --by-path --workspace PATH
 ```
@@ -1960,6 +1968,9 @@ httk run --by-path --workspace PATH
 The hidden `--by-path` switch makes the workspace argument a literal path with
 no registry lookup, so one machine can address another machine's workspace.
 The hidden `job delete --confirmed` is the remote half of a confirmed delete.
+The hidden `publish-requests --report-pending` prints a final
+`pending-requests: <json>` line naming the pause requests it left pending after
+posting; it is valid only without `--wait`, `--preflight` and `--sequential`.
 
 ### Removed commands and options
 

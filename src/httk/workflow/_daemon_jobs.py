@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import cast
 
 from . import _death, _kernel, _requests, removal, seals
+from ._daemon_keys import REKEY_OWNERSHIP_HINT, canonical_public_key
 from ._daemon_protocol import Request, Response, decode_response, encode_response, request_digest
 from ._daemon_state import Entry, Ledger
 from ._state import StateDoc, read_state_unowned
@@ -25,6 +26,7 @@ _TARGET_FORMAT = "httk-daemon-job-target"
 _TARGET_VERSION = 1
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _LOGGER = logging.getLogger(__name__)
+_NOT_OWNER_DETAIL = f"only the key that submitted the job through the exchange may control it; {REKEY_OWNERSHIP_HINT}"
 
 
 def _ascii_detail(value: object) -> str:
@@ -125,8 +127,7 @@ class _Target:
         if document.get("operator") != expected_operator:
             raise ValueError("stored internal request has invalid daemon attribution")
         operator_key = value["operator_key"]
-        if type(operator_key) is not str or not operator_key:
-            raise ValueError("stored authenticated operator key is invalid")
+        canonical_public_key(operator_key, "stored authenticated operator key")
         if _canonical(value) != data:
             raise ValueError("stored job target is not canonical")
         return cls(
@@ -506,7 +507,7 @@ class JobExecutor:
                 request,
                 "refused",
                 "not_owner",
-                "only the key that submitted the job through the exchange may control it",
+                _NOT_OWNER_DETAIL,
             )
         except LookupError as exc:
             return self._response(request, "refused", "unknown_job", exc)
@@ -549,7 +550,7 @@ class JobExecutor:
                 request,
                 "refused",
                 "not_owner",
-                "only the key that submitted the job through the exchange may control it",
+                _NOT_OWNER_DETAIL,
                 job_id=target.job_id,
                 internal_request_id=target.internal_request_id,
             )
@@ -576,7 +577,7 @@ class JobExecutor:
                     request,
                     "refused",
                     "not_owner",
-                    "only the key that submitted the job through the exchange may control it",
+                    _NOT_OWNER_DETAIL,
                     job_id=target.job_id,
                     internal_request_id=target.internal_request_id,
                 ),

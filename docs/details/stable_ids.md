@@ -52,6 +52,19 @@ A signature is an audit record, not a build gate. The reopen logs who signed
 each segment, for manual audit, but does not demand a particular signer unless
 you pin one with the optional `IdLedger.open(trusted_keys=...)`.
 
+New segments are signed as version 2 seal bodies: the signers are bound into
+the signed body, the body digest is SHAKE256, and any key algorithm the seal
+keys hold may sign, the post-quantum `mldsa87-ed448-shake256` default
+included. Older segments keep their original Ed25519 signatures and are never
+rewritten; the first new segment marks the file as version 2, so an older
+httk refuses it by version instead of misreading it. A signature whose
+algorithm this installation cannot check (for example `cryptography` without
+ML-DSA) is logged and tolerated, unless `trusted_keys` demands a verified
+signer. An *httk-store* too old for version 2 segments signs Ed25519 only, so
+collect refuses, before touching the ledger, seal keys of another algorithm
+with that store ("httk-store is too old to sign id ledgers with ... keys;
+upgrade it").
+
 The in-file checks cannot see a whole-file rollback. Dropping the newest
 segments together with their records leaves a self-consistent older ledger,
 which only git history can reveal. The committed file is binary;

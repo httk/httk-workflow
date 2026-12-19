@@ -274,9 +274,11 @@ def test_job_verify_passes_content_to_the_job_seal_check(
     calls: list[bool] = []
     verify = seals.verify_job_seal
 
-    def recording(payload: Path, *, trusted_keys: list[str], content: bool) -> seals.SealVerification:
+    def recording(
+        payload: Path, *, trusted_keys: list[str], content: bool, accepted_algorithms: object
+    ) -> seals.SealVerification:
         calls.append(content)
-        return verify(payload, trusted_keys=trusted_keys, content=content)
+        return verify(payload, trusted_keys=trusted_keys, content=content, accepted_algorithms=accepted_algorithms)  # type: ignore[arg-type]
 
     monkeypatch.setattr(seals, "verify_job_seal", recording)
     assert command(["job", "verify", *flags, ref.job_id], _context(project_root)) == 0

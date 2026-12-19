@@ -46,7 +46,7 @@ def _seed(path: Path, byte: int) -> Path:
 def _document(public_key: str, **changes: object) -> dict[str, object]:
     document: dict[str, object] = {
         "format": "httk-workspace-daemon",
-        "format_version": 3,
+        "format_version": 4,
         "protocol_version": 5,
         "workspace_id": WORKSPACE_ID,
         "enrollment_id": ENROLLMENT_ID,
@@ -54,6 +54,7 @@ def _document(public_key: str, **changes: object) -> dict[str, object]:
         "configuration_digest": CONFIGURATION_DIGEST,
         "configurations": {"cpu": {"digest": CONFIGURATION_DIGEST, "settings": {}}},
         "request_max_age": 3600,
+        "signature_algorithms": ["ed25519", "mldsa87-ed448-shake256"],
     }
     document.update(changes)
     return document
@@ -272,6 +273,14 @@ def test_endpoint_check_refuses_exchange_of_another_workspace(tmp_path: Path) ->
         {"workspace_id": "not-a-uuid"},
         {"enrollment_id": "A" * 32},
         {"daemon_public_key": "ed25519:AAAA"},
+        {"signature_algorithms": []},
+        {"signature_algorithms": ["ed25519", "ed25519"]},
+        {"signature_algorithms": "ed25519"},
+        {"signature_algorithms": [1]},
+        {"signature_algorithms": ["ED25519"]},
+        {"signature_algorithms": None},
+        {"format_version": 3},  # version 3 predates signature_algorithms
+        {"format_version": 5},
     ],
 )
 def test_read_daemon_refuses_invalid_values(tmp_path: Path, change: dict[str, object]) -> None:
@@ -279,6 +288,20 @@ def test_read_daemon_refuses_invalid_values(tmp_path: Path, change: dict[str, ob
     _write_endpoint(endpoint.exchange, _document(endpoint.require_daemon()[1], **change))
 
     with pytest.raises(ValueError):
+        client_module.read_daemon(endpoint.exchange)
+
+
+def test_read_daemon_reads_published_and_legacy_signature_algorithms(tmp_path: Path) -> None:
+    endpoint = _endpoint(tmp_path)
+    public_key = endpoint.require_daemon()[1]
+    _write_endpoint(endpoint.exchange, _document(public_key, signature_algorithms=["ed25519", "future-alg"]))
+    assert client_module.read_daemon(endpoint.exchange)["signature_algorithms"] == ("ed25519", "future-alg")
+    legacy = _document(public_key, format_version=3)
+    del legacy["signature_algorithms"]
+    _write_endpoint(endpoint.exchange, legacy)
+    assert client_module.read_daemon(endpoint.exchange)["signature_algorithms"] == ("ed25519",)
+    _write_endpoint(endpoint.exchange, _document(public_key, format_version=5))
+    with pytest.raises(ValueError, match=r"daemon.json is an httk-workspace-daemon version 5 document; .*upgrade httk"):
         client_module.read_daemon(endpoint.exchange)
 
 

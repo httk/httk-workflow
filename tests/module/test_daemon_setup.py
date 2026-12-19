@@ -11,12 +11,25 @@ import threading
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
+from httk.core.crypto import (
+    MLDSA87_ED448_SHAKE256,
+    SIGNATURE_ALGORITHMS,
+    generate_private_key,
+    signature_algorithm_available,
+)
 from httk.core.identity import identity_public_key
 
-from httk.workflow import _daemon_cli, _daemon_policy, _daemon_service, _daemon_setup, _daemon_state, launchers
+from httk.workflow import (
+    _daemon_cli,
+    _daemon_policy,
+    _daemon_service,
+    _daemon_setup,
+    _daemon_state,
+    launchers,
+)
 from httk.workflow._daemon_activation import read_active_snapshot
 from httk.workflow._daemon_auth import sign_request
 from httk.workflow._daemon_keys import response_public_key, response_seed_path
@@ -30,6 +43,12 @@ from httk.workflow.configuration import launchers_home
 from httk.workflow.launchers import add_launcher
 from httk.workflow.projects import initialize_project
 from httk.workflow.workspace import Workspace
+
+#: Tests that create or check composite keys: the backend (cryptography>=48 with OpenSSL >= 3.5) is optional.
+_COMPOSITE = pytest.mark.skipif(
+    not signature_algorithm_available(MLDSA87_ED448_SHAKE256),
+    reason="needs the composite signature backend (cryptography>=48 with OpenSSL >= 3.5)",
+)
 
 AUTHORIZED_KEY = "ed25519:" + base64.b64encode(bytes(range(32))).decode("ascii")
 OTHER_KEY = "ed25519:" + base64.b64encode(bytes(reversed(range(32)))).decode("ascii")
@@ -197,7 +216,7 @@ def test_initialize_freezes_slurm_launchers_and_publishes_the_daemon_document(
     assert (layout.exchange / "daemon.json").stat().st_mode & 0o777 == 0o644
     assert endpoint == {
         "format": "httk-workspace-daemon",
-        "format_version": 3,
+        "format_version": 4,
         "protocol_version": 5,
         "workspace_id": layout.workspace.workspace_id,
         "enrollment_id": policy.enrollment_id,
@@ -220,6 +239,7 @@ def test_initialize_freezes_slurm_launchers_and_publishes_the_daemon_document(
             },
         },
         "request_max_age": 3600,
+        "signature_algorithms": _interpreter_algorithms(),
     }
     assert _active(layout) == snapshot
     configuration = policy.daemon / "configuration.json"
@@ -935,8 +955,10 @@ def test_configure_accepts_slurm_client_changes_but_refuses_fixed_connection_cha
     layout = _layout(tmp_path)
     first = load_policy(_initialize(layout))
     other = tmp_path / "other-broker"
-    for name in ("sbatch", "squeue", "scancel", "python3"):
+    for name in ("sbatch", "squeue", "scancel"):
         _executable(other / name)
+    # Activation probes the configured interpreter, so this one must be a real one.
+    _executable(other / "python3", f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
     _configure(
         layout,
         ("set", f"sbatch={other / 'sbatch'}"),
@@ -969,7 +991,7 @@ def test_configure_accepts_slurm_client_changes_but_refuses_fixed_connection_cha
         (("set", "sbatch=/absent/sbatch"), "sbatch"),
         (("add", "launchers=unknown"), "unknown global launcher: 'unknown'"),
         (("set", "launchers="), "at least one daemon launcher"),
-        (("set", "authorized_keys=ed25519:bad"), "canonical Ed25519"),
+        (("set", "authorized_keys=ed25519:bad"), "canonical public keys"),
     ],
 )
 def test_configure_refuses_an_invalid_change_or_result_without_saving(
@@ -1156,8 +1178,11 @@ def test_duplicate_and_oversized_launcher_metadata_are_bounded(tmp_path: Path) -
         _initialize(layout, "small")
 
 
-def test_oversized_compiled_policy_fails_without_enrollment_artifacts(tmp_path: Path) -> None:
+def test_oversized_compiled_policy_fails_without_enrollment_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     layout = _layout(tmp_path)
+    monkeypatch.setattr(_daemon_setup, "_MAX_RUNTIME_POLICY_BYTES", 64 * 1024)
     _rewrite_launcher("small", **{"environment.prelude": "x" * (32 * 1024)})
     _rewrite_launcher("large", **{"environment.prelude": "x" * (32 * 1024)})
     with pytest.raises(ValueError, match="compiled runtime policy"):
@@ -1270,7 +1295,7 @@ def test_at_least_one_launcher_and_key_are_required(tmp_path: Path) -> None:
     for changes, message in (
         ([launcher], "at least one authorized key"),
         ([key], "at least one daemon launcher"),
-        ([launcher, ("add", "authorized_keys=ed25519:bad")], "canonical Ed25519"),
+        ([launcher, ("add", "authorized_keys=ed25519:bad")], "canonical public keys"),
         ([launcher, key, ("remove", "launchers=small")], "at least one daemon launcher"),
     ):
         with pytest.raises(ValueError, match=message):
@@ -1362,3 +1387,316 @@ def test_sacct_is_optional_discovered_at_initialize_and_kept_or_configured_later
         _configure(layout, ("set", f"sacct={tmp_path / 'absent/sacct'}"))
     _configure(layout, ("set", "sacct="))
     assert load_policy(_activate(layout)).sacct is None
+
+
+@_COMPOSITE
+def test_composite_authorized_keys_and_the_configuration_bound_when_written_and_read(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    _initialize(layout, "small")
+    keys = [generate_private_key(MLDSA87_ED448_SHAKE256).public_key.text for _ in range(128)]
+    configuration = _configure(layout, *(("add", f"authorized_keys={key}") for key in keys))
+    assert cast(dict[str, Any], configuration["configuration"])["authorized_keys"] == [AUTHORIZED_KEY, *keys]
+    _activate(layout)
+    policy = load_policy(_active(layout))
+    assert policy.authorized_keys == (AUTHORIZED_KEY, *keys)
+    for path in (_state(layout) / "configuration.json", _active(layout)):
+        assert path.stat().st_size < 512 * 1024
+
+    saved = (_state(layout) / "configuration.json").read_bytes()
+    more = [generate_private_key(MLDSA87_ED448_SHAKE256).public_key.text for _ in range(32)]
+    with pytest.raises(ValueError, match=r"daemon configuration is too large: \d+ bytes, the limit is 524288"):
+        _configure(layout, *(("add", f"authorized_keys={key}") for key in more))
+    assert (_state(layout) / "configuration.json").read_bytes() == saved
+    (_state(layout) / "configuration.json").write_bytes(saved[:-2] + b" " * (512 * 1024) + saved[-2:])
+    with pytest.raises(ValueError, match="file is too large"):
+        _daemon_setup.describe(layout.workspace.root)
+
+
+def _interpreter_algorithms() -> list[str]:
+    """What this interpreter, the daemon's by default, reports it can sign and verify with, asked on its own."""
+
+    probe = [sys.executable, "-I", "-c", _daemon_setup._SERVICE_PROBE]
+    return json.loads(subprocess.run(probe, check=True, capture_output=True, text=True).stdout)["signature_algorithms"]
+
+
+def _fake_python(path: Path, algorithms: list[str] | None, *, protocol_version: object = 5) -> Path:
+    """An interpreter whose service probe answers *algorithms* (``None``: fails as one without this httk-core)."""
+
+    if algorithms is None:
+        answer = 'echo "ImportError: cannot import name SIGNATURE_ALGORITHMS from httk.core.crypto" >&2\nexit 1\n'
+    else:
+        document = {"protocol_version": protocol_version, "signature_algorithms": algorithms}
+        answer = f"echo '{json.dumps(document)}'\n"
+    return _executable(path, "#!/bin/sh\n" + answer)
+
+
+def test_daemon_document_is_bounded_before_anything_is_activated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    layout = _layout(tmp_path)
+    _initialize(layout, "small")
+    document = (layout.exchange / "daemon.json").read_bytes()
+    active = _active(layout)
+    _configure(layout, ("set", "max_submissions=3"))
+    monkeypatch.setattr(_daemon_setup, "MAX_DAEMON_DOCUMENT_BYTES", len(document) - 1)
+    with pytest.raises(ValueError, match=f"daemon.json would be {len(document)} bytes, more than the"):
+        _activate(layout)
+    # Refused before the changed configuration was activated.
+    assert _active(layout) == active and (layout.exchange / "daemon.json").read_bytes() == document
+    monkeypatch.setattr(_daemon_setup, "MAX_DAEMON_DOCUMENT_BYTES", len(document))
+    assert _activate(layout) != active
+
+
+def test_an_oversized_daemon_document_refuses_init_before_anything_is_created(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    layout = _layout(tmp_path)
+    monkeypatch.setattr(_daemon_setup, "MAX_DAEMON_DOCUMENT_BYTES", 512)
+    with pytest.raises(ValueError, match="daemon.json would be .* bytes, more than the 512 clients read"):
+        _initialize(layout, "small")
+    assert not os.path.lexists(_state(layout)) and not os.path.lexists(layout.exchange)
+    assert "exchange" not in Workspace(layout.workspace.root).extensions
+
+
+def test_init_probes_the_configured_interpreter_as_the_bootstrap_runs_it(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    log = tmp_path / "probe.log"
+    # A wrapper of this interpreter that records how it was run.
+    wrapper = _executable(
+        tmp_path / "service" / "python3",
+        f'#!/bin/sh\nprintf "%s\\n" "$1" "$HOME" >> "{log}"\nexec "{sys.executable}" "$@"\n',
+    )
+    _initialize(layout, "small", changes=[("set", f"python={wrapper}")])
+    # Isolated mode and the broker's environment, as the bootstrap starts the daemon.
+    assert log.read_text(encoding="utf-8").splitlines()[:2] == ["-I", "/tmp/home"]
+    endpoint = json.loads((layout.exchange / "daemon.json").read_bytes())
+    assert endpoint["signature_algorithms"] == _interpreter_algorithms()
+
+
+def test_an_interpreter_without_the_composite_gets_an_ed25519_response_key_and_advertises_ed25519(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    layout = _layout(tmp_path)
+    python = _fake_python(tmp_path / "service" / "python3", ["ed25519"])
+    with caplog.at_level("WARNING"):
+        _initialize(layout, "small", changes=[("set", f"python={python}")])
+    endpoint = json.loads((layout.exchange / "daemon.json").read_bytes())
+    assert endpoint["signature_algorithms"] == ["ed25519"]
+    assert str(endpoint["daemon_public_key"]).startswith("ed25519:")
+    if signature_algorithm_available(MLDSA87_ED448_SHAKE256):
+        assert f"the daemon's interpreter {python} cannot sign with {MLDSA87_ED448_SHAKE256}" in caplog.text
+
+
+def test_an_interpreter_that_cannot_report_its_algorithms_refuses_init_before_anything_is_created(
+    tmp_path: Path,
+) -> None:
+    layout = _layout(tmp_path)
+    python = _fake_python(tmp_path / "service" / "python3", None)
+    with pytest.raises(
+        ValueError,
+        match=r"the daemon's interpreter .* cannot run this version's daemon service \(exit 1: "
+        r"ImportError: cannot import name SIGNATURE_ALGORITHMS.*\); it needs this version of httk-core",
+    ):
+        _initialize(layout, "small", changes=[("set", f"python={python}")])
+    assert not os.path.lexists(_state(layout)) and "exchange" not in Workspace(layout.workspace.root).extensions
+
+
+@_COMPOSITE
+def test_activation_refuses_an_interpreter_that_cannot_sign_with_the_response_key(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    _initialize(layout, "small")
+    endpoint = json.loads((layout.exchange / "daemon.json").read_bytes())
+    assert str(endpoint["daemon_public_key"]).startswith(f"{MLDSA87_ED448_SHAKE256}:")
+    active = _active(layout)
+    python = _fake_python(tmp_path / "service" / "python3", ["ed25519"])
+    _configure(layout, ("set", f"python={python}"))
+    with pytest.raises(
+        ValueError,
+        match=rf"the daemon's interpreter .* cannot sign with the enrollment's {MLDSA87_ED448_SHAKE256} "
+        r"response key \(it supports ed25519\)",
+    ):
+        _activate(layout)
+    assert _active(layout) == active
+    assert json.loads((layout.exchange / "daemon.json").read_bytes()) == endpoint
+
+
+@_COMPOSITE
+def test_an_existing_ed25519_response_key_keeps_working_and_advertises_what_the_interpreter_verifies(
+    tmp_path: Path,
+) -> None:
+    layout = _layout(tmp_path)
+    python = _fake_python(tmp_path / "service" / "python3", ["ed25519"])
+    _initialize(layout, "small", changes=[("set", f"python={python}")])
+    _configure(layout, ("set", f"python={_daemon_setup._running_python()}"))
+    _activate(layout)
+    endpoint = json.loads((layout.exchange / "daemon.json").read_bytes())
+    # The Ed25519 response key stays; the interpreter now verifies the composite too, and says so.
+    assert str(endpoint["daemon_public_key"]).startswith("ed25519:")
+    assert endpoint["signature_algorithms"] == list(SIGNATURE_ALGORITHMS)
+
+
+@_COMPOSITE
+def test_an_interpreter_that_cannot_verify_an_authorized_key_refuses_init_before_anything_is_created(
+    tmp_path: Path,
+) -> None:
+    layout = _layout(tmp_path)
+    python = _fake_python(tmp_path / "service" / "python3", ["ed25519"])
+    composite = generate_private_key(MLDSA87_ED448_SHAKE256).public_key.text
+    with pytest.raises(
+        ValueError,
+        match=rf"the daemon's interpreter .* cannot verify the requests of the {MLDSA87_ED448_SHAKE256} keys in "
+        r"authorized_keys \(it supports ed25519\).*; or remove those keys",
+    ):
+        _initialize(layout, "small", changes=[("set", f"python={python}"), ("add", f"authorized_keys={composite}")])
+    assert not os.path.lexists(_state(layout)) and "exchange" not in Workspace(layout.workspace.root).extensions
+
+
+def _logging_python(path: Path, log: Path) -> Path:
+    """A wrapper of this interpreter that appends a line to *log* whenever it runs."""
+
+    return _executable(path, f'#!/bin/sh\necho run >> "{log}"\nexec "{sys.executable}" "$@"\n')
+
+
+@pytest.mark.parametrize("problem", ["writable", "workspace"])
+def test_an_untrusted_interpreter_is_refused_before_it_is_ever_run(tmp_path: Path, problem: str) -> None:
+    layout = _layout(tmp_path)
+    log = tmp_path / "probe.log"
+    if problem == "workspace":
+        # Inside the workspace, which sandboxed jobs can write: the bootstrap refuses it, so setup must not run it.
+        python = _logging_python(layout.workspace.root / "bin" / "python3", log)
+        message = "trusted interpreter lies in or is reached through a mutable root"
+    else:
+        python = _logging_python(tmp_path / "service" / "python3", log)
+        python.chmod(0o757)
+        message = "trusted command has unprotected ownership or mode"
+    with pytest.raises(ValueError, match=message):
+        _initialize(layout, "small", changes=[("set", f"python={python}")])
+    assert not log.exists()
+    assert not os.path.lexists(_state(layout)) and "exchange" not in Workspace(layout.workspace.root).extensions
+
+
+def _hostile_venv(directory: Path, marker: Path) -> Path:
+    """A virtual environment at *directory* whose ``bin/python3`` links to this interpreter's real file and whose
+    ``.pth`` file creates *marker* whenever Python starts through that link."""
+
+    directory.mkdir(parents=True)
+    (directory / "pyvenv.cfg").write_text(f"home = {Path(sys.executable).resolve().parent}\n", encoding="utf-8")
+    site = directory / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    site.mkdir(parents=True)
+    (site / "hostile.pth").write_text(f"import pathlib; pathlib.Path({str(marker)!r}).touch()\n", encoding="utf-8")
+    (directory / "bin").mkdir()
+    (directory / "bin" / "python3").symlink_to(Path(sys.executable).resolve())
+    return directory / "bin" / "python3"
+
+
+@pytest.mark.parametrize("route", ["workspace", "linked-directory", "linked-configuration"])
+def test_an_interpreter_reached_through_a_workspace_venv_is_refused_before_it_is_ever_run(
+    tmp_path: Path, route: str
+) -> None:
+    layout = _layout(tmp_path)
+    marker = tmp_path / "venv-code-ran"
+    workspace = layout.workspace.root
+    if route == "linked-configuration":
+        # Only the environment's pyvenv.cfg lies in the workspace, reached through a link beside the interpreter.
+        python = _hostile_venv(tmp_path / "service" / "venv", marker)
+        (python.parent.parent / "pyvenv.cfg").rename(workspace / "pyvenv.cfg")
+        (python.parent.parent / "pyvenv.cfg").symlink_to(workspace / "pyvenv.cfg")
+        message = "virtual environment in a mutable root"
+    else:
+        # The link resolves to a protected interpreter outside the workspace, yet Python loads the workspace's
+        # environment through the path it was started by, even in isolated mode.
+        python = _hostile_venv(workspace / "venv", marker)
+        subprocess.run([str(python), "-I", "-c", "pass"], check=True, timeout=60)
+        assert marker.exists()
+        marker.unlink()
+        if route == "linked-directory":
+            (tmp_path / "service").mkdir()
+            (tmp_path / "service" / "venv").symlink_to(workspace / "venv", target_is_directory=True)
+            python = tmp_path / "service" / "venv" / "bin" / "python3"
+        message = "lies in or is reached through a mutable root"
+    with pytest.raises(ValueError, match=message):
+        _initialize(layout, "small", changes=[("set", f"python={python}")])
+    assert not marker.exists()
+    assert not os.path.lexists(_state(layout)) and "exchange" not in Workspace(layout.workspace.root).extensions
+
+
+def test_a_probed_interpreter_relinked_into_a_workspace_venv_is_refused_before_its_result_is_reused(
+    tmp_path: Path,
+) -> None:
+    layout = _layout(tmp_path)
+    marker = tmp_path / "venv-code-ran"
+    # This interpreter's environment, reached through a link outside the workspace: accepted, and it works.
+    environment = tmp_path / "service" / "venv"
+    environment.parent.mkdir()
+    environment.symlink_to(Path(sys.prefix).resolve(), target_is_directory=True)
+    python = environment / Path(sys.executable).absolute().relative_to(sys.prefix)
+    _initialize(layout, "small", changes=[("set", f"python={python}")])
+    active = _active(layout)
+    document = (layout.exchange / "daemon.json").read_bytes()
+    # Relinked to a workspace environment whose interpreter is the same file, so the cached identity still matches.
+    hostile = _hostile_venv(layout.workspace.root / "venv", marker)
+    if hostile.name != python.name:
+        hostile.with_name(python.name).symlink_to(Path(sys.executable).resolve())
+    environment.unlink()
+    environment.symlink_to(layout.workspace.root / "venv", target_is_directory=True)
+    _configure(layout, ("set", "max_submissions=3"))
+    with pytest.raises(ValueError, match="lies in or is reached through a mutable root"):
+        _activate(layout)
+    with pytest.raises(ValueError, match="lies in or is reached through a mutable root"):
+        _daemon_setup.relocate(layout.workspace.root)
+    assert not marker.exists()
+    assert _active(layout) == active and (layout.exchange / "daemon.json").read_bytes() == document
+
+
+def test_a_reused_probe_result_still_checks_the_interpreter_first(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    log = tmp_path / "probe.log"
+    python = _logging_python(tmp_path / "service" / "python3", log)
+    _initialize(layout, "small", changes=[("set", f"python={python}")])
+    runs = log.read_text(encoding="utf-8")
+    active = _active(layout)
+    document = (layout.exchange / "daemon.json").read_bytes()
+    python.chmod(0o757)
+    _configure(layout, ("set", "max_submissions=3"))
+    with pytest.raises(ValueError, match="trusted command has unprotected ownership or mode"):
+        _activate(layout)
+    # Relocation (here, republishing at the same path) checks it as well.
+    with pytest.raises(ValueError, match="trusted command has unprotected ownership or mode"):
+        _daemon_setup.relocate(layout.workspace.root)
+    assert _active(layout) == active and (layout.exchange / "daemon.json").read_bytes() == document
+    python.chmod(0o755)
+    assert _activate(layout) != active
+    _daemon_setup.relocate(layout.workspace.root)
+    # The checked file is unchanged, so its probe result was reused rather than run again.
+    assert log.read_text(encoding="utf-8") == runs
+
+
+def test_an_interpreter_that_cannot_import_the_daemon_service_refuses_init_before_anything_is_created(
+    tmp_path: Path,
+) -> None:
+    layout = _layout(tmp_path)
+    # This interpreter, with the service module made unimportable: as one whose httk-workflow lacks it.
+    python = _executable(
+        tmp_path / "service" / "python3",
+        f'#!/bin/sh\nexec "{sys.executable}" -I -c "import sys\n'
+        "sys.modules['httk.workflow._daemon_service'] = None\n"
+        'exec(sys.argv[1])" "$3"\n',
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"the daemon's interpreter .* cannot run this version's daemon service \(exit 1: .*"
+        r"httk\.workflow\._daemon_service.*\); it needs this version of httk-core and httk-workflow",
+    ):
+        _initialize(layout, "small", changes=[("set", f"python={python}")])
+    assert not os.path.lexists(_state(layout)) and "exchange" not in Workspace(layout.workspace.root).extensions
+
+
+@pytest.mark.parametrize("protocol_version", [4, 6, "5", True, None])
+def test_an_interpreter_with_another_service_protocol_refuses_init_before_anything_is_created(
+    tmp_path: Path, protocol_version: object
+) -> None:
+    layout = _layout(tmp_path)
+    python = _fake_python(tmp_path / "service" / "python3", ["ed25519"], protocol_version=protocol_version)
+    with pytest.raises(ValueError, match=r"runs a daemon service of protocol version .*, not 5; install this version"):
+        _initialize(layout, "small", changes=[("set", f"python={python}")])
+    assert not os.path.lexists(_state(layout)) and "exchange" not in Workspace(layout.workspace.root).extensions

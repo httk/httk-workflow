@@ -2114,7 +2114,8 @@ unique, and `state`/`priority` are where each member was taken from and where
 adoption publishes it. A member's `job.json` MUST agree with its entry (id,
 key, placement, parent). Seals travel inside the payloads. A hold records the
 destination workspace in `destination.workspace_id`. The optional `owner_key`
-is the submitting operator's canonical `ed25519:<base64>` public key written
+is the submitting operator's canonical public key text (`ed25519:<base64>`
+or `mldsa87-ed448-shake256:<base64>`) written
 by `job eject`; it is unsigned. Only untrusted (exchange) adoption uses it. With `--operator IDENTITY`, eject uses
 that identity and fails without moving the job if it has no key. Otherwise it
 uses the configured default identity when keyed, and omits the member when it

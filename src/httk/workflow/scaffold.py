@@ -72,7 +72,7 @@ if TYPE_CHECKING:
 
     from .collecting import JobRecord
     from .compat import LanguageRequest
-    from .seals import Release
+    from .seals import Release, _Anchors
 
 from . import _fs, _kernel, _pool
 from ._durations import cap_maxtime
@@ -3422,6 +3422,44 @@ def _move_source(workspace: Workspace, path: str | os.PathLike[str]) -> tuple[_k
     raise ValueError(_MOVE_REFUSAL.format(path=path))
 
 
+def _require_release_signer(
+    source: str | os.PathLike[str], seal: Seal, keys: tuple[SealKey, ...], anchors: _Anchors
+) -> None:
+    """Refuse unless one of *keys* can sign a release record of *seal* that verification authorizes.
+
+    The authorizing keys are those :func:`~httk.workflow.seals.valid_job_releases` accepts under *anchors*, the
+    owning workspace's default trust anchors and its project's accepted-algorithm policy, as ``workspace verify``,
+    ``job verify`` and collect apply them; a key counts only when it can sign here. Keys are compared as full key
+    texts of any algorithm.
+    """
+
+    from .projects import key_fingerprint
+    from .seals import _seal_release_keys, signature_algorithm_available, signing_key
+
+    authorities = _seal_release_keys(seal, *anchors) or frozenset()
+    ours = {
+        public.text
+        for public in (signing_key(key).public_key for _role, key in keys)
+        if signature_algorithm_available(public.algorithm)
+    }
+    if ours & authorities:
+        return
+
+    def shown(text: str) -> str:
+        try:
+            return f"{key_fingerprint(text)} ({text.partition(':')[0]})"
+        except ValueError:
+            return text.partition(":")[0]
+
+    raise ValueError(
+        f"{source}: a release record against the seal of its job must be signed by "
+        f"{', '.join(sorted(map(shown, authorities))) or 'a verifying signer of the seal'}, and the workspace's "
+        "seal.keys resolves none of those keys to sign here; configure seal.keys with a (trusted) key that signed "
+        "the seal (after a rekey: the old identity, `identity:<short>-<algorithm>`, or the retired project seed "
+        "file, `httk_project/keys/project.retired-<n>.seed`)"
+    )
+
+
 def _move_input(
     workspace: Workspace,
     payload: Path,
@@ -3430,6 +3468,7 @@ def _move_input(
     *,
     job_key: str,
     keys: tuple[SealKey, ...],
+    anchors: Callable[[], _Anchors],
 ) -> _InputMove:
     """Move one file out of a succeeded job into *payload* at *relative*, amending the origin's seal.
 
@@ -3438,11 +3477,13 @@ def _move_input(
     record is created exclusively before the rename: it is the intent, and the
     claim that refuses a second mover of the same file. A crash in between
     leaves a record whose file is still in place, which changes nothing. The
-    rename is verified by the file it landed.
+    rename is verified by the file it landed. A signed origin seal needs a
+    release signer authorized under *anchors* (called only then): the
+    workspace's trust anchors and policy, resolved once per submission.
     """
 
     from .introspection._reading import read_state
-    from .seals import _job_seal_bytes, _parse_job_seal, _signed_body_problem, job_seal_path
+    from .seals import _job_seal_bytes, _parse_job_seal, _seal_integrity, job_seal_path
 
     ref, member = _move_source(workspace, source)
     origin = ref.path
@@ -3487,7 +3528,8 @@ def _move_input(
                     f"{source}: the seal of its job is not the one its manager wrote ({damage or 'no match'})"
                 )
             seal = _parse_job_seal(data, job_seal_path(origin))
-            problem = _signed_body_problem(json.loads(seal.body_bytes), seal.body_sha256, seal.signatures)
+            # The authority is state.json, so a seal whose signatures cannot be checked here still vouches.
+            problem = _seal_integrity(seal)[0]
             recorded = next(
                 (item for item in seal.records if item.get("path") == member.as_posix() and item.get("type") == "file"),
                 None,
@@ -3496,20 +3538,7 @@ def _move_input(
                 why = problem or ("it does not record the file" if recorded is None else "the file changed since")
                 raise ValueError(f"{source}: the seal of its job does not vouch for it ({why}); verify the job")
             if seal.signatures:
-                # A release counts only when signed by a key that signed the seal (see valid_job_releases).
-                from httk.core.crypto import ed25519_public_key
-                from httk.core.project.sealing import verify_signed_body
-
-                from .projects import format_public_key, key_fingerprint
-
-                sealed_by = verify_signed_body(seal.body_bytes, seal.body_sha256, seal.signatures).signers
-                ours = {key_fingerprint(format_public_key(ed25519_public_key(seed))) for _role, seed in keys}
-                if not ours & set(sealed_by):
-                    raise ValueError(
-                        f"{source}: the seal of its job is signed by {', '.join(sealed_by) or 'no verifying key'}, "
-                        "and the workspace's seal.keys resolves none of those keys to sign its release record; "
-                        "configure seal.keys with a key that signed the seal"
-                    )
+                _require_release_signer(source, seal, keys, anchors())
             size, sha256 = int(cast(int, recorded["size"])), str(recorded["sha256"])
         # The marker goes first: the scratch is then never discarded, and a mover finding this file's record sees
         # the move in flight (see _claim_release).
@@ -3772,6 +3801,17 @@ def _build_payload(
     # The job id is chosen now, so a release record can name the receiving job before its file moves.
     job_id = str(uuid.uuid4()) if move_inputs else None
     keys = _release_keys(workspace) if move_inputs else ()
+    # The release authority is the owning workspace's, resolved once (on the first signed origin), never the
+    # nearest project of an origin payload, which the job itself could have planted.
+    resolved: list[_Anchors] = []
+
+    def anchors() -> _Anchors:
+        from .seals import _tree_anchors
+
+        if not resolved:
+            resolved.append(_tree_anchors(workspace.root))
+        return resolved[0]
+
     for input_name, source in (move_inputs or {}).items():
         assert job_id is not None and moves is not None
         moves.append(
@@ -3782,6 +3822,7 @@ def _build_payload(
                 source,
                 job_key=make_job_key(job_id, tag),
                 keys=keys,
+                anchors=anchors,
             )
         )
     supplied_parameters = dict(parameters or {})

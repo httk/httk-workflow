@@ -61,7 +61,15 @@ from typing import Self
 
 from . import _fs
 from ._daemon_auth import CLOCK_SKEW_SECONDS
-from ._daemon_protocol import Request, Response, decode_request, decode_response, encode_request, encode_response
+from ._daemon_protocol import (
+    _MAX_REQUEST_SIZE,
+    Request,
+    Response,
+    decode_request,
+    decode_response,
+    encode_request,
+    encode_response,
+)
 from ._daemon_protocol import request_digest as canonical_request_digest
 from ._util import fsync_directory
 
@@ -87,7 +95,7 @@ _SLOT_CLAIM = re.compile(rb"([0-9a-f]{32}) ([0-9a-f]{32})\n\Z")
 _STALE = ".stale."
 _SLOT = re.compile(r"(record|start)\.(0|[1-9][0-9]{0,5})\Z")
 #: The largest stored request or response document, with room for the protocol's own bound.
-_MAX_DOCUMENT = 16 * 1024
+_MAX_DOCUMENT = _MAX_REQUEST_SIZE
 _MAX_LINE = 256
 #: The largest stored anchor envelope: a request document plus the owner, handle and format fields.
 _MAX_ENVELOPE = _MAX_DOCUMENT + 512

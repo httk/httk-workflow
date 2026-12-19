@@ -2266,10 +2266,12 @@ def _usable_seal(record: JobRecord, consequence: str) -> Seal | None:
 
     The seal sits in the trust domain of ``job.json``, so it is usable when its
     recorded body digest matches its body; a signature adds nothing there, but
-    a signed seal whose signatures do not verify is not used.
+    a signed seal whose signatures do not verify is not used. A seal whose
+    signatures use an algorithm this installation cannot check is used by its
+    digests, with a warning, so its sealed provenance is not dropped.
     """
 
-    from .seals import _job_seal_bytes, _parse_job_seal, _signed_body_problem, job_seal_path
+    from .seals import _job_seal_bytes, _parse_job_seal, _seal_integrity, job_seal_path
 
     try:
         data = _job_seal_bytes(record.payload)
@@ -2279,19 +2281,33 @@ def _usable_seal(record: JobRecord, consequence: str) -> Seal | None:
     except (ValueError, OSError) as exc:
         _LOGGER.info("%s: %s: the job seal is unreadable: %s", record.job_key, consequence, exc)
         return None
-    reason = _signed_body_problem(json.loads(seal.body_bytes), seal.body_sha256, seal.signatures)
-    if reason is not None:
-        _LOGGER.info("%s: %s: the job seal is invalid: %s", record.job_key, consequence, reason)
+    invalid, unverifiable = _seal_integrity(seal)
+    if invalid is not None:
+        _LOGGER.info("%s: %s: the job seal is invalid: %s", record.job_key, consequence, invalid)
         return None
+    if unverifiable is not None:
+        _LOGGER.warning(
+            "%s: the job seal's signatures cannot be checked here (%s); it is used by its digests",
+            record.job_key,
+            unverifiable,
+        )
     return seal
 
 
 def _valid_releases(record: JobRecord, seal: Seal, paths: Iterable[str]) -> dict[str, Release]:
-    """Return the job's valid release records of the missing files among *paths*, by released payload path."""
+    """Return the job's valid release records of the missing files among *paths*, by released payload path.
+
+    Records are authorized as ``workspace verify`` and ``job verify`` authorize them: under the default trust
+    anchors and accepted-algorithm policy of the workspace the record was collected from, never of whatever
+    project metadata the payload holds. Records carrying a signature that cannot be checked here are used by
+    their digests, with a warning, as the seal is.
+    """
 
     from .seals import valid_job_releases
 
-    return valid_job_releases(record.payload, seal, paths)
+    return valid_job_releases(
+        record.payload, seal, paths, trusted_keys=None, unverifiable=True, anchor_root=record.workspace_root
+    )
 
 
 def _released_file(record: JobRecord, release: Release, name: str, what: str, level: int) -> httk.core.FileRecord:

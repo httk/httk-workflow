@@ -32,7 +32,7 @@ from ..postprocessing import (
     postprocess_root,
 )
 from ..provenance import _attempt_times
-from ..seals import default_workspace_keys, job_releases_path, tree_ledger_keys
+from ..seals import SealKey, default_workspace_keys, job_releases_path, tree_ledger_keys
 from ..storing import _collected_mapping, _record_selection, _stored_runs, store_collected, store_postprocess
 from ..workspace import Workspace
 from ._common import _LOGGER, _add_step_option, _leaf, _local_root
@@ -178,8 +178,8 @@ def _emit_collect_summary(
 
 
 def _ledger_settings(
-    arguments: argparse.Namespace, resolve_keys: Callable[[], Sequence[tuple[str, bytes]]]
-) -> tuple[str | None, Sequence[tuple[str, bytes]]]:
+    arguments: argparse.Namespace, resolve_keys: Callable[[], Sequence[SealKey]]
+) -> tuple[str | None, Sequence[SealKey]]:
     """Resolve the id-ledger path and signing keys for a ``--into`` sweep.
 
     A ledger is on by default at ``<into>.ids.sqlite`` so entry ids stay stable
@@ -229,7 +229,7 @@ def _postprocess_outputs(
     jobs: Sequence[str] | None,
     stored: Mapping[str, object],
     changed: set[str],
-    ledger: tuple[str | None, Sequence[tuple[str, bytes]]],
+    ledger: tuple[str | None, Sequence[SealKey]],
 ) -> int:
     """Run each ``--postprocess`` script where the store lacks its output, then store what it produced.
 
@@ -544,7 +544,7 @@ def handle_collect(arguments: argparse.Namespace, context: CLIContext) -> int:
             root, fail_fast=arguments.fail_fast, on_unclaimed=_unclaimed, on_skipped=_skip, **options
         )
 
-        def resolve_keys() -> Sequence[tuple[str, bytes]]:
+        def resolve_keys() -> Sequence[SealKey]:
             return tree_ledger_keys(root)
 
     else:
@@ -599,13 +599,13 @@ def handle_collect(arguments: argparse.Namespace, context: CLIContext) -> int:
             for workspace in workspaces
         )
 
-        def resolve_keys() -> Sequence[tuple[str, bytes]]:
+        def resolve_keys() -> Sequence[SealKey]:
             # A campaign's ledger is the project's: signed as a tree's, with the project's keys.
             return tree_ledger_keys(root) if arguments.campaign else default_workspace_keys(workspaces[0]).keys
 
     collected = degraded = unfulfilled_roles = storage_errors = revised = identical = 0
     changed: set[str] = set()
-    ledger: tuple[str | None, Sequence[tuple[str, bytes]]] = (None, ())
+    ledger: tuple[str | None, Sequence[SealKey]] = (None, ())
     if arguments.into is not None:
         # --into resolves cross-job provenance in a second storage pass, so it
         # deliberately retains the sweep; ordinary reporting does not.

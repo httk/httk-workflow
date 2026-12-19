@@ -153,8 +153,6 @@ TEMPFILE_CALLERS = frozenset(
         "compat/v1/v1_runner.py",
         # Import-only; the CWL realization stages documents in a private temporary directory.
         "compat/cwl/__init__.py",
-        # An anonymous file (no name anywhere) buffering a seal's manifest.
-        "seals.py",
         # Collect: a private snapshot of a job-writable workflow tree a collector runs from, removed afterwards.
         "collecting.py",
         # CLI: a relay directory for a remote-to-remote transfer and the payload a job command is built in, both in
@@ -609,11 +607,11 @@ def test_temporaries_and_copies_only_where_listed() -> None:
     # the lists stay exact.
     tempfile_uses = {module: _module_uses(_tree(module), TEMPFILE) for module in _modules()}
     copy_uses = {module: _module_uses(_tree(module), SHUTIL_COPY) for module in _modules()}
-    # Protocol modules listed on purpose: the anonymous seal buffer, the runner-side transaction staging and the
-    # private store build; any other protocol module copies through _fs.copy_tree.
+    # Protocol modules listed on purpose: the runner-side transaction staging and the private store build; any
+    # other protocol module copies through _fs.copy_tree.
     assert _allowlist_problems(TEMPFILE_CALLERS, tempfile_uses) == {
         "unlisted": [],
-        "protocol": ["seals.py"],
+        "protocol": [],
         "stale": [],
     }
     assert _allowlist_problems(SHUTIL_COPY_CALLERS, copy_uses) == {

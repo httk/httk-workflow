@@ -129,6 +129,10 @@ nitpick_ignore = [
     ("py:exc", "httk.workflow.errors.SealError"),
     ("py:exc", "httk.workflow.errors.SealedError"),
     ("py:class", "httk.core.project.manifests.ManifestVerification"),
+    # SealKey is a type alias that httk-core documents as data; AutoAPI renders the
+    # store_collected/store_postprocess ledger_keys= annotation as a class reference,
+    # which intersphinx resolves only against classes (the httk-store precedent).
+    ("py:class", "httk.core.project.sealing.SealKey"),
 ]
 
 # A documented public signature routinely annotates a type whose *definition*

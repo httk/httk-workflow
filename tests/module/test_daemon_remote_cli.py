@@ -36,7 +36,7 @@ def _write_exchange(exchange: Path, public_key: str, **changes: object) -> Path:
     )
     document: dict[str, object] = {
         "format": "httk-workspace-daemon",
-        "format_version": 3,
+        "format_version": 4,
         "protocol_version": 5,
         "workspace_id": WORKSPACE_ID,
         "enrollment_id": ENROLLMENT_ID,
@@ -49,6 +49,7 @@ def _write_exchange(exchange: Path, public_key: str, **changes: object) -> Path:
             }
         },
         "request_max_age": 1800,
+        "signature_algorithms": ["ed25519", "mldsa87-ed448-shake256"],
     }
     document.update(changes)
     (exchange / "daemon.json").write_text(json.dumps(document, sort_keys=True, separators=(",", ":")), encoding="utf-8")

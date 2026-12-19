@@ -1433,8 +1433,9 @@ observed `paused`, and exits `1` when a pause was superseded, dropped or timed
 out (`--timeout SECONDS`). `job set step=` is checked against the steps the
 runner recorded after its first attempt; `--force` publishes anyway.
 
-When the operator has an identity from `httk setup`, the request carries an
-Ed25519 signature over its canonical JSON; it is attribution, not
+When the operator has an identity from `httk setup`, the request carries a
+signature by that identity's key (Ed25519, or the post-quantum
+`mldsa87-ed448-shake256` default for newer keys) over its canonical JSON; it is attribution, not
 authorization. See [the command guide](workflow_cli.md#operator-identity).
 
 ### Applying requests now

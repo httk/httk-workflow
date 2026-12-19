@@ -13,7 +13,9 @@ from ._durations import format_duration, parse_slurm_duration
 from .errors import FormatError
 from .models import validate_budget_override, validate_step
 
-_MAX_REQUEST_SIZE = 16 * 1024
+#: The largest request or response document, in bytes: a request signed with a composite key takes about 10 KB.
+#: The mailbox, the ledger and the client cache bound what they hold by it (or by an envelope around it).
+_MAX_REQUEST_SIZE = 64 * 1024
 _REQUEST_FORMAT = "httk-workspace-command"
 _RESPONSE_FORMAT = "httk-workspace-response"
 _FORMAT_VERSION = 5
@@ -297,7 +299,7 @@ def _decode_object(data: bytes, kind: str) -> dict[str, object]:
     if type(data) is not bytes:
         raise ValueError(f"{kind} must be bytes")
     if len(data) > _MAX_REQUEST_SIZE:
-        raise ValueError(f"{kind} is too large")
+        raise ValueError(f"{kind} is too large: {len(data)} bytes, the limit is {_MAX_REQUEST_SIZE}")
     if any(data.startswith(bom) for bom in _BOMS):
         raise ValueError(f"{kind} must be UTF-8 without a BOM")
     try:
@@ -323,7 +325,7 @@ def _encode_fields(fields: dict[str, object], kind: str) -> bytes:
     except (TypeError, ValueError, UnicodeEncodeError) as exc:
         raise ValueError(f"{kind} cannot be encoded") from exc
     if len(data) > _MAX_REQUEST_SIZE:
-        raise ValueError(f"{kind} is too large")
+        raise ValueError(f"{kind} is too large: {len(data)} bytes, the limit is {_MAX_REQUEST_SIZE}")
     return data
 
 

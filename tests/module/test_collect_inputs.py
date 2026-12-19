@@ -293,14 +293,14 @@ def _reseal(tmp_path: Path, item: Any, *, signed: bool) -> None:
     import base64
 
     from httk.core.crypto import ed25519_generate_seed
-    from httk.core.project.sealing import resolve_seal_keys
+    from httk.core.project.sealing import resolve_signing_keys
 
     from httk.workflow.seals import seal_payload
 
     seed = tmp_path / "seal.seed"
     if signed and not seed.exists():
         seed.write_text(base64.b64encode(ed25519_generate_seed()).decode("ascii"), encoding="utf-8")
-    keys = resolve_seal_keys([str(seed)], project_root=tmp_path).keys if signed else ()
+    keys = resolve_signing_keys([str(seed)], project_root=tmp_path).keys if signed else ()
     record = item.record
     seal_payload(record.payload, job_id=record.job_id, job_key=record.job_key, keys=keys, durable=False)
 

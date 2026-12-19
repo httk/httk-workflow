@@ -73,7 +73,12 @@ def test_a_signed_release_covers_a_moved_file_of_a_signed_seal(tmp_path: Path) -
     assert release.signatures
     assert set(valid_job_releases(payload, read_seal(job_seal_path(payload)), ["files/runner"])) == {"files/runner"}
     document = json.loads(_record_path(payload).read_text(encoding="utf-8"))
-    assert (document["format"], document["version"], document["body"]["kind"]) == ("httk-job-release", 1, "release")
+    assert (document["format"], document["version"], document["body"]["kind"]) == ("httk-job-release", 2, "release")
+    assert (document["body"]["format"], document["body"]["version"]) == ("httk-job-release", 2)
+    seal = read_seal(job_seal_path(payload))
+    assert document["body"]["amends"] == seal.body_shake256
+    assert document["body"]["shake256"] == next(r["shake256"] for r in seal.records if r["path"] == "files/runner")
+    assert document["body"]["signers"] == list(seal.signers)
 
 
 def test_an_unsigned_release_covers_a_file_of_an_unsigned_seal(tmp_path: Path) -> None:
@@ -114,7 +119,7 @@ def _rewrite(payload: Path, change: str, keys: object) -> None:
         body["sha256"] = "1" * 64
     if change in ("amends", "sha256"):
         # Properly signed, but about another seal or other bytes.
-        record["body_sha256"], record["signatures"] = sign_seal_body(body, keys)  # type: ignore[arg-type]
+        record["body_shake256"], record["signatures"] = sign_seal_body(body, keys, format_version=2)  # type: ignore[arg-type]
     elif change == "body":
         body["size"] += 1
     elif change == "signature":

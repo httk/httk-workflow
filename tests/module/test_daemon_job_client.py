@@ -55,7 +55,7 @@ def remote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Endpo
         json.dumps(
             {
                 "format": "httk-workspace-daemon",
-                "format_version": 3,
+                "format_version": 4,
                 "protocol_version": 5,
                 "workspace_id": WORKSPACE_ID,
                 "enrollment_id": ENROLLMENT_ID,
@@ -63,6 +63,7 @@ def remote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Endpo
                 "configuration_digest": ACTIVE_DIGEST,
                 "configurations": {},
                 "request_max_age": 3600,
+                "signature_algorithms": ["ed25519", "mldsa87-ed448-shake256"],
             },
             sort_keys=True,
             separators=(",", ":"),

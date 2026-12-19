@@ -131,6 +131,11 @@ def _adapter_kind(request: Mapping[str, object]) -> str | None:
     return kind if isinstance(kind, str) and kind else None
 
 
+#: The most bytes one remote command string may have: Linux ``MAX_ARG_STRLEN`` (128 KiB) less its terminating NUL.
+#: ``ssh`` (or the ``mount`` executor) receives the command as one argument, and so does the far side's shell.
+MAX_REMOTE_COMMAND_BYTES = 128 * 1024 - 1
+
+
 def _shell_command(argv: Sequence[str], *, cwd: str | None = None) -> str:
     """Render *argv* for a shell that only ever receives one string.
 
@@ -505,12 +510,19 @@ def _remote_command(settings: Mapping[str, object], argv: Sequence[str], *, cwd:
     :param argv: The command to run on the far side.
     :param cwd: The remote working directory, or the login default when omitted.
     :return: One command string for a single remote shell.
+    :raises ValueError: If the command is longer than :data:`MAX_REMOTE_COMMAND_BYTES`, which no exec can pass.
     """
 
     command = _shell_command(_remote_httk(argv, settings), cwd=cwd)
     prelude = _remote_prelude(settings)
     if prelude:
         command = "set -e\n" + prelude + "\n" + command
+    size = len(command.encode("utf-8", "surrogateescape"))
+    if size > MAX_REMOTE_COMMAND_BYTES:
+        raise ValueError(
+            f"the remote command is {size} bytes, more than the {MAX_REMOTE_COMMAND_BYTES} one command argument can "
+            "hold (Linux MAX_ARG_STRLEN); send it as several smaller commands"
+        )
     return command
 
 

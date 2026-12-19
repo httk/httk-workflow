@@ -4,19 +4,21 @@ import base64
 import hashlib
 import json
 import shutil
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from httk.core.crypto import ed25519_generate_seed
 from httk.core.identity import identity_public_key
-from httk.core.project.sealing import seal_project, unseal_project, verify_project
+from httk.core.project.sealing import build_seal_body, seal_project, unseal_project, verify_project, write_seal
 
 from conftest import configure_identity
 from httk.workflow import Workspace, _kernel
 from httk.workflow._state import Release, StateDoc
 from httk.workflow.errors import SealedError, SealError
 from httk.workflow.manifests import payload_file_records
+from httk.workflow.project_member import WorkspaceMemberHandler
 from httk.workflow.projects import initialize_project, key_fingerprint, read_project, trusted_project_keys
 from httk.workflow.seals import (
     INVALID,
@@ -28,8 +30,9 @@ from httk.workflow.seals import (
     is_workspace_sealed,
     job_seal_path,
     read_seal,
+    recorded_job_path,
     require_cli_modifiable,
-    resolve_seal_keys,
+    resolve_signing_keys,
     seal_job,
     seal_workspace,
     unseal_job,
@@ -43,7 +46,7 @@ from httk.workflow.seals import (
 )
 from v3_helpers import cli_owner, find, state_of, submit, workspace
 
-_DOMAIN = b"httk-seal-v1\0"
+_DOMAIN = b"httk-seal-v2\0"
 _RUNNER = "#!/bin/sh\nexit 0\n"
 
 
@@ -107,7 +110,10 @@ def test_body_digest_is_deterministic_and_self_describing(tmp_path: Path) -> Non
     payload = env.payload()
     assert payload_file_records(payload) == payload_file_records(payload)
     seal = read_seal(job_seal_path(env.seal()))
-    assert hashlib.sha256(_DOMAIN + seal.body_bytes).hexdigest() == seal.body_sha256
+    assert seal.format_version == 2 and seal.body_sha256 == ""
+    assert hashlib.shake_256(_DOMAIN + seal.body_bytes).hexdigest(64) == seal.body_shake256
+    assert [{"role": item["role"], "key": item["key"]} for item in seal.signatures] == list(seal.signers)
+    assert all(isinstance(record.get("shake256"), str) for record in seal.records if record["type"] == "file")
     assert isinstance(seal, Seal) and seal.kind == "job"
 
 
@@ -164,7 +170,7 @@ def test_tampered_signature_is_invalid(tmp_path: Path) -> None:
 
 def test_missing_identity_key_leaves_project_only_signature(tmp_path: Path) -> None:
     env = _setup(tmp_path, identity=False)
-    keys = resolve_seal_keys(["project", "identity"], project_root=env.workspace.root)
+    keys = resolve_signing_keys(["project", "identity"], project_root=env.workspace.root)
     assert keys.missing_roles == ("identity",)
     assert [role for role, _seed in keys.keys] == ["project"]
     path = job_seal_path(env.seal())
@@ -176,16 +182,16 @@ def test_missing_identity_key_leaves_project_only_signature(tmp_path: Path) -> N
 def test_no_available_key_is_an_error(tmp_path: Path) -> None:
     env = _setup(tmp_path, identity=False)
     with pytest.raises(SealError):
-        resolve_seal_keys(["identity"], project_root=env.workspace.root)
+        resolve_signing_keys(["identity"], project_root=env.workspace.root)
     with pytest.raises(SealError):
-        resolve_seal_keys([], project_root=env.workspace.root)
+        resolve_signing_keys([], project_root=env.workspace.root)
 
 
 def test_seal_key_file_ref(tmp_path: Path) -> None:
     env = _setup(tmp_path, identity=False)
     seed_file = tmp_path / "extra.seed"
     seed_file.write_text(base64.b64encode(ed25519_generate_seed()).decode("ascii"), encoding="utf-8")
-    keys = resolve_seal_keys([str(seed_file)], project_root=env.workspace.root)
+    keys = resolve_signing_keys([str(seed_file)], project_root=env.workspace.root)
     assert [role for role, _seed in keys.keys] == ["file"]
 
 
@@ -415,6 +421,105 @@ def test_a_job_directory_moved_out_of_its_workspace_still_verifies(tmp_path: Pat
     assert [(entry["level"], entry["subject"]) for entry in report.entries] == [("job", env.jobs[0].job_key)]
     (loose / "files" / "runner").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     assert not verify_tree(loose, trusted_keys=trust).ok
+
+
+def _deep_entries(env: Env) -> list[dict[str, object]]:
+    """Verify the workspace deeply both ways, as ``workspace verify --deep`` and as a project member: one report."""
+
+    trust = _project_trust(env.project)
+    entries = list(verify_tree(env.workspace.root, trusted_keys=trust).entries)
+    assert list(WorkspaceMemberHandler().verify(env.workspace.root, trusted_keys=trust, deep=True)) == entries
+    return entries
+
+
+def _found(entries: list[dict[str, object]]) -> dict[tuple[object, object], tuple[object, list[tuple[str, str]]]]:
+    """Each entry's verdict and discrepancies, by level and subject."""
+
+    found: dict[tuple[object, object], tuple[object, list[tuple[str, str]]]] = {}
+    for entry in entries:
+        discrepancies = entry["discrepancies"]
+        assert isinstance(discrepancies, list)
+        found[entry["level"], entry["subject"]] = (entry["verdict"], [(d["path"], d["kind"]) for d in discrepancies])
+    return found
+
+
+def _rewrite_workspace_records(env: Env, change: Callable[[list[dict[str, object]]], object]) -> None:
+    """Re-sign the workspace seal, with the project and identity keys, over its records as *change* leaves them."""
+
+    seal = read_seal(workspace_seal_path(env.workspace))
+    records = [dict(record) for record in seal.records]
+    change(records)
+    keys = resolve_signing_keys(["project", "identity"], project_root=env.workspace.root).keys
+    body = build_seal_body("workspace", seal.subject, records, format_version=2, keys=keys)
+    write_seal(workspace_seal_path(env.workspace), body, keys)
+
+
+def test_deep_verification_reports_a_sealed_job_that_is_gone(tmp_path: Path) -> None:
+    from httk.workflow.removal import remove_jobs
+
+    env = _setup(tmp_path, jobs=2)
+    env.seal(0)
+    env.seal(1)
+    seal_workspace(env.workspace)
+    assert unseal_job(env.workspace, env.jobs[1]) is None
+    assert remove_jobs(env.workspace, [find(env.workspace, env.jobs[1].job_id)]).removed_count == 1
+
+    found = _found(_deep_entries(env))
+
+    gone = env.jobs[1].job_key
+    assert found["workspace", env.workspace.workspace_id] == (INVALID, [(gone, "missing_job")])
+    assert found["job", gone] == (INVALID, [(gone, "missing_job")])
+    assert found["job", env.jobs[0].job_key] == (VALID_TRUSTED, [])
+
+
+def test_deep_verification_follows_only_the_recorded_placement(tmp_path: Path) -> None:
+    env = _setup(tmp_path, jobs=2)
+    env.seal(0)
+    env.seal(1)
+    seal_workspace(env.workspace)
+    moved = env.jobs[1].job_key
+
+    def elsewhere(records: list[dict[str, object]]) -> None:
+        (record,) = [record for record in records if record["job_key"] == moved]
+        record["placement"] = "jobs/elsewhere"
+
+    _rewrite_workspace_records(env, elsewhere)
+
+    found = _found(_deep_entries(env))
+
+    assert found["workspace", env.workspace.workspace_id] == (INVALID, [(moved, "misplaced")])
+    assert found["job", moved] == (INVALID, [(moved, "misplaced")])
+    assert found["job", env.jobs[0].job_key] == (VALID_TRUSTED, [])
+    record = next(
+        record for record in read_seal(workspace_seal_path(env.workspace)).records if record["job_key"] == moved
+    )
+    assert recorded_job_path(env.workspace, record) is None
+    assert recorded_job_path(env.workspace, {**record, "placement": "jobs/1"}) == env.payload(1)
+
+
+@pytest.mark.parametrize("change", ["job_id", "placement", "layout"])
+def test_deep_verification_stops_at_malformed_records(tmp_path: Path, change: str) -> None:
+    env = _setup(tmp_path, jobs=2)
+    env.seal(0)
+    env.seal(1)
+    seal_workspace(env.workspace)
+
+    def malformed(records: list[dict[str, object]]) -> None:
+        if change == "job_id":  # another job's id under this job's key
+            records[0]["job_id"] = records[1]["job_id"]
+        elif change == "placement":
+            records[0]["placement"] = "jobs/../0"
+        else:
+            del records[0]["seal_sha256"]
+
+    _rewrite_workspace_records(env, malformed)
+
+    entries = _deep_entries(env)
+
+    assert _found(entries) == {
+        ("workspace", env.workspace.workspace_id): (INVALID, []),
+    }
+    assert entries[0]["reason"] == "the workspace seal has malformed or duplicate records"
 
 
 # -- unseal ordering ---------------------------------------------------------

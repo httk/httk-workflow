@@ -19,6 +19,7 @@ from httk.core.identity import (
     sign_document,
     verify_document,
 )
+from httk.core.project import manifests as core_manifests
 from httk.core.project.cli import command as project_command
 from httk.core.project.manifests import (
     INVALID,
@@ -45,6 +46,7 @@ from httk.workflow.manifests import verify_manifest
 from httk.workflow.projects import (
     PROJECT_DIRECTORY,
     PROJECT_FILE,
+    canonical_public_key,
     initialize_project,
     key_fingerprint,
     pin_project_key,
@@ -104,6 +106,17 @@ def _rekey(project: Path) -> str:
     return "ed25519:" + base64.b64encode(ed25519_public_key(seed)).decode("ascii")
 
 
+def _forge_manifest(project: Path) -> None:
+    """Sign the project manifest with whatever seed the tree holds now, as an attacker's own tool would.
+
+    httk's own writer refuses a seed that does not derive the pinned key; a holder of the tree is not bound by that.
+    """
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(core_manifests, "pinned_project_key", lambda _metadata: None)
+        create_manifest(project)
+
+
 def _write_project(project: Path, metadata: dict[str, object]) -> None:
     (project / PROJECT_DIRECTORY / PROJECT_FILE).write_text(json.dumps(metadata), encoding="utf-8")
 
@@ -154,7 +167,7 @@ def test_resigning_with_a_fresh_key_is_valid_but_not_trusted(tmp_path: Path, mon
     create_manifest(project)
     forged_key = _rekey(project)
     (project / "content.txt").write_text("tampered\n", encoding="utf-8")
-    create_manifest(project)
+    _forge_manifest(project)
 
     verification = verify_manifest(project)
     assert verification.verdict == VALID_UNKNOWN_KEY
@@ -212,14 +225,16 @@ def test_unpinned_project_reports_unknown_key_until_it_is_pinned(tmp_path: Path,
     assert "pins no key" in unpinned.reason and "pin_project_key" in unpinned.reason
 
     adopted = pin_project_key(project)
-    assert str(adopted["public_key"]).startswith("ed25519:")
+    assert adopted["public_key"] == canonical_public_key(
+        (project / PROJECT_DIRECTORY / "keys" / "project.pub").read_text()
+    )
     assert verify_manifest(project).verdict == VALID_TRUSTED
 
 
 def test_an_adopted_third_party_key_becomes_a_trust_anchor(tmp_path: Path, monkeypatch) -> None:
     project = _project(tmp_path, monkeypatch)
     collaborator = _rekey(project)
-    create_manifest(project)
+    _forge_manifest(project)
     assert verify_manifest(project).verdict == VALID_UNKNOWN_KEY
 
     metadata = _fields(trust_project_key(project, collaborator))

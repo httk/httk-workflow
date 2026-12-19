@@ -1,6 +1,5 @@
 """Mandatory identity authentication for workspace daemon documents."""
 
-import base64
 import json
 import time
 from collections.abc import Collection
@@ -9,6 +8,7 @@ from pathlib import Path
 
 from httk.core.identity import sign_document, verify_document
 
+from ._daemon_keys import canonical_public_key, canonical_signature
 from ._daemon_protocol import Request, Response, encode_request, encode_response
 
 CLOCK_SKEW_SECONDS = 7800
@@ -25,44 +25,16 @@ def _document(data: bytes) -> dict[str, object]:
     return value
 
 
-def _canonical_key(value: object, name: str) -> str:
-    """Return one canonical encoded Ed25519 public key."""
-
-    if not isinstance(value, str) or not value.startswith("ed25519:"):
-        raise ValueError(f"{name} must be a canonical Ed25519 public key")
-    encoded = value.removeprefix("ed25519:")
-    try:
-        raw = base64.b64decode(encoded, validate=True)
-    except ValueError as exc:
-        raise ValueError(f"{name} must be a canonical Ed25519 public key") from exc
-    if len(raw) != 32 or base64.b64encode(raw).decode("ascii") != encoded:
-        raise ValueError(f"{name} must be a canonical Ed25519 public key")
-    return value
-
-
-def _canonical_signature(value: object) -> str:
-    """Return one canonical encoded Ed25519 signature."""
-
-    if not isinstance(value, str):
-        raise ValueError("signature must be a canonical Ed25519 signature")
-    try:
-        raw = base64.b64decode(value, validate=True)
-    except ValueError as exc:
-        raise ValueError("signature must be a canonical Ed25519 signature") from exc
-    if len(raw) != 64 or base64.b64encode(raw).decode("ascii") != value:
-        raise ValueError("signature must be a canonical Ed25519 signature")
-    return value
-
-
 def _signed_values(document: dict[str, object], kind: str) -> tuple[str, str]:
-    """Require a valid, canonically encoded signature block."""
+    """Require a valid signature block in canonical key and signature text, of any supported algorithm."""
 
-    operator_key = _canonical_key(document.get("operator_key"), f"{kind} operator_key")
-    signature = _canonical_signature(document.get("signature"))
+    key = canonical_public_key(document.get("operator_key"), f"{kind} operator_key")
+    signature = canonical_signature(document.get("signature"), key)
     result = verify_document(document)
-    if not result.present or not result.valid or result.operator_key != operator_key:
-        raise ValueError(f"invalid {kind} signature")
-    return operator_key, signature
+    if not result.present or not result.valid or result.operator_key != key.text:
+        reason = "" if result.reason is None else f": {result.reason}"
+        raise ValueError(f"invalid {kind} signature{reason}")
+    return key.text, signature
 
 
 def _positive_integer(value: object, name: str) -> int:
@@ -174,7 +146,7 @@ def verify_response(response: Response, public_key: str) -> None:
 
     if type(response) is not Response:
         raise ValueError("response must be a Response")
-    expected = _canonical_key(public_key, "public_key")
+    expected = canonical_public_key(public_key, "public_key").text
     operator_key, _ = _signed_values(_document(encode_response(response)), "response")
     if operator_key != expected:
         raise ValueError("response operator key does not match pinned public key")

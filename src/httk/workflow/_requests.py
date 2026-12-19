@@ -330,6 +330,8 @@ def compose(
     validate_envelope(document)
     if seed_path is not None:
         document = sign_document(document, seed_path=seed_path)
+        # Again as signed: a hybrid signature adds about 10 KB, which can take a request past MAX_REQUEST_BYTES.
+        validate_envelope(document)
         _remember_verified(document)
     return document
 

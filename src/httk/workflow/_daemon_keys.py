@@ -1,16 +1,84 @@
-"""Protected response-signing key lifecycle for the workspace daemon."""
+"""Protected response-signing key lifecycle for the workspace daemon, and its canonical key and signature text.
+
+Every daemon site that compares or pins key text (request signers, the response pin, policies, bundle owners,
+job ownership) accepts only canonical ``<algorithm>:<base64>`` text of a supported algorithm and compares it by
+exact string equality, so one key has exactly one spelling.
+"""
 
 import base64
+import binascii
 import os
 import stat
+from collections.abc import Iterable
 from pathlib import Path
 
-from httk.core.crypto import ed25519_generate_seed, ed25519_public_key
+# Names a released httk-core lacks are imported inside this guard, so an older httk-core is named with its remedy
+# rather than surfacing as a bare ImportError.
+try:
+    from httk.core.crypto import (
+        PrivateKey,
+        PublicKey,
+        generate_private_key,
+        signature_algorithm_available,
+    )
+    from httk.core.format_messages import missing_backend_message
+except ImportError as _missing:
+    raise ImportError("httk-core is too old for this httk-workflow; upgrade httk-core") from _missing
 
 from . import _fs
+from ._daemon_policy import SIGNATURE_BYTES
 
 RESPONSE_SEED_NAME = "response.seed"
-_ENCODED_SEED_BYTES = 44
+#: Appended to every ownership refusal: control stays with the signing key, which a rekey renames, never moves.
+REKEY_OWNERSHIP_HINT = (
+    "after 'httk identity rekey' the old key keeps ownership, as the identity SHORT-ALGORITHM the rekey printed "
+    "(such as alice-ed25519): give job commands --operator SHORT-ALGORITHM; manager commands sign with the "
+    "default identity, so make it the default while you use them (httk identity default SHORT-ALGORITHM) and "
+    "switch back afterwards"
+)
+#: The largest response seed file: the composite's tagged text of 143 characters and a newline fit well within it.
+_MAX_SEED_FILE_BYTES = 256
+
+
+def canonical_public_key(value: object, name: str) -> PublicKey:
+    """Parse canonical public-key text, refusing every other spelling of a key.
+
+    :param value: The candidate ``<algorithm>:<base64>`` text.
+    :param name: What the value is, for the message.
+    :return: The parsed key, whose ``text`` equals *value*.
+    :raises ValueError: If *value* is not canonical key text of a supported algorithm.
+    """
+
+    if type(value) is str:
+        try:
+            key = PublicKey.from_text(value)
+        except ValueError as exc:
+            raise ValueError(f"{name} must be a canonical public key (<algorithm>:<base64>): {exc}") from None
+        if key.text == value:
+            return key
+    raise ValueError(f"{name} must be a canonical public key (<algorithm>:<base64>)")
+
+
+def canonical_signature(value: object, key: PublicKey, name: str = "signature") -> str:
+    """Return canonical base64 signature text of the length *key*'s algorithm signs.
+
+    :param value: The candidate signature text.
+    :param key: The key the signature claims to be made by.
+    :param name: What the value is, for the message.
+    :return: The signature text, unchanged.
+    :raises ValueError: If it is not canonical base64 of the algorithm's signature length.
+    """
+
+    message = f"{name} must be a canonical {key.algorithm} signature"
+    if type(value) is not str:
+        raise ValueError(message)
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(message) from exc
+    if len(raw) != SIGNATURE_BYTES[key.algorithm] or base64.b64encode(raw).decode("ascii") != value:
+        raise ValueError(message)
+    return value
 
 
 def _open_directory(path: Path) -> int:
@@ -34,19 +102,18 @@ def _open_directory(path: Path) -> int:
         raise
 
 
-def _decode_seed(data: bytes) -> bytes:
-    """Decode the one canonical base64 seed file representation."""
+def _decode_seed(data: bytes) -> PrivateKey:
+    """Decode the one canonical seed file representation: the key's seed text and an optional newline."""
 
     encoded = data[:-1] if data.endswith(b"\n") else data
-    if len(encoded) != _ENCODED_SEED_BYTES or b"\n" in encoded or b"\r" in encoded:
-        raise ValueError("daemon response seed is not canonical base64")
     try:
-        seed = base64.b64decode(encoded, validate=True)
-    except ValueError as exc:
-        raise ValueError("daemon response seed is not canonical base64") from exc
-    if len(seed) != 32 or base64.b64encode(seed) != encoded:
-        raise ValueError("daemon response seed is not a standard 32-byte Ed25519 seed")
-    return seed
+        text = encoded.decode("ascii")
+        key = PrivateKey.from_text(text)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("daemon response seed is not canonical base64 seed text") from exc
+    if key.text != text:
+        raise ValueError("daemon response seed is not canonical base64 seed text")
+    return key
 
 
 def response_seed_path(directory: Path) -> Path:
@@ -61,17 +128,28 @@ def response_seed_path(directory: Path) -> Path:
     return directory / RESPONSE_SEED_NAME
 
 
-def initialize_response_seed(directory: Path) -> Path:
+def initialize_response_seed(directory: Path, *, algorithm: str | None = None, key: PrivateKey | None = None) -> Path:
     """Exclusively create and synchronize a protected response-signing seed.
 
+    A new enrollment's key uses the default signature algorithm (the post-quantum hybrid when this installation
+    supports it; the fallback to Ed25519 logs a WARNING naming the remedy).
+
     :param directory: Existing protected daemon directory.
+    :param algorithm: The signature algorithm of a generated key, or ``None`` for the default.
+    :param key: Store this key instead of generating one (then *algorithm* must be ``None``).
     :return: Path of the newly created seed.
     :raises FileExistsError: If this enrollment already has a response seed.
+    :raises ValueError: If both *algorithm* and *key* are given.
+    :raises httk.core.crypto.SignatureAlgorithmUnavailable: If an explicit *algorithm* cannot run here.
     """
 
+    if key is None:
+        key = generate_private_key(algorithm)
+    elif algorithm is not None:
+        raise ValueError("give a response key or its algorithm, not both")
     directory_fd = _open_directory(directory)
     try:
-        data = base64.b64encode(ed25519_generate_seed()) + b"\n"
+        data = key.text.encode("ascii") + b"\n"
         descriptor = _fs.create_exclusive(_fs.anchored(directory_fd, RESPONSE_SEED_NAME), data, durable=True)
         try:
             os.fchmod(descriptor, 0o600)
@@ -82,11 +160,13 @@ def initialize_response_seed(directory: Path) -> Path:
     return response_seed_path(directory)
 
 
-def read_response_seed(path: Path) -> bytes:
+def read_response_seed(path: Path) -> PrivateKey:
     """Read and validate one protected response-signing seed without symlinks.
 
+    An existing Ed25519 seed (bare base64) keeps working; a composite seed is its tagged seed text.
+
     :param path: Absolute response seed path.
-    :return: Raw 32-byte Ed25519 seed.
+    :return: The response-signing private key.
     :raises OSError: If the seed cannot be opened safely.
     :raises ValueError: If its type, mode, ownership, or encoding is invalid.
     """
@@ -109,13 +189,13 @@ def read_response_seed(path: Path) -> bytes:
         if information.st_uid != os.geteuid():
             raise ValueError("daemon response seed must be owned by the daemon user")
         data = bytearray()
-        while len(data) <= _ENCODED_SEED_BYTES + 1:
-            chunk = os.read(descriptor, _ENCODED_SEED_BYTES + 2 - len(data))
+        while len(data) <= _MAX_SEED_FILE_BYTES:
+            chunk = os.read(descriptor, _MAX_SEED_FILE_BYTES + 1 - len(data))
             if not chunk:
                 break
             data.extend(chunk)
-            if len(data) > _ENCODED_SEED_BYTES + 1:
-                raise ValueError("daemon response seed is too large")
+        if len(data) > _MAX_SEED_FILE_BYTES:
+            raise ValueError("daemon response seed is too large")
         return _decode_seed(bytes(data))
     finally:
         if descriptor >= 0:
@@ -123,20 +203,62 @@ def read_response_seed(path: Path) -> bytes:
         os.close(directory_fd)
 
 
+def require_response_signing(path: Path) -> PrivateKey:
+    """Read the response seed and require that this installation can sign with its algorithm.
+
+    The daemon runs this before it serves anything, so a host whose ``cryptography`` cannot run the key's
+    algorithm stops with the remedy instead of refusing every request.
+
+    :param path: Protected response seed path.
+    :return: The response-signing private key.
+    :raises OSError: If the seed cannot be opened safely.
+    :raises ValueError: If the seed is invalid or its algorithm cannot sign here.
+    """
+
+    key = read_response_seed(path)
+    if not signature_algorithm_available(key.algorithm):
+        raise ValueError(missing_backend_message(key.algorithm, operation="signing daemon responses with"))
+    return key
+
+
+def require_request_verification(authorized_keys: Iterable[str]) -> None:
+    """Require that this installation can verify a request signed by every authorized key.
+
+    The daemon runs this before it serves anything, beside :func:`require_response_signing`: a request it cannot
+    verify would otherwise be discarded unanswered, so that its client waits in vain.
+
+    :param authorized_keys: The policy's canonical authorized keys.
+    :raises ValueError: If an authorized key's algorithm cannot run here, naming the remedy.
+    """
+
+    for algorithm in sorted({key.partition(":")[0] for key in authorized_keys}):
+        if not signature_algorithm_available(algorithm):
+            raise ValueError(
+                missing_backend_message(algorithm, operation="verifying the requests of authorized keys of")
+                + "; or remove those keys from authorized_keys"
+            )
+
+
 def response_public_key(path: Path) -> str:
     """Return the canonical public key for a validated response seed.
 
     :param path: Protected response seed path.
-    :return: Canonical ``ed25519:`` public key.
+    :return: Canonical ``<algorithm>:<base64>`` public key.
+    :raises httk.core.crypto.SignatureAlgorithmUnavailable: If this installation cannot derive the key.
     """
 
-    return "ed25519:" + base64.b64encode(ed25519_public_key(read_response_seed(path))).decode("ascii")
+    return read_response_seed(path).public_key.text
 
 
 __all__ = [
+    "REKEY_OWNERSHIP_HINT",
     "RESPONSE_SEED_NAME",
+    "canonical_public_key",
+    "canonical_signature",
     "initialize_response_seed",
     "read_response_seed",
+    "require_request_verification",
+    "require_response_signing",
     "response_public_key",
     "response_seed_path",
 ]

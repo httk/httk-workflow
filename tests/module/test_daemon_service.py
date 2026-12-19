@@ -18,12 +18,14 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from httk.core.identity import identity_public_key
+from httk.core.crypto import ED25519, MLDSA87_ED448_SHAKE256, generate_private_key, signature_algorithm_available
+from httk.core.identity import add_identity, identity_public_key, rekey_identity, set_default_identity
 
-from httk.workflow import _daemon_auth, _daemon_state, _kernel
+from httk.workflow import _daemon_auth, _daemon_keys, _daemon_state, _kernel
 from httk.workflow import _daemon_service as service_module
 from httk.workflow._daemon_activation import activation_document
 from httk.workflow._daemon_auth import CLOCK_SKEW_SECONDS, sign_request, verify_response
+from httk.workflow._daemon_client import decode_matching_response
 from httk.workflow._daemon_keys import initialize_response_seed, response_public_key, response_seed_path
 from httk.workflow._daemon_mailbox import MailboxDirectory
 from httk.workflow._daemon_policy import ApprovedLauncher, Policy
@@ -33,6 +35,12 @@ from httk.workflow._daemon_slurm import Observation, SchedulerError, SlurmGatewa
 from httk.workflow._daemon_state import Ledger, LedgerError
 from httk.workflow._death import ProcessIdentity
 from httk.workflow.workspace import Workspace
+
+#: Tests that create or check composite keys: the backend (cryptography>=48 with OpenSSL >= 3.5) is optional.
+_COMPOSITE = pytest.mark.skipif(
+    not signature_algorithm_available(MLDSA87_ED448_SHAKE256),
+    reason="needs the composite signature backend (cryptography>=48 with OpenSSL >= 3.5)",
+)
 
 WORKSPACE_ID = "12345678-1234-1234-1234-123456789abc"
 ENROLLMENT_ID = "0123456789abcdef0123456789abcdef"
@@ -212,6 +220,12 @@ def _read(broker: Broker, request: Request) -> Response:
     return response
 
 
+def _unsigned(response: Response) -> Response:
+    """The authenticated answer of a verified response: a replay re-signs it, and composite signatures differ."""
+
+    return replace(response, signature=None)
+
+
 def _capture_run_error(arguments: argparse.Namespace, errors: list[BaseException]) -> None:
     try:
         service_module._run(arguments)
@@ -303,6 +317,58 @@ def test_only_the_starting_key_controls_its_manager(tmp_path: Path) -> None:
         stack.close()
 
 
+def test_after_an_identity_rekey_the_old_identity_controls_its_manager_as_the_default(tmp_path: Path) -> None:
+    add_identity("alice", "Alice Operator", "alice@example.test", make_default=True, algorithm=ED25519)
+    old_key = identity_public_key()
+
+    def signed(number: int, operation: str, handle: str | None = None) -> Request:
+        # Manager commands sign with the default identity (seed_path=None), as `httk manager` does.
+        intent = Request(
+            f"{number:032x}",
+            WORKSPACE_ID,
+            operation,
+            profile="cpu" if operation == "start_manager" else None,
+            handle=handle,
+            enrollment_id=ENROLLMENT_ID,
+            configuration_digest=_policy(tmp_path).configuration_digest("cpu") if handle is None else None,
+        )
+        return sign_request(intent, seed_path=None)
+
+    start = signed(1, "start_manager")
+    old = str(rekey_identity("alice", algorithm=ED25519)["old_short"])
+    new_key = identity_public_key()
+    assert old_key is not None and new_key is not None and new_key != old_key
+    policy = replace(_policy(tmp_path), authorized_keys=(old_key, new_key))
+    stack, broker, _ = _open(tmp_path, policy)
+    gateway = broker.gateway
+    assert isinstance(gateway, RecordingGateway)
+    try:
+        _publish(broker, start)
+        broker.process_once(threading.Event())
+        handle = _read(broker, start).handle
+        assert handle is not None and gateway.operator_keys == [old_key]
+
+        # The rekeyed default identity does not own the manager; the refusal names the mechanism that does.
+        foreign = [signed(2, "manager_status", handle), signed(3, "cancel_manager", handle)]
+        for request in foreign:
+            _publish(broker, request)
+        broker.process_once(threading.Event())
+        for request in foreign:
+            refused = _read(broker, request)
+            assert (refused.outcome, refused.reason) == ("refused", "not_owner")
+            assert refused.detail is not None and "httk identity default SHORT-ALGORITHM" in refused.detail
+        assert gateway.statuses == [] and gateway.cancellations == []
+
+        set_default_identity(old)
+        owned = [signed(4, "manager_status", handle), signed(5, "cancel_manager", handle)]
+        for request in owned:
+            _publish(broker, request)
+        broker.process_once(threading.Event())
+        assert [_read(broker, request).outcome for request in owned] == ["status", "cancel_requested"]
+    finally:
+        stack.close()
+
+
 def test_completed_old_configuration_replays_but_new_and_received_old_starts_refuse(tmp_path: Path) -> None:
     old_policy = _policy(tmp_path)
     stack, broker, ledger = _open(tmp_path, old_policy)
@@ -321,7 +387,7 @@ def test_completed_old_configuration_replays_but_new_and_received_old_starts_ref
         gateway.policy = current_policy
         _publish(broker, completed)
         broker.process_once(threading.Event())
-        assert _read(broker, completed) == original_response
+        assert _unsigned(_read(broker, completed)) == _unsigned(original_response)
         assert len(gateway.submissions) == 1
 
         stale = _request(
@@ -826,7 +892,7 @@ def test_scheduler_failure_detail_is_signed_logged_and_replayed(
         assert f"daemon_request request_id={start.request_id} operation=start_manager outcome=uncertain" in caplog.text
         _publish(broker, start)
         broker.process_once(threading.Event())
-        assert _read(broker, start) == response
+        assert _unsigned(_read(broker, start)) == _unsigned(response)
     finally:
         stack.close()
 
@@ -1710,6 +1776,42 @@ def test_recovery_answers_a_crashed_submission_and_a_late_winner_keeps_the_sched
         stack.close()
 
 
+@_COMPOSITE
+def test_two_instances_publish_one_answer_that_the_client_accepts_from_either(tmp_path: Path) -> None:
+    policy = _policy(tmp_path)
+    stack, first, _ = _open(tmp_path, policy)
+    second = _instance(first)
+    public_key = response_public_key(first.response_seed)
+    assert public_key.startswith("mldsa87-ed448-shake256:")  # a new enrollment's default response key
+    start = _request(tmp_path, 1, "start_manager", profile="cpu")
+    name = f"{start.request_id}.json"
+    try:
+        _publish(first, start)
+        first.process_once(threading.Event())
+        installed = first.responses.read(name)
+        # The client's request is still published (a retry), so the other instance answers it as well.
+        _publish(second, start)
+        second.process_once(threading.Event())
+        reinstalled = second.responses.read(name)
+        assert installed != reinstalled  # composite signatures are randomized
+        answers = [decode_matching_response(data, start, public_key=public_key) for data in (installed, reinstalled)]
+        assert answers[0].outcome == "submitted" and _submissions(first, second) == 1
+        assert _unsigned(answers[0]) == _unsigned(answers[1])
+    finally:
+        stack.close()
+
+
+@_COMPOSITE
+def test_a_response_key_that_cannot_sign_here_stops_the_daemon_with_the_remedy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = _policy(tmp_path)
+    _open(tmp_path, policy)[0].close()
+    monkeypatch.setattr(_daemon_keys, "signature_algorithm_available", lambda name: name == "ed25519")
+    with pytest.raises(ValueError, match="signing daemon responses with mldsa87-ed448-shake256 needs cryptography"):
+        _open(tmp_path, policy, initialize=False)
+
+
 def test_a_refusal_decided_by_a_crashed_instance_is_published_by_another(tmp_path: Path, hook: Any) -> None:
     policy = _policy(tmp_path)
     stack, first, _ = _open(tmp_path, policy)
@@ -2535,3 +2637,23 @@ def test_a_manager_retired_by_another_instance_during_observation_is_skipped(
         assert [call[2] for call in gateway.statuses[checked:]] == [_read(broker, second_request).handle]
     finally:
         stack.close()
+
+
+@_COMPOSITE
+def test_an_authorized_key_whose_requests_cannot_be_verified_here_stops_the_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = _policy(tmp_path)
+    _open(tmp_path, policy)[0].close()
+    # An Ed25519 response key, which signs anywhere, and a composite authorized key.
+    response_seed_path(policy.daemon).unlink()
+    initialize_response_seed(policy.daemon, algorithm=ED25519)
+    composite = generate_private_key(MLDSA87_ED448_SHAKE256).public_key.text
+    policy = replace(policy, authorized_keys=(*policy.authorized_keys, composite))
+    _open(tmp_path, policy, initialize=False)[0].close()
+    monkeypatch.setattr(_daemon_keys, "signature_algorithm_available", lambda name: name == "ed25519")
+    with pytest.raises(
+        ValueError,
+        match=r"verifying the requests of authorized keys of mldsa87-ed448-shake256 needs cryptography.*; or remove",
+    ):
+        _open(tmp_path, policy, initialize=False)

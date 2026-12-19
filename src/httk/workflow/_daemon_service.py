@@ -23,7 +23,13 @@ from . import _kernel
 from ._daemon_activation import activation_document, read_active_snapshot, verify_active_snapshot
 from ._daemon_auth import CLOCK_SKEW_SECONDS, check_request_time, sign_response, verify_request
 from ._daemon_jobs import JobExecutor
-from ._daemon_keys import read_response_seed, response_seed_path
+from ._daemon_keys import (
+    REKEY_OWNERSHIP_HINT,
+    read_response_seed,
+    require_request_verification,
+    require_response_signing,
+    response_seed_path,
+)
 from ._daemon_mailbox import MAX_DIRECTORY_ENTRIES, MAX_SCANNED_ENTRIES, MailboxDirectory
 from ._daemon_policy import Policy, _open_directory, load_policy
 from ._daemon_protocol import Request, Response, decode_request, encode_response, request_digest
@@ -289,7 +295,8 @@ class Broker:
         was published, stays in the ledger and ``managers.json``; at most once an hour, older history is retired
         (:meth:`httk.workflow._daemon_state.Ledger.retire`), which frees its quota slots. ``None`` never retires.
         A request is never retired while a replay of it could still be accepted (its lifetime plus clock skew).
-    :raises ValueError: If the response seed is invalid or *history_days* is not a finite non-negative number.
+    :raises ValueError: If the response seed is invalid or cannot sign here, an authorized key's requests cannot be
+        verified here, or *history_days* is not a finite non-negative number.
     """
 
     def __init__(
@@ -317,7 +324,8 @@ class Broker:
             or history_days < 0
         ):
             raise ValueError("history_days must be a finite non-negative number or None")
-        read_response_seed(response_seed)
+        require_response_signing(response_seed)
+        require_request_verification(policy.authorized_keys)
         self.policy = policy
         self.gateway = gateway
         self.ledger = ledger
@@ -378,9 +386,12 @@ class Broker:
     def _publish(self, publication: str, request: Request, response: Response) -> None:
         """Sign a response, install it while its request is still published, then consume the request.
 
-        Signing is deterministic, so every instance publishes identical bytes. The request is looked up by
-        name just before the installation: when the client already consumed the response and removed its
-        request, a late instance installs nothing. A response name the client blocked (a directory there) is
+        Two instances serving one request may both sign and install a response, and their bytes can differ: a
+        composite signature is randomized. A client never compares bytes; it verifies the signature against the
+        pinned key and then compares the authenticated fields with its request
+        (:func:`httk.workflow._daemon_client.decode_matching_response`), so whichever installation it reads is
+        accepted on its merits. The request is looked up by name just before the installation: when the client
+        already consumed the response and removed its request, a late instance installs nothing. A response name the client blocked (a directory there) is
         logged and its request discarded: the exchange is client territory and must not stop the daemon.
         """
 
@@ -597,7 +608,9 @@ class Broker:
         # Only the key that signed the start controls the manager. Every admitted start was verified, so its stored
         # request carries the key; a stored start without one (none is known) would be controlled by any key.
         if manager.request.operator_key is not None and manager.request.operator_key != request.operator_key:
-            return self._refuse(entry, "not_owner", "only the key that started the manager may control it")
+            return self._refuse(
+                entry, "not_owner", f"only the key that started the manager may control it; {REKEY_OWNERSHIP_HINT}"
+            )
 
         if request.operation == "manager_status":
             try:
@@ -1135,6 +1148,10 @@ def _run(arguments: argparse.Namespace) -> int:
             f"daemon response seed is missing or invalid; reconcile outstanding manager jobs with squeue and scancel, "
             f"then remove (or move aside) {policy.daemon} and run 'httk daemon init'"
         ) from exc
+    # Preflight: a response key this installation cannot sign with, or an authorized key whose requests it cannot
+    # verify, stops the daemon here, with the remedy.
+    require_response_signing(seed)
+    require_request_verification(policy.authorized_keys)
 
     stop = threading.Event()
 

@@ -32,7 +32,6 @@ the client's UUID as ``exchange_name`` (from :func:`exchange_names`) when it
 publishes.
 """
 
-import base64
 import contextlib
 import dataclasses
 import hashlib
@@ -48,6 +47,7 @@ from pathlib import Path, PurePosixPath
 from typing import Self
 
 from httk.workflow import _fs
+from httk.workflow._daemon_keys import canonical_public_key
 from httk.workflow._job import MAX_JOB_BYTES, JobDefinition
 from httk.workflow._kernel import UNOWNED_STATES, OwnedJob, Owner
 from httk.workflow._util import json_bytes, utc_now
@@ -338,15 +338,10 @@ class BundleManifest:
             raise BundleError("members must be BundleMember values")
         _check_tree(self.members)
         if self.owner_key is not None:
-            if not isinstance(self.owner_key, str) or not self.owner_key.startswith("ed25519:"):
-                raise BundleError("owner_key must be a canonical Ed25519 public key")
-            encoded = self.owner_key.removeprefix("ed25519:")
             try:
-                raw = base64.b64decode(encoded, validate=True)
+                canonical_public_key(self.owner_key, "owner_key")
             except ValueError as exc:
-                raise BundleError("owner_key must be a canonical Ed25519 public key") from exc
-            if len(raw) != 32 or base64.b64encode(raw).decode("ascii") != encoded:
-                raise BundleError("owner_key must be a canonical Ed25519 public key")
+                raise BundleError(str(exc)) from None
 
     def as_mapping(self) -> dict[str, object]:
         """Return the document as written to ``bundle.json``.

@@ -51,7 +51,7 @@ def _endpoint(tmp_path: Path) -> Endpoint:
     assert public_key is not None
     document = {
         "format": "httk-workspace-daemon",
-        "format_version": 3,
+        "format_version": 4,
         "protocol_version": 5,
         "workspace_id": WORKSPACE_ID,
         "enrollment_id": ENROLLMENT_ID,
@@ -59,6 +59,7 @@ def _endpoint(tmp_path: Path) -> Endpoint:
         "configuration_digest": ACTIVE_CONFIGURATION_DIGEST,
         "configurations": {"cpu": {"digest": CONFIGURATION_DIGEST, "settings": {}}},
         "request_max_age": 3600,
+        "signature_algorithms": ["ed25519", "mldsa87-ed448-shake256"],
     }
     (exchange / "daemon.json").write_text(json.dumps(document, sort_keys=True, separators=(",", ":")), encoding="utf-8")
     return Endpoint(exchange, WORKSPACE_ID, ENROLLMENT_ID, public_key)

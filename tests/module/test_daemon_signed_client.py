@@ -11,12 +11,26 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from httk.core.identity import add_identity, identity_key_paths, identity_public_key, set_default_identity
+from httk.core.crypto import ED25519, MLDSA87_ED448_SHAKE256, generate_private_key, signature_algorithm_available
+from httk.core.identity import (
+    add_identity,
+    identity_key_paths,
+    identity_public_key,
+    rekey_identity,
+    resolve_operator_identity,
+    set_default_identity,
+)
 
 import httk.workflow._daemon_client as client_module
 from httk.workflow._daemon_auth import sign_response
 from httk.workflow._daemon_client import Endpoint, decode_matching_response, prepare_job_request, prepare_request
 from httk.workflow._daemon_protocol import Request, Response, encode_request, encode_response, request_digest
+
+#: Tests that create or check composite keys: the backend (cryptography>=48 with OpenSSL >= 3.5) is optional.
+_COMPOSITE = pytest.mark.skipif(
+    not signature_algorithm_available(MLDSA87_ED448_SHAKE256),
+    reason="needs the composite signature backend (cryptography>=48 with OpenSSL >= 3.5)",
+)
 
 REQUEST_ID = "0123456789abcdef0123456789abcdef"
 WORKSPACE_ID = "12345678-1234-1234-1234-123456789abc"
@@ -49,7 +63,7 @@ def endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Endpoint:
 def _write_endpoint(exchange: Path, public_key: str, **changes: object) -> None:
     document: dict[str, object] = {
         "format": "httk-workspace-daemon",
-        "format_version": 3,
+        "format_version": 4,
         "protocol_version": 5,
         "workspace_id": WORKSPACE_ID,
         "enrollment_id": ENROLLMENT_ID,
@@ -57,6 +71,7 @@ def _write_endpoint(exchange: Path, public_key: str, **changes: object) -> None:
         "configuration_digest": ACTIVE_CONFIGURATION_DIGEST,
         "configurations": {"cpu": {"digest": CONFIGURATION_DIGEST, "settings": {}}},
         "request_max_age": 3600,
+        "signature_algorithms": ["ed25519", "mldsa87-ed448-shake256"],
     }
     document.update(changes)
     (exchange / "daemon.json").write_text(json.dumps(document, sort_keys=True, separators=(",", ":")), encoding="utf-8")
@@ -121,6 +136,7 @@ def test_prepare_request_reuses_exact_signature_without_resigning(
     assert envelope["binding"]["daemon_public_key"] == endpoint.public_key
 
 
+@_COMPOSITE
 def test_prepare_request_retry_is_exact_across_processes(endpoint: Endpoint, tmp_path: Path) -> None:
     settings_path = tmp_path / "daemon.json"
     settings_path.write_text(json.dumps(_settings(endpoint)), encoding="utf-8")
@@ -148,6 +164,8 @@ def test_prepare_request_retry_is_exact_across_processes(endpoint: Endpoint, tmp
     time.sleep(0.01)
     second = subprocess.run(command, check=True, capture_output=True).stdout
 
+    # The default identity is composite and its signatures are randomized: only the cache makes the retry exact.
+    assert json.loads(first)["operator_key"].startswith("mldsa87-ed448-shake256:")
     assert first == second
 
 
@@ -449,3 +467,126 @@ def test_job_response_must_name_the_original_command(endpoint: Endpoint, tmp_pat
 
     with pytest.raises(ValueError, match="command_id"):
         decode_matching_response(encode_response(response), request, public_key=endpoint.require_daemon()[1])
+
+
+def _cache_record() -> Path:
+    return Path(os.environ["HTTK_DATA_HOME"]) / "daemon-requests" / ENROLLMENT_ID / REQUEST_ID / "record"
+
+
+def _composite_daemon(endpoint: Endpoint, tmp_path: Path) -> tuple[Endpoint, Path]:
+    """Re-enroll the endpoint's daemon with a composite response key; return the pinned endpoint and its seed."""
+
+    seed = tmp_path / "composite-response.seed"
+    seed.write_text(generate_private_key(MLDSA87_ED448_SHAKE256).text + "\n", encoding="ascii")
+    seed.chmod(0o600)
+    public_key = identity_public_key(seed)
+    assert public_key is not None
+    _write_endpoint(endpoint.exchange, public_key)
+    return replace(endpoint, public_key=public_key), seed
+
+
+@_COMPOSITE
+def test_composite_signed_request_cache_is_bounded_when_written_and_read(
+    endpoint: Endpoint, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    endpoint, _seed_path = _composite_daemon(endpoint, tmp_path)
+    signed = prepare_request(endpoint, _intent())
+    assert signed.operator_key is not None and signed.operator_key.startswith("mldsa87-ed448-shake256:")
+    envelope = _cache_record().read_bytes()
+    assert 16 * 1024 < len(envelope) < client_module._MAX_CACHE_DOCUMENT_BYTES
+    assert prepare_request(endpoint, _intent()) == signed
+
+    monkeypatch.setattr(client_module, "_MAX_CACHE_DOCUMENT_BYTES", len(envelope) - 1)
+    with pytest.raises(ValueError, match="corrupt"):
+        prepare_request(endpoint, _intent())
+    other = replace(_intent(), request_id="1" * 32)
+    with pytest.raises(ValueError, match=f"cache envelope is {len(envelope)} bytes, more than"):
+        prepare_request(endpoint, other)
+    assert not (_cache_record().parent.parent / other.request_id / "record").exists()
+
+
+def test_a_cached_manager_request_is_retried_after_a_rekey_with_the_old_identity_as_default(
+    endpoint: Endpoint,
+) -> None:
+    signed = prepare_request(endpoint, _intent())
+    old = str(rekey_identity("first", algorithm=ED25519)["old_short"])
+    # Manager commands sign with the default identity: the hint names the command that selects it.
+    with pytest.raises(
+        ValueError,
+        match=rf"signer conflicts.*signed by identity '{old}': make it the default identity for the retry "
+        rf"\(httk identity default {old}\), then switch back",
+    ):
+        prepare_request(endpoint, _intent())
+    set_default_identity(old)
+    assert prepare_request(endpoint, _intent()) == signed
+
+
+def test_a_cached_job_request_is_retried_after_a_rekey_with_the_old_identity_as_operator(
+    endpoint: Endpoint,
+) -> None:
+    signed = prepare_job_request(endpoint, _job_intent())
+    old = str(rekey_identity("first", algorithm=ED25519)["old_short"])
+    with pytest.raises(ValueError, match=f"signer conflicts.*signed by identity '{old}': retry with --operator {old}"):
+        prepare_job_request(endpoint, _job_intent())
+    # What --operator OLD resolves to.
+    seed_path = resolve_operator_identity(old).seed_path
+    assert seed_path == identity_key_paths(old)[0]
+    assert prepare_job_request(endpoint, _job_intent(), seed_path=seed_path) == signed
+
+
+def test_unknown_signer_retry_names_the_rekey_remedy(endpoint: Endpoint, tmp_path: Path) -> None:
+    prepare_request(endpoint, _intent())
+    seed_path, _ = identity_key_paths("first")
+    seed_path.write_text(generate_private_key(ED25519).text + "\n", encoding="ascii")
+    with pytest.raises(
+        ValueError,
+        match="signed by another key: after 'httk identity rekey' the old key is the identity SHORT-ALGORITHM the "
+        r"rekey printed: make it the default identity for the retry \(httk identity default SHORT-ALGORITHM\)",
+    ):
+        prepare_request(endpoint, _intent())
+
+
+@_COMPOSITE
+@pytest.mark.parametrize("version", [3, 4])
+def test_daemon_without_the_signing_algorithm_refuses_before_signing(endpoint: Endpoint, version: int) -> None:
+    public_key = endpoint.require_daemon()[1]
+    _write_endpoint(endpoint.exchange, public_key, format_version=version, signature_algorithms=["ed25519"])
+    if version == 3:  # written before daemons published the member: such a daemon verifies Ed25519 only
+        path = endpoint.exchange / "daemon.json"
+        value = json.loads(path.read_text(encoding="utf-8"))
+        del value["signature_algorithms"]
+        path.write_text(json.dumps(value), encoding="utf-8")
+    assert client_module.read_daemon(endpoint.exchange)["signature_algorithms"] == ("ed25519",)
+    with pytest.raises(
+        ValueError,
+        match=r"signature algorithm 'mldsa87-ed448-shake256' is not supported by the daemon at .*"
+        r"\(it verifies: ed25519\); the daemon probably runs an older httk: upgrade httk",
+    ):
+        prepare_request(endpoint, _intent())
+    assert not _cache_record().exists()
+
+    add_identity("legacy", "Legacy Operator", "legacy@example.test", algorithm=ED25519)
+    signed = prepare_request(endpoint, _intent(), seed_path=identity_key_paths("legacy")[0])
+    assert signed.operator_key is not None and signed.operator_key.startswith("ed25519:")
+
+
+@_COMPOSITE
+def test_composite_daemon_key_needs_a_local_backend_to_verify_responses(
+    endpoint: Endpoint, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    composite, seed = _composite_daemon(endpoint, tmp_path)
+    public_key = composite.require_daemon()[1]
+    add_identity("legacy", "Legacy Operator", "legacy@example.test", algorithm=ED25519)
+    legacy_seed = identity_key_paths("legacy")[0]
+    with monkeypatch.context() as patch:
+        patch.setattr(client_module, "signature_algorithm_available", lambda name: name == ED25519)
+        with pytest.raises(ValueError, match="verifying the daemon's responses with mldsa87-ed448-shake256 needs"):
+            prepare_request(composite, _intent(), seed_path=legacy_seed)
+    assert not _cache_record().exists()
+
+    signed = prepare_request(composite, _intent(), seed_path=legacy_seed)
+    response = sign_response(
+        Response(REQUEST_ID, WORKSPACE_ID, ENROLLMENT_ID, request_digest(signed), "submitted", handle="d" * 32),
+        seed_path=seed,
+    )
+    assert decode_matching_response(encode_response(response), signed, public_key=public_key) == response

@@ -38,6 +38,7 @@ from .._logging import LOG_LEVELS, configure_logging
 from .._manager_scheduling import current_step
 from .._state import TERMINAL_STATES, read_state_unowned
 from .._util import utc_now
+from ..adapter_runtime import MAX_REMOTE_COMMAND_BYTES
 from ..adapters import (
     REMOTE_JOB_DELETE_COMMAND,
     REMOTE_JOB_LIST_COMMAND,
@@ -82,6 +83,7 @@ from ..models import (
     is_workflow_id,
     normalize_placement,
     parse_job_key,
+    parse_placement_text,
     placement_text,
 )
 from ..registry import WorkspaceBinding
@@ -1058,6 +1060,11 @@ def _prepare_job_requests(
         document = _request_document(ref, action, operator or selected.label, reason, options)
         if selected.seed_path is not None:
             document = sign_document(document, seed_path=selected.seed_path)
+            try:
+                # As signed, before anything is posted: a hybrid signature can take it past the request bound.
+                _requests.validate_envelope(document)
+            except FormatError as exc:
+                raise ValueError(f"the signed request for {ref.job_key} is invalid: {exc}; nothing was posted") from exc
         # Verified here; serving exactly these bytes skips a second check.
         _requests._remember_verified(document)
         prepared.append((ref, document))
@@ -1258,9 +1265,7 @@ def _post_requests(arguments: argparse.Namespace, context: CLIContext) -> int:
         if stderr:
             sys.stderr.write(stderr)
         if status and not stdout:
-            raise RuntimeError(
-                f"remote request envelope build failed (exit {status}); see the relayed remote error above"
-            )
+            raise RuntimeError(f"remote request failed (exit {status}); see the relayed remote error above")
         return status
     _refuse_request_id(arguments)
     ensure_identity_key(identity)
@@ -1576,9 +1581,9 @@ def request_remote_job_result(
         argv.append("--tree")
     argv.extend(arguments.job_id)
     result = invoke(argv)
-    stderr = str(result.get("stderr", ""))
-    if result.get("returncode") != 0:
-        return int(result.get("returncode", 1) or 1), "", stderr
+    code, stderr = _remote_status(result)
+    if code != 0:
+        return code, "", stderr
     try:
         document = json.loads(str(result.get("stdout", "")))
     except json.JSONDecodeError as exc:
@@ -1586,30 +1591,247 @@ def request_remote_job_result(
     if not isinstance(document, dict):
         raise ValueError("remote did not return a valid request-envelopes document")
     envelopes = _validate_remote_envelopes(document, arguments, identity.label)
-    publish = [*REMOTE_JOB_PUBLISH_REQUESTS_COMMAND, f"--workspace={remote_name}"]
-    for envelope in envelopes:
-        signed = envelope if identity.seed_path is None else sign_document(envelope, seed_path=identity.seed_path)
-        publish.append(f"--document={json.dumps(signed, separators=(',', ':'))}")
-    if arguments.wait:
-        publish.append("--wait")
-    if arguments.timeout is not None:
-        publish.append(f"--timeout={arguments.timeout}")
+    signed = _signed_envelopes(envelopes, identity)
+    documents = [f"--document={json.dumps(item, separators=(',', ':'))}" for item in signed]
+    options = []
     if getattr(arguments, "no_durable", False):
-        publish.append("--no-durable")
+        options.append("--no-durable")
     if tree:
-        publish.append("--sequential")
-    published = invoke(publish)
-    return (
-        int(published.get("returncode", 0) or 0),
-        str(published.get("stdout", "")),
-        stderr + str(published.get("stderr", "")),
-    )
+        options.append("--sequential")
+    # Every envelope is checked as signed, and every batch sized, before the first command is sent.
+    batches = _document_batches(documents) or [[]]
+    publish = [*REMOTE_JOB_PUBLISH_REQUESTS_COMMAND, f"--workspace={remote_name}"]
+    if len(batches) > 1:
+        return _publish_in_batches(
+            invoke, publish, batches, options, signed, wait=arguments.wait, timeout=arguments.timeout, stderr=stderr
+        )
+    command = [*publish, *batches[0], *options]
+    if arguments.wait:
+        command.append("--wait")
+    if arguments.timeout is not None:
+        command.append(f"--timeout={arguments.timeout}")
+    published = invoke(command)
+    code, error = _remote_status(published)
+    return code, str(published.get("stdout", "")), stderr + error
+
+
+def _remote_status(result: Mapping[str, Any]) -> tuple[int, str]:
+    """Return the exit status and standard error of one remote command, as its adapter reported them.
+
+    :param result: The adapter's ``invoke`` result.
+    :return: The status, and the standard error. 0 and 1 are the request verbs' ordinary outcomes; any other (2 or
+        more, or a negative signal number) is a failure its caller propagates at once. A result without an integer
+        status counts as exit 2, said on standard error, so a failure never passes for a success.
+    """
+
+    code, stderr = result.get("returncode"), str(result.get("stderr", ""))
+    if type(code) is not int:
+        return 2, stderr + "the remote command's result has no exit status\n"
+    return code, stderr
+
+
+#: Starts the last line of a posting command run with ``--report-pending``: the pause requests it left pending.
+_PENDING_PREFIX = "pending-requests: "
+
+
+def _pending_requests(stdout: str, batch: Sequence[Mapping[str, object]]) -> tuple[str, list[Mapping[str, object]]]:
+    """Split a ``--report-pending`` posting command's output into what it reports and the requests left pending.
+
+    :param stdout: The command's standard output.
+    :param batch: The documents that command posted.
+    :return: The output without its pending line, and the documents of the pending requests, in posting order.
+    :raises ValueError: If the pending line is missing or names a request the command did not post.
+    """
+
+    head, _, last = stdout.rstrip("\n").rpartition("\n")
+    if not last.startswith(_PENDING_PREFIX):
+        raise ValueError("the far side did not report which posted requests are pending")
+    try:
+        pending = json.loads(last.removeprefix(_PENDING_PREFIX))
+    except json.JSONDecodeError as exc:
+        raise ValueError("the far side reported its pending requests malformed") from exc
+    posted = {str(document["request_id"]) for document in batch}
+    if not isinstance(pending, list) or not all(type(item) is str and item in posted for item in pending):
+        raise ValueError("the far side reported pending requests it was not sent")
+    return (head + "\n" if head else ""), [document for document in batch if document["request_id"] in pending]
+
+
+def _signed_envelopes(envelopes: Sequence[Mapping[str, object]], identity: OperatorIdentity) -> list[dict[str, object]]:
+    """Sign every envelope and check each, as signed, exactly as the far side checks it before posting any.
+
+    :param envelopes: The validated unsigned envelopes, in serving order.
+    :param identity: The signing identity; one without a key leaves the envelopes unsigned.
+    :return: The documents to post, in order.
+    :raises ValueError: If a signed document is invalid, such as larger than
+        :data:`httk.workflow._requests.MAX_REQUEST_BYTES` once signed; nothing is then sent.
+    """
+
+    signed: list[dict[str, object]] = []
+    for index, envelope in enumerate(envelopes):
+        document = (
+            dict(envelope) if identity.seed_path is None else sign_document(envelope, seed_path=identity.seed_path)
+        )
+        try:
+            _requests.validate_envelope(document)
+            _requests.operator_key(document)
+        except FormatError as exc:
+            raise ValueError(f"signed request envelope {index} is invalid: {exc}; nothing was sent") from exc
+        signed.append(document)
+    return signed
+
+
+def _publish_in_batches(
+    invoke: Callable[[list[str]], Mapping[str, Any]],
+    publish: Sequence[str],
+    batches: Sequence[Sequence[str]],
+    options: Sequence[str],
+    signed: Sequence[Mapping[str, object]],
+    *,
+    wait: bool,
+    timeout: float | None,
+    stderr: str,
+) -> tuple[int, str, str]:
+    """Post requests that need several remote commands: preflight every batch, post them all, then wait.
+
+    1. Each batch is sent with ``--preflight``: the far side checks every document and locates every job, as
+       it does before it posts anything, and posts nothing. A refusal sends none of the requests.
+    2. The batches are posted in order, without ``--wait`` (with *wait*, with ``--report-pending``: each command
+       then names the pause requests it left pending). A command that fails (any exit status but 0 and 1,
+       including a signal's negative one) stops the rest at once; with ``--sequential`` (``resume --tree``) so does
+       exit 1, since an earlier job in the tree did not resume.
+    3. With *wait*, once every batch is posted and none was refused, the pause requests still pending are awaited
+       by id (``--await``), under one deadline that *timeout* sets for all of them together. A pause already
+       applied when it was posted is not awaited, as on the single-command path, so a later resume of its job
+       cannot leave the wait polling.
+
+    What remains is a window, not a check: a job deleted or moved away between its preflight and its batch, or a
+    transport failure, stops the later batches after the earlier ones were posted; the message then counts the
+    requests that were not sent, and their jobs are as they were.
+
+    :param invoke: Runs one remote command and returns its ``returncode``, ``stdout`` and ``stderr``.
+    :param publish: The publish command and its workspace option.
+    :param batches: The ``--document`` arguments, in serving order, split to fit one remote command each.
+    :param options: The options every posting command carries.
+    :param signed: The documents, in the same order.
+    :param wait: Wait for the pause requests.
+    :param timeout: Stop waiting after this many seconds, for all batches together.
+    :param stderr: The standard error so far.
+    :return: The exit status, standard output and standard error of the whole.
+    """
+
+    total, stdout = len(signed), ""
+    for number, batch in enumerate(batches, start=1):
+        result = invoke([*publish, *batch, *options, "--preflight"])
+        code, error = _remote_status(result)
+        stderr += error
+        if code != 0:
+            stderr += (
+                f"the far side refused the preflight of batch {number} of {len(batches)}; none of the {total} "
+                "requests was sent (requests in several batches need this version of httk-workflow there)\n"
+            )
+            return code, stdout, stderr
+    status, sequential, start = 0, "--sequential" in options, 0
+    pending: list[Mapping[str, object]] = []
+    for index, batch in enumerate(batches):
+        result = invoke([*publish, *batch, *options, *(["--report-pending"] if wait else [])])
+        code, error = _remote_status(result)
+        output = str(result.get("stdout", ""))
+        stderr += error
+        posted, start = signed[start : start + len(batch)], start + len(batch)
+        if code in (0, 1) and wait:
+            try:
+                output, left = _pending_requests(output, posted)
+            except ValueError as exc:
+                code, stderr = 2, stderr + f"{exc}\n"
+            else:
+                pending.extend(left)
+        stdout += output
+        if code not in (0, 1) or (code and sequential):
+            unsent = sum(len(rest) for rest in batches[index + 1 :])
+            if unsent:
+                stderr += f"{unsent} of {total} requests were not sent after that failure\n"
+            return code, stdout, stderr
+        status = status or code
+    if status or not wait or not pending:
+        return status, stdout, stderr
+    awaits = [f"--await={item['job_id']}:{item['request_id']}:{item['placement']}" for item in pending]
+    deadline = None if timeout is None else time.monotonic() + timeout
+    for chunk in _document_batches(awaits):
+        command = [*publish, *chunk, "--wait"]
+        if deadline is not None:
+            command.append(f"--timeout={max(0.0, deadline - time.monotonic())}")
+        result = invoke(command)
+        code, error = _remote_status(result)
+        stdout += str(result.get("stdout", ""))
+        stderr += error
+        if code not in (0, 1):
+            return code, stdout, stderr
+        status = status or code
+    return status, stdout, stderr
+
+
+#: The most bytes of quoted arguments one remote publish command carries: the remote command must fit one exec
+#: argument (:data:`httk.workflow.adapter_runtime.MAX_REMOTE_COMMAND_BYTES`), and the margin leaves room for the
+#: command itself, its options and a site's ``cli_prelude``. A request is at most
+#: :data:`httk.workflow._requests.MAX_REQUEST_BYTES`, well within it.
+_REMOTE_DOCUMENTS_BUDGET = MAX_REMOTE_COMMAND_BYTES - 32 * 1024
+
+
+def _document_batches(documents: Sequence[str]) -> list[list[str]]:
+    """Split arguments (signed ``--document`` arguments, or ``--await`` ones), in order, into batches that each fit
+    one remote command.
+
+    A request signed with a composite key is about 11 KB, so a few dozen of them already exceed one argument of
+    the remote command.
+
+    :param documents: The arguments, in serving order.
+    :return: The nonempty batches, in order; none for no arguments.
+    :raises ValueError: If one argument alone is larger than a remote command can carry; nothing is then sent.
+    """
+
+    batches: list[list[str]] = []
+    size = _REMOTE_DOCUMENTS_BUDGET
+    for index, document in enumerate(documents):
+        encoded = len(shlex.quote(document).encode("utf-8", "surrogateescape")) + 1
+        if encoded > _REMOTE_DOCUMENTS_BUDGET:
+            raise ValueError(
+                f"signed request envelope {index} is {encoded} bytes, more than the {_REMOTE_DOCUMENTS_BUDGET} one "
+                "remote command can carry; nothing was sent"
+            )
+        if size + encoded > _REMOTE_DOCUMENTS_BUDGET:
+            batches.append([])
+            size = 0
+        batches[-1].append(document)
+        size += encoded
+    return batches
 
 
 def handle_job_publish_requests(arguments: argparse.Namespace, context: CLIContext) -> int:
-    """Post request documents a signing client sent (the hidden protocol's second leg)."""
+    """Post request documents a signing client sent (the hidden protocol's second leg).
+
+    ``--preflight`` checks the documents and locates their jobs, posting nothing; ``--report-pending`` posts them
+    and ends with a line naming the requests left pending; ``--await`` (with ``--wait`` and no documents) waits for
+    pause requests an earlier command posted. A client whose requests need several commands uses all three
+    (:func:`_publish_in_batches`).
+    """
 
     workspace = _protocol_workspace(arguments.workspace, context)
+    if arguments.awaits:
+        if (
+            arguments.documents
+            or not arguments.wait
+            or arguments.preflight
+            or arguments.sequential
+            or arguments.report_pending
+        ):
+            raise ValueError("--await takes --wait, and no --document, --preflight, --sequential or --report-pending")
+        return _await_published(workspace, arguments.awaits, timeout=arguments.timeout)
+    if not arguments.documents:
+        raise ValueError("publish-requests needs a --document or an --await")
+    if arguments.preflight and arguments.wait:
+        raise ValueError("--preflight posts nothing to wait for")
+    if arguments.report_pending and (arguments.wait or arguments.preflight or arguments.sequential):
+        raise ValueError("--report-pending takes no --wait, --preflight or --sequential")
     documents: list[dict[str, object]] = []
     for index, text in enumerate(arguments.documents):
         try:
@@ -1636,6 +1858,8 @@ def handle_job_publish_requests(arguments: argparse.Namespace, context: CLIConte
         if ref is None:
             raise ValueError(f"job does not exist: {document['job_id']}")
         refs.append(ref)
+    if arguments.preflight:
+        return 0
     if arguments.sequential:
         return _serve_in_order(
             workspace,
@@ -1647,7 +1871,43 @@ def handle_job_publish_requests(arguments: argparse.Namespace, context: CLIConte
     published = [
         (ref, _kernel.post_request(workspace, document)) for ref, document in zip(refs, documents, strict=True)
     ]
-    return _complete_job_requests(workspace, published, wait=arguments.wait, timeout=arguments.timeout)
+    return _complete_job_requests(
+        workspace, published, wait=arguments.wait, timeout=arguments.timeout, report_pending=arguments.report_pending
+    )
+
+
+def _await_published(workspace: Workspace, awaits: Sequence[str], *, timeout: float | None) -> int:
+    """Wait for already posted pause requests, each ``JOB_ID:REQUEST_ID:PLACEMENT``, and report each outcome.
+
+    :param workspace: The workspace.
+    :param awaits: The requests, in reporting order.
+    :param timeout: Stop waiting after this many seconds.
+    :return: 0 when every job paused, otherwise 1.
+    :raises ValueError: If an argument is malformed or the timeout invalid.
+    """
+
+    _check_wait(True, timeout, ["pause"])
+    pending: list[tuple[JobRef, str]] = []
+    gone = 0
+    for text in awaits:
+        job_id, _, rest = text.partition(":")
+        request_id, separator, placement = rest.partition(":")
+        try:
+            if not separator:
+                raise FormatError("expected JOB_ID:REQUEST_ID:PLACEMENT")
+            canonical_uuid(job_id, "job_id")
+            canonical_uuid(request_id, "request_id")
+            hint = parse_placement_text(placement, "awaited placement")
+        except (FormatError, WorkflowError, ValueError) as exc:
+            raise ValueError(f"invalid --await {text!r}: {exc}") from exc
+        ref = _kernel.locate(workspace, job_id, placement_hint=hint, exhaustive=True)
+        if ref is None:
+            print(f"{job_id}: the job is gone")
+            gone += 1
+            continue
+        pending.append((ref, request_id))
+    status = _wait_for_pauses(workspace, pending, timeout=timeout) if pending else 0
+    return 1 if gone else status
 
 
 def ensure_identity_key(identity: OperatorIdentity) -> None:
@@ -1688,22 +1948,34 @@ def _print_outcome(outcome: RequestOutcome) -> None:
 
 
 def _complete_job_requests(
-    workspace: Workspace, published: list[tuple[JobRef, Path]], *, wait: bool, timeout: float | None
+    workspace: Workspace,
+    published: list[tuple[JobRef, Path]],
+    *,
+    wait: bool,
+    timeout: float | None,
+    report_pending: bool = False,
 ) -> int:
-    """Serve a bounded snapshot immediately, then optionally wait for queued pauses."""
+    """Serve a bounded snapshot immediately, then optionally wait for queued pauses.
+
+    A request is pending when it is queued, or applied without its job reaching ``paused`` yet; only those are
+    waited for. With *report_pending* (a client posting in several commands, which waits once all are posted), a
+    last line names their request ids instead.
+    """
 
     outcomes = serve_requests(workspace, published)
     for outcome in outcomes:
         _print_outcome(outcome)
-    if any(outcome.status in {"refused", "uncertain"} for outcome in outcomes):
-        return 1
-    if not wait:
-        return 0
     pending = [
         (ref, outcome.request_id)
         for (ref, _path), outcome in zip(published, outcomes, strict=True)
         if outcome.status == "queued" or (outcome.status == "applied" and outcome.state != "paused")
     ]
+    if report_pending:
+        print(_PENDING_PREFIX + json.dumps([request_id for _ref, request_id in pending]))
+    if any(outcome.status in {"refused", "uncertain"} for outcome in outcomes):
+        return 1
+    if not wait:
+        return 0
     return 0 if not pending else _wait_for_pauses(workspace, pending, timeout=timeout)
 
 
@@ -2766,32 +3038,36 @@ def handle_job_why(arguments: argparse.Namespace, context: CLIContext) -> int:
 def handle_job_verify(arguments: argparse.Namespace, context: CLIContext) -> int:
     """Verify the seals of job payloads against their files and signatures, as ``workspace verify`` does a workspace.
 
-    A JOB that is a directory holding ``job.json`` is verified where it is, inside a workspace or free-standing;
-    any other JOB is a selector in the workspace. Prints one verdict line per job and ``ok``, ``UNTRUSTED`` or
-    ``FAILED``; exits 0 when every seal is valid and trusted, 3 when one is valid but signed by an unknown key, 1
-    otherwise (an unsealed job is invalid).
+    A JOB that is a directory holding ``job.json`` is verified where it is, inside a workspace or free-standing,
+    under the trust anchors and policy of its nearest project; any other JOB is a selector in the workspace, and is
+    verified under the workspace's anchors and policy, as ``workspace verify`` applies them. Prints one verdict line
+    per job, its signers with their algorithms, and ``ok``, ``UNTRUSTED``, ``UNVERIFIABLE`` or ``FAILED``; exits 0
+    when every seal is valid and trusted, 3 when one is valid but signed by an unknown key, 4 when one is
+    unverifiable (a signature's algorithm cannot be checked here), 1 otherwise (an unsealed job is invalid).
     """
 
-    from ..seals import verify_tree
+    from ..seals import project_signature_policy, verify_job_seal, verify_tree
     from ._seal import _default_trusted_keys, render_seal_entries
 
+    explicit = list(arguments.trusted_key)
     workspace: Workspace | None = None
-    payloads: list[Path] = []
+    authority: tuple[list[str], tuple[str, ...] | None] | None = None
+    entries: list[dict[str, object]] = []
     for selector in arguments.jobs:
         directory = (context.cwd / Path(selector).expanduser()).resolve()
         if (directory / "job.json").is_file():
-            payloads.append(directory)
+            trusted = _default_trusted_keys(directory, explicit)
+            entries += verify_tree(directory, trusted_keys=trusted, content=arguments.content).entries
             continue
         if workspace is None:
             workspace = Workspace(_local_root(arguments, context, action="verify job seals"))
-        payloads.extend(ref.path for ref in resolve_job_selectors(workspace, context.cwd, [selector]))
-    entries = [
-        entry
-        for payload in payloads
-        for entry in verify_tree(
-            payload, trusted_keys=_default_trusted_keys(payload, list(arguments.trusted_key)), content=arguments.content
-        ).entries
-    ]
+            authority = _default_trusted_keys(workspace.root, explicit), project_signature_policy(workspace.root)
+        assert authority is not None
+        for ref in resolve_job_selectors(workspace, context.cwd, [selector]):
+            verification = verify_job_seal(
+                ref.path, trusted_keys=authority[0], content=arguments.content, accepted_algorithms=authority[1]
+            )
+            entries.append(verification.as_entry("job", ref.job_key))
     return render_seal_entries(entries, as_json=arguments.json)
 
 
@@ -3327,7 +3603,23 @@ def _build_request_parsers(group: "argparse._SubParsersAction[argparse.ArgumentP
     )
     publish.add_argument("-w", "--workspace", metavar="WORKSPACE", required=True, help="the far-side workspace name")
     publish.add_argument(
-        "--document", action="append", dest="documents", required=True, metavar="JSON", help="one request document"
+        "--document", action="append", dest="documents", default=[], metavar="JSON", help="one request document"
+    )
+    publish.add_argument(
+        "--preflight", action="store_true", help="check the documents and locate their jobs, posting nothing"
+    )
+    publish.add_argument(
+        "--await",
+        action="append",
+        dest="awaits",
+        default=[],
+        metavar="JOB_ID:REQUEST_ID:PLACEMENT",
+        help="with --wait and no --document: wait for this pause request, posted by an earlier command",
+    )
+    publish.add_argument(
+        "--report-pending",
+        action="store_true",
+        help="with --document and no --wait: end with a line naming the posted requests still pending",
     )
     publish.add_argument("--wait", action="store_true", help="wait for pause requests to reach paused")
     publish.add_argument("--timeout", type=float, metavar="SECONDS", help="stop waiting after SECONDS")
@@ -3580,7 +3872,8 @@ def build_job_parser(
         summary="verify job seals against their payloads",
         description=(
             "Verify each job's seal: its signatures and the digests of the files it seals; exits 0 when every seal "
-            "is valid and trusted, 3 when one is signed by an unknown key, 1 when one is invalid or missing"
+            "is valid and trusted, 3 when one is signed by an unknown key, 4 when a signature uses an algorithm this "
+            "installation cannot check, 1 when one is invalid or missing"
         ),
         handler=handle_job_verify,
     )
@@ -3602,7 +3895,7 @@ def build_job_parser(
         default=[],
         metavar="KEY_OR_FINGERPRINT",
         help=(
-            "trust this key as well: an ed25519:BASE64 value, a sha256: fingerprint, or the path of a *.pub file "
+            "trust this key as well: an ALGORITHM:BASE64 value, a sha256: fingerprint, or the path of a *.pub file "
             "(repeatable); the project's pinned keys and all local identities are always trusted"
         ),
     )

@@ -14,6 +14,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from httk.core.crypto import MLDSA87_ED448_SHAKE256, generate_private_key, signature_algorithm_available
 from httk.core.identity import identity_public_key
 from test_bundles import manifest_of, write_bundle
 
@@ -31,6 +32,12 @@ from httk.workflow._daemon_slurm import SlurmGateway
 from httk.workflow._daemon_state import Ledger
 from httk.workflow._job import JobDefinition
 from httk.workflow._state import Release, StateDoc
+
+#: Tests that create or check composite keys: the backend (cryptography>=48 with OpenSSL >= 3.5) is optional.
+_COMPOSITE = pytest.mark.skipif(
+    not signature_algorithm_available(MLDSA87_ED448_SHAKE256),
+    reason="needs the composite signature backend (cryptography>=48 with OpenSSL >= 3.5)",
+)
 
 ENROLLMENT_ID = "0123456789abcdef0123456789abcdef"
 CONFIGURATION_DIGEST = "d" * 64
@@ -213,6 +220,59 @@ def test_local_job_is_refused_not_owner_without_freezing_or_posting(tmp_path: Pa
     assert not state_path.exists()
     assert ledger.read_target(entry) is None and ledger.execution_decision(entry) is None
     ledger.close()
+
+
+@_COMPOSITE
+def test_composite_owner_controls_its_root_and_another_key_is_told_about_rekeyed_identities(tmp_path: Path) -> None:
+    workspace = v3.workspace(tmp_path / "workspace")
+    installed = v3.install(workspace, tmp_path / "package")
+    composite = tmp_path / "composite.seed"
+    composite.write_text(generate_private_key(MLDSA87_ED448_SHAKE256).text + "\n", encoding="ascii")
+    composite.chmod(0o600)
+    owner_key = identity_public_key(composite)
+    assert owner_key is not None and owner_key.startswith("mldsa87-ed448-shake256:")
+    ref = v3.submit(workspace, installed, {"start": "succeed"}, tag="target")
+    ref = _mark_exchange(workspace, ref, str(uuid4()), owner_key=owner_key)
+    state = tmp_path / "broker"
+    state.mkdir()
+    ledger = Ledger(state, workspace.workspace_id, ENROLLMENT_ID, initialize=True)
+    try:
+        # After 'httk identity rekey' the operator's default key is new: it does not own the root.
+        foreign = ledger.admit(_request(tmp_path, workspace.workspace_id, ref.job_id, number=1))
+        owned = ledger.admit(_request(tmp_path, workspace.workspace_id, ref.job_id, number=2, signer_seed=composite))
+        with _kernel.register_owner(
+            workspace, kind="daemon", label="composite", allocation=None, advertised={}
+        ) as owner:
+            executor = JobExecutor(workspace, ledger, owner, configuration_digest=CONFIGURATION_DIGEST)
+            refused = executor.execute(foreign)
+            applied = executor.execute(owned)
+        assert (refused.outcome, refused.reason) == ("refused", "not_owner")
+        assert refused.detail is not None and "httk identity rekey" in refused.detail
+        # Job commands select the old identity with --operator; manager commands through the default identity.
+        assert "give job commands --operator SHORT-ALGORITHM" in refused.detail
+        assert "httk identity default SHORT-ALGORITHM" in refused.detail
+        assert (applied.outcome, applied.current_state) == ("applied", "paused")
+        target = ledger.read_target(owned)
+        assert target is not None and _Target.decode(target).operator_key == owner_key
+    finally:
+        ledger.close()
+
+
+def test_stored_target_operator_key_must_be_canonical_text(tmp_path: Path) -> None:
+    workspace, ref, state = _setup(tmp_path)
+    ledger = Ledger(state, workspace.workspace_id, ENROLLMENT_ID)
+    entry = ledger.admit(_request(tmp_path, workspace.workspace_id, ref.job_id))
+    try:
+        with _kernel.register_owner(workspace, kind="daemon", label="test", allocation=None, advertised={}) as owner:
+            JobExecutor(workspace, ledger, owner, configuration_digest=CONFIGURATION_DIGEST).execute(entry)
+        stored = ledger.read_target(entry)
+        assert stored is not None
+        key = _Target.decode(stored).operator_key
+        for invalid in (key.removeprefix("ed25519:"), key + "=", "ed25519:" + key[-8:]):
+            with pytest.raises(ValueError, match="stored authenticated operator key must be a canonical public key"):
+                _Target.decode(stored.replace(key.encode("ascii"), invalid.encode("ascii")))
+    finally:
+        ledger.close()
 
 
 def test_other_key_cannot_control_keyed_exchange_root(tmp_path: Path) -> None:

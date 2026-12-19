@@ -543,6 +543,10 @@ def _seal(owned: OwnedJob, doc: StateDoc, request: _requests.Request) -> StateDo
         keys = seals.default_workspace_keys(workspace).keys
     except seals.SealError:
         keys = ()
+    except (ValueError, OSError) as exc:
+        # Key problems never stop a seal: it is written unsigned, as with no key at all.
+        _LOGGER.warning("the seal keys of %s cannot be resolved; the job seal is unsigned: %s", workspace.root, exc)
+        keys = ()
     try:
         sha256, signed = seals.seal_payload(
             owned.path, job_id=owned.job_id, job_key=owned.job_key, keys=keys, durable=workspace.durable

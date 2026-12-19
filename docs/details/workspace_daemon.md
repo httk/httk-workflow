@@ -124,7 +124,7 @@ WORKSPACE/
     requests/ responses/ signed daemon actions and job actions
   .httk-workspace/daemon/  mode 0700; not visible to confined jobs
     configuration.json  operator configuration; broker read-only
-    response.seed       private Ed25519 response-signing seed, mode 0600;
+    response.seed       private response-signing seed, mode 0600;
                          broker read-only
     active.json         active runtime-snapshot pointer;
                          written by init/activate
@@ -306,7 +306,7 @@ or restores a default. `init` discovers what is not given:
 | Key | Meaning | Default at `init` |
 | --- | --- | --- |
 | `launchers` | approved global `slurm` launchers, the configurations clients can start | none; at least one is required |
-| `authorized_keys` | Ed25519 public keys allowed to sign requests | none; at least one is required |
+| `authorized_keys` | public keys allowed to sign requests, as `httk identity key` prints them (`mldsa87-ed448-shake256:...` or `ed25519:...`) | none; at least one is required |
 | `bwrap` | the Bubblewrap of the broker sandbox | `bwrap` on `PATH` |
 | `python` | runs the broker, and the submitted managers of launchers without `environment.prelude` | the running interpreter |
 | `sbatch`, `squeue`, `scancel` | the Slurm clients | on `PATH` |
@@ -395,6 +395,16 @@ permission is accepted, so anyone in a file's group is trusted like you; on a
 host with shared project groups, remove group write with `chmod g-w`. The
 exchange must be the workspace's own `exchange/`.
 
+The Python interpreter must also not be reached through the workspace: Python
+finds a virtual environment through the path it is started by, not the file
+that path resolves to, and then loads that environment's site-packages and
+`.pth` files even in isolated mode. So neither the configured `python` path
+nor any of its directories, once resolved, may lie in the workspace, nor may a
+`pyvenv.cfg` beside the interpreter or one directory up; a workspace-local
+virtual environment (`WORKSPACE/venv/bin/python`) is refused even when it links
+to a protected system interpreter. Install the daemon's interpreter, or its
+virtual environment, outside the workspace.
+
 The ledger is a directory of small records under
 `WORKSPACE/.httk-workspace/daemon/broker/ledger/`, written
 with POSIX renames, no hard links and no file locks, so it works on any
@@ -460,7 +470,7 @@ The manager is `httk run --by-path --workspace WORKSPACE
 `--allocation` (from `manager.allocation`, default `slurm`) and its pinned
 `--setting` values. `exchange-<key>` is the exchange pool of the key that
 signed the start: `exchange-` and the first 16 hexadecimal digits of the
-SHA-256 of the key text (`ed25519:...`). The manager claims only that pool's
+SHA-256 of the key text (`<algorithm>:...`). The manager claims only that pool's
 jobs, never `default`, so it runs only the jobs that key submitted and
 cancelling it touches no other client's work. It still serves the exchange:
 adoption, returns and `status.json` are global and run nobody's jobs. It probes
@@ -621,7 +631,19 @@ httk job adopt --move /mnt/cluster/exchange/outbox/CLIENT_JOB_KEY
 
 The daemon executes a `job_request` only for an indexed exchange root adopted
 from the inbox whose recorded `owner_key` matches the command-signing key,
-which must also remain in `authorized_keys`. Local jobs, keyless submissions,
+which must also remain in `authorized_keys`. Ownership is per key and never
+moves: after `httk identity rekey`, jobs and managers stay owned by the old key,
+which the rekey keeps as identity `<short>-<old algorithm>` (for example
+`alice-ed25519`). Control them with that identity, keeping its key in
+`authorized_keys`, or let them drain first. Job commands select it with
+`--operator alice-ed25519`. Manager starts (`httk run -w REMOTE:WS
+--configuration NAME`) and the signed manager commands (`httk manager status
+REMOTE` with `--handle` or `--request-id`, and `httk manager cancel`) sign with
+the default identity and have no identity selector, an accepted limitation: make
+the old identity the default while you use them, `httk identity default
+alice-ed25519`, and switch back afterwards. A refusal, and a retry whose cached
+request the old key signed, name this remedy.
+Local jobs, keyless submissions,
 children, transferred or adopted jobs, and roots with an index entry recreated
 by `workspace repair` are refused with `not_owner`. A mounted-daemon job command
 with `--operator` must use the identity that ejected the job. `detach` never
@@ -674,7 +696,24 @@ manager runs, and `managers.json` when its rows change. Read them with
 `httk manager status REMOTE`; add `--handle` for the scheduler
 state of one manager through a signed request.
 
-`daemon.json` (format version 3) lists every approved configuration as
+`daemon.json` (format version 4) lists the `signature_algorithms` the daemon
+can verify. The daemon runs in the configured `python`, which need not be the
+interpreter running `httk daemon`, so `init`, `check`, `reload` and `run`
+check that interpreter as the bootstrap does (an executable regular file owned
+by you or root, not writable by others, neither in nor reached through the
+workspace, with no virtual environment there) and then probe
+it, as the bootstrap starts it, before they activate or publish anything (a
+`workspace move` republishing the enrollment, and a reused probe result, are
+checked again). The probe imports the
+daemon service the bootstrap starts and reports its protocol version and
+algorithms; an interpreter that cannot (such as one without this version of
+*httk-core* and *httk-workflow*) is refused. A client whose identity signs with
+another algorithm refuses
+before it sends anything and names the remedy (upgrade *httk* on the daemon
+host, or sign with an identity of a listed algorithm: `--operator SHORT` for
+job commands, the default identity for manager commands). A version 3 document,
+written by an older daemon, is still read and verifies Ed25519 only. The
+document also lists every approved configuration as
 `{digest, settings}`. `settings` holds only the allow-listed launcher settings
 that are set: `manager.workers`, `slurm.partition`, `slurm.nodes`,
 `slurm.ntasks`, `slurm.ntasks_per_node`, `slurm.cpus_per_task`, `slurm.mem`,
@@ -715,7 +754,8 @@ then reports that no log is published.
 The daemon protocol version-5 format requires identity signatures. The maintained
 client builds and signs documents with its configured *httk* operator
 identity; an unsigned request is never executed. The configured
-`authorized_keys` are the allowed Ed25519 public keys, and removing a key
+`authorized_keys` are the allowed public keys, post-quantum hybrid
+`mldsa87-ed448-shake256` or Ed25519, compared as exact canonical text; removing a key
 also stops it from replaying old results. This authorization rule is separate
 from the ordinary, optional attribution meaning of *httk* identity signatures.
 
@@ -752,6 +792,21 @@ can act.
 
 Responses are signed by the daemon's private seed at
 `WORKSPACE/.httk-workspace/daemon/response.seed`, held read-only in the broker.
+`init` creates it with the default algorithm, the post-quantum hybrid
+`mldsa87-ed448-shake256` where both this host's and the configured
+interpreter's `cryptography` support it, and Ed25519 otherwise (with a
+warning); an existing Ed25519 seed keeps working. Activation refuses, before it
+changes anything, an interpreter that cannot sign with the response key or
+verify the requests of every key in `authorized_keys` (a request it could not
+verify would go unanswered), and the daemon checks both again when it starts
+and otherwise stops, naming the remedy.
+Every document the setup writes, the configuration, the runtime snapshot and
+`daemon.json`, is sized against its bound before the enrollment is created or
+a changed configuration activated.
+Hybrid signatures are randomized, so two daemon instances
+can install differing bytes for one answer: a client verifies the signature
+and compares the authenticated fields with its request, never the bytes, and a
+retried request is the exact signed request the client cached.
 Clients configure its public key through a trusted operator handoff and never
 learn a trust anchor from a mailbox response. Signed responses bind the exact
 signed request digest and all destination and request identities. Signatures
@@ -764,8 +819,8 @@ exchange transfers and `job eject` move job bundles only and never include it.
 
 ### Upgrading an enrollment
 
-Clients and daemons must upgrade together: protocol 5, ledger 4 and
-`daemon.json` 3 are required. Workspace format 3, internal request format 3
+Clients and daemons must upgrade together: protocol 5 and ledger 4 are
+required; daemons write `daemon.json` 4 and clients read versions 3 and 4. Workspace format 3, internal request format 3
 and configuration schemas are unchanged. Old enrollments are refused;
 there is no automatic migration, history reset or old-protocol adapter.
 
@@ -789,7 +844,10 @@ Do not reuse old request IDs or caches across enrollments.
 Publish complete UTF-8 JSON by writing a temporary file and atomically
 renaming it to `<request_id>.json` in `exchange/requests/`. Use a fresh random
 32-character lowercase hexadecimal request ID for each new operation.
-Documents are limited to 16 KiB. Unknown keys, duplicate keys and extra
+Documents are limited to 64 KiB; a request signed with a hybrid key takes
+about 10 KB. The saved configuration and each runtime snapshot are limited to
+512 KiB, room for more than a hundred hybrid authorized keys; every limit is
+checked when a document is written as well as when it is read. Unknown keys, duplicate keys and extra
 operation fields are rejected. The operations are `health`, and:
 
 | Operation | Additional fields |

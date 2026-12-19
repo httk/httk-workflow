@@ -13,10 +13,6 @@ import os
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from .seals import SealVerification
 
 __all__ = ["handler"]
 
@@ -32,21 +28,6 @@ def handler() -> "WorkspaceMemberHandler":
     """
 
     return WorkspaceMemberHandler()
-
-
-def _entry(level: str, subject: str, verification: "SealVerification") -> dict[str, object]:
-    """Render one workflow seal verdict as a core whole-tree report entry."""
-
-    return {
-        "level": level,
-        "subject": subject,
-        "valid": verification.valid,
-        "verdict": verification.verdict,
-        "reason": verification.reason,
-        "signers": list(verification.signers),
-        "missing_signers": list(verification.missing_signers),
-        "discrepancies": [{"kind": item.kind, "path": item.path} for item in verification.discrepancies],
-    }
 
 
 class WorkspaceMemberHandler:
@@ -89,10 +70,21 @@ class WorkspaceMemberHandler:
         return tuple(patterns)
 
     def seal_digest(self, member_root: Path) -> tuple[str, str]:
-        """Return this workspace's id and the SHA-256 of its seal bytes.
+        """Return this workspace's id and the SHA-256 of its seal bytes (what a version 1 project seal records).
 
         :param member_root: This workspace's root directory.
         :return: The workspace id and the hex SHA-256 of its seal file.
+        :raises httk.core.project.sealing.SealError: If the workspace is unsealed.
+        """
+
+        member_id, path = self.seal_file(member_root)
+        return member_id, hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def seal_file(self, member_root: Path) -> tuple[str, Path]:
+        """Return this workspace's id and the path of its seal file, which core reads and digests once.
+
+        :param member_root: This workspace's root directory.
+        :return: The workspace id and its seal path.
         :raises httk.core.project.sealing.SealError: If the workspace is unsealed.
         """
 
@@ -105,7 +97,24 @@ class WorkspaceMemberHandler:
         path = seals.workspace_seal_path(workspace)
         if not path.is_file():
             raise SealError(f"workspace {workspace.workspace_id} is not sealed")
-        return workspace.workspace_id, hashlib.sha256(path.read_bytes()).hexdigest()
+        return workspace.workspace_id, path
+
+    def upgrade_seal(self, member_root: Path, *, trusted_keys: Sequence[str]) -> bool:
+        """Upgrade this workspace's version 1 seal to version 2 (:func:`httk.workflow.seals.upgrade_workspace_seal`).
+
+        Only the workspace seal is rebuilt, from its own verified content; job
+        seals are never rewritten. A version 2 seal is left alone.
+
+        :param member_root: This workspace's root directory.
+        :param trusted_keys: The trust anchors the old seal must verify against.
+        :return: Whether the seal was rewritten.
+        :raises httk.core.project.sealing.SealError: If the workspace is unsealed or its seal cannot be upgraded.
+        """
+
+        from . import seals
+        from .workspace import Workspace
+
+        return seals.upgrade_workspace_seal(Workspace(member_root), trusted_keys=trusted_keys)
 
     def verify(
         self,
@@ -116,6 +125,13 @@ class WorkspaceMemberHandler:
     ) -> tuple[dict[str, object], ...]:
         """Verify this workspace and, when deep, every job it seals.
 
+        Signers count as trusted only when their algorithm is among the
+        project's ``accepted_signature_algorithms`` (when set), resolved from
+        this workspace, as ``workspace verify`` resolves it. Deep verification
+        follows only well-formed records, each into the live job of its key at
+        its recorded placement, and reports a sealed job that does not resolve
+        as an invalid job entry (``missing_job`` or ``misplaced``).
+
         :param member_root: This workspace's root directory.
         :param trusted_keys: Trust anchors to classify the signers against.
         :param deep: Whether to verify every referenced job seal.
@@ -125,18 +141,12 @@ class WorkspaceMemberHandler:
         from . import seals
         from .workspace import Workspace
 
-        workspace = Workspace(member_root)
-        verification = seals.verify_workspace_seal(workspace, trusted_keys=trusted_keys)
-        entries: list[dict[str, object]] = [_entry("workspace", workspace.workspace_id, verification)]
-        if not deep or not seals.is_workspace_sealed(workspace):
-            return tuple(entries)
-        seal = seals.read_seal(seals.workspace_seal_path(workspace))
-        for record in seal.records:
-            located = seals.recorded_job_path(workspace, record)
-            # A missing job is a discrepancy of the workspace entry; a job recorded without a seal has none.
-            if located is not None and record["seal_sha256"] is not None:
-                job = seals.verify_job_seal(located, trusted_keys=trusted_keys)
-                entries.append(_entry("job", str(record["job_key"]), job))
+        entries = seals._workspace_entries(
+            Workspace(member_root),
+            trusted_keys=tuple(trusted_keys),
+            accepted_algorithms=seals.project_signature_policy(member_root),
+            deep=deep,
+        )
         return tuple(entries)
 
     def repair(self, member_root: Path, *, apply: bool) -> tuple[dict[str, object], ...]:

@@ -12,7 +12,8 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-MAX_POLICY_BYTES = 64 * 1024
+#: The largest runtime policy snapshot, in bytes: room for well over a hundred composite authorized keys.
+MAX_POLICY_BYTES = 512 * 1024
 _FORMAT = "httk-workspace-daemon-policy"
 _FORMAT_VERSION = 6
 _HEX_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -64,22 +65,59 @@ def _path(value: object, name: str) -> Path:
     return value
 
 
+#: The raw public-key length of each signature algorithm a daemon key may use, in bytes. The bootstrap loads this
+#: module by path without site-packages, so it cannot import ``httk.core.crypto``; a test keeps the tables in parity.
+PUBLIC_KEY_BYTES = {"ed25519": 32, "mldsa87-ed448-shake256": 2649}
+#: The raw signature length of each signature algorithm a daemon key may use, in bytes.
+SIGNATURE_BYTES = {"ed25519": 64, "mldsa87-ed448-shake256": 4741}
+_MLDSA87_PUBLIC_BYTES = 2592
+_ED448_P = 2**448 - 2**224 - 1
+
+
+def _ed448_point_acceptable(encoded: bytes) -> bool:
+    """Refuse a non-canonical Ed448 point encoding and the four small-order points, as ``httk.core.crypto`` does."""
+
+    y = int.from_bytes(encoded[:-1] + bytes((encoded[-1] & 0x7F,)), "little")
+    return y < _ED448_P and y not in (0, 1, _ED448_P - 1)
+
+
+def canonical_key_text(value: object) -> bool:
+    """Return whether *value* is canonical ``<algorithm>:<base64>`` public-key text of a supported algorithm.
+
+    The stdlib-only twin of ``PublicKey.from_text(value).text == value`` (``httk.core.crypto``): a known
+    algorithm prefix, canonical base64, the algorithm's raw key length, and for the composite an Ed448 component
+    that is a canonical encoding of a point not of small order. Bare base64 is not canonical text.
+
+    :param value: The candidate key text.
+    :return: Whether it is canonical key text.
+    """
+
+    if type(value) is not str:
+        return False
+    algorithm, separator, encoded = value.partition(":")
+    if not separator or algorithm not in PUBLIC_KEY_BYTES:
+        return False
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return False
+    if len(raw) != PUBLIC_KEY_BYTES[algorithm] or base64.b64encode(raw).decode("ascii") != encoded:
+        return False
+    return algorithm == "ed25519" or _ed448_point_acceptable(raw[_MLDSA87_PUBLIC_BYTES:])
+
+
 def _authorized_keys(value: object) -> tuple[str, ...]:
-    """Return canonical unique Ed25519 public keys from an immutable sequence."""
+    """Return canonical unique public keys (:func:`canonical_key_text`) from an immutable sequence."""
 
     if not isinstance(value, tuple):
         raise ValueError("authorized_keys must be a tuple")
     result: list[str] = []
     for key in value:
-        if type(key) is not str or not key.startswith("ed25519:"):
-            raise ValueError("authorized_keys entries must be canonical Ed25519 public keys")
-        encoded = key.removeprefix("ed25519:")
-        try:
-            raw = base64.b64decode(encoded, validate=True)
-        except ValueError as exc:
-            raise ValueError("authorized_keys entries must be canonical Ed25519 public keys") from exc
-        if len(raw) != 32 or base64.b64encode(raw).decode("ascii") != encoded:
-            raise ValueError("authorized_keys entries must be canonical Ed25519 public keys")
+        if type(key) is not str or not canonical_key_text(key):
+            raise ValueError(
+                "authorized_keys entries must be canonical public keys, <algorithm>:<base64> with an algorithm of "
+                + ", ".join(PUBLIC_KEY_BYTES)
+            )
         if key in result:
             raise ValueError("authorized_keys entries must be unique")
         result.append(key)
@@ -293,7 +331,7 @@ class Policy:
     :param scancel: Approved Slurm cancellation executable.
     :param cluster: Fixed Slurm cluster name.
     :param launchers: Approved global ``slurm`` launchers, frozen at approval.
-    :param authorized_keys: Canonical Ed25519 keys authorized to issue requests.
+    :param authorized_keys: Canonical public keys (:func:`canonical_key_text`) authorized to issue requests.
     :param slurm_conf: Optional fixed Slurm configuration path.
     :param max_records: Maximum durable request records the enrollment's ledger retains at once; retiring
         settled history (``retention.daemon_history_days``) frees them.
@@ -507,14 +545,14 @@ def _read_policy_bytes(path: Path) -> bytes:
         if information.st_mode & 0o002:
             raise ValueError("policy source must not be world-writable")
         if information.st_size > MAX_POLICY_BYTES:
-            raise ValueError("policy document is too large")
+            raise ValueError(f"policy document is too large: the limit is {MAX_POLICY_BYTES} bytes")
         data = bytearray()
         while len(data) <= MAX_POLICY_BYTES:
             chunk = os.read(descriptor, MAX_POLICY_BYTES + 1 - len(data))
             if not chunk:
                 return bytes(data)
             data.extend(chunk)
-        raise ValueError("policy document is too large")
+        raise ValueError(f"policy document is too large: the limit is {MAX_POLICY_BYTES} bytes")
     finally:
         os.close(descriptor)
 
@@ -573,8 +611,10 @@ def _decode_launcher(name: object, raw: object) -> ApprovedLauncher:
 
 
 def _decode_policy(data: bytes) -> Policy:
-    if type(data) is not bytes or len(data) > MAX_POLICY_BYTES:
+    if type(data) is not bytes:
         raise ValueError("invalid policy document")
+    if len(data) > MAX_POLICY_BYTES:
+        raise ValueError(f"policy document is too large: the limit is {MAX_POLICY_BYTES} bytes")
     if any(data.startswith(bom) for bom in _BOMS):
         raise ValueError("policy must be UTF-8 without a BOM")
     try:
@@ -705,10 +745,14 @@ def load_policy(path: Path) -> Policy:
 
 
 __all__ = [
+    "MAX_POLICY_BYTES",
     "MAX_PUBLISHED_TEXT",
+    "PUBLIC_KEY_BYTES",
     "PUBLISHED_LAUNCHER_SETTINGS",
+    "SIGNATURE_BYTES",
     "ApprovedLauncher",
     "Policy",
+    "canonical_key_text",
     "load_policy",
     "policy_document",
     "valid_published_value",

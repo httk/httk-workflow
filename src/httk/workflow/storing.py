@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from httk.core import DataRecord, FileRecord, ReferenceRecord, Run, RunEdge, standard_links
+from httk.core.project.sealing import SealKey
 from httk.core.storage import content_id, project_storage_record, resolve_storage_record
 from httk.core.storage.identity import CANONICAL_SOURCE_ATTRIBUTE
 
@@ -788,8 +789,31 @@ def _sweep_ledger_families(items: list[CollectedJob]) -> list[str]:
     )
 
 
+def _require_ledger_signing(id_ledger: Any, keys: Sequence[SealKey]) -> None:
+    """Refuse, before the ledger is touched, keys the installed *httk-store* cannot sign id-ledger segments with.
+
+    An *httk-store* that predates version 2 ledger segments (it has no
+    ``LEDGER_FORMAT_VERSIONS``) signs Ed25519 only, and would commit a segment
+    no key signed; the ledger would then refuse to reopen.
+
+    :param id_ledger: The installed ``httk.store.id_ledger`` module.
+    :param keys: The ledger signing keys.
+    :raises ValueError: If a key is not Ed25519 and *httk-store* is too old for it.
+    """
+
+    if getattr(id_ledger, "LEDGER_FORMAT_VERSIONS", None) is not None:
+        return
+    from httk.core.crypto import ED25519
+
+    from .seals import signing_key
+
+    algorithms = sorted({signing_key(key).algorithm for _role, key in keys} - {ED25519})
+    if algorithms:
+        raise ValueError(f"httk-store is too old to sign id ledgers with {', '.join(algorithms)} keys; upgrade it")
+
+
 def _open_id_ledger(
-    ledger_path: str, keys: Sequence[tuple[str, bytes]], id_base: str, id_series: str, families: Sequence[str]
+    ledger_path: str, keys: Sequence[SealKey], id_base: str, id_series: str, families: Sequence[str]
 ) -> Any:
     """Create or open the sweep's id ledger, deriving its per-family bases.
 
@@ -807,11 +831,12 @@ def _open_id_ledger(
         be allocated through it (no family).
     """
 
-    from httk.store import IdLedger  # pyright: ignore[reportMissingImports]
+    from httk.store import IdLedger, id_ledger  # pyright: ignore[reportMissingImports]
 
     if not families:
         _LOGGER.info("no id-settable entries in this sweep; not creating an id ledger at %s", ledger_path)
         return None
+    _require_ledger_signing(id_ledger, keys)
     location = Path(ledger_path).expanduser()
     location.parent.mkdir(parents=True, exist_ok=True)
     if location.exists():
@@ -1078,7 +1103,7 @@ def store_collected(
     id_base: str,
     id_series: str = "1",
     ledger_path: str | None = None,
-    ledger_keys: Sequence[tuple[str, bytes]] = (),
+    ledger_keys: Sequence[SealKey] = (),
     bare_runs: bool = True,
     upgrade: bool = False,
     entry_records: Mapping[str, Sequence[str]] | None = None,
@@ -1161,7 +1186,7 @@ def store_collected(
     :param id_series: The entry-id campaign series.
     :param ledger_path: An id-ledger database to allocate stable ids
         through, or ``None`` to let the store mint ids directly.
-    :param ledger_keys: The signing keys each appended segment is signed with.
+    :param ledger_keys: The signing keys (Ed25519 seeds or private keys) each appended segment is signed with.
     :param bare_runs: Store the runs of jobs whose workflows have nothing to collect.
     :param upgrade: Apply an additive layout upgrade the store needs (new record
         kinds or families, for example a typed record a newer *httk* ships)
@@ -1175,8 +1200,8 @@ def store_collected(
     :param skip_identical: Keep the stored run of a job whose run differs from it
         only in its times, instead of failing the job.
     :return: One report mapping per collected job.
-    :raises ValueError: If *httk-store* is unavailable, *entry_records* names an
-        unknown entry type or record, a record outside its type's family, or an
+    :raises ValueError: If *httk-store* is unavailable or too old to sign the id
+        ledger with *ledger_keys*, *entry_records* names an unknown entry type or record, a record outside its type's family, or an
         empty or repeated selection, or the store at *path* was created for a
         different set of entry types, predates typed records, or needs an
         additive upgrade and *upgrade* is false.
@@ -1650,7 +1675,7 @@ def store_postprocess(
     id_base: str,
     id_series: str = "1",
     ledger_path: str | None = None,
-    ledger_keys: Sequence[tuple[str, bytes]] = (),
+    ledger_keys: Sequence[SealKey] = (),
     upgrade: bool = False,
     validate: bool = False,
 ) -> list[dict[str, object]]:
@@ -1690,8 +1715,8 @@ def store_postprocess(
         before storing it; a refused record fails its execution with ``"storage_error"``.
         Off by default: the store trusts its input.
     :return: One report mapping per item.
-    :raises ValueError: If *httk-store* is unavailable, the store does not
-        exist, or its layout is refused.
+    :raises ValueError: If *httk-store* is unavailable or too old to sign the id
+        ledger with *ledger_keys*, the store does not exist, or its layout is refused.
     """
 
     _require_store()

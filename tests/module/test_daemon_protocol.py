@@ -518,9 +518,9 @@ def test_huge_integer_and_deep_nesting_become_bounded_value_errors() -> None:
 
 def test_input_size_and_types_are_bounded() -> None:
     valid = _document("health")
-    exact_size = valid + b" " * (16 * 1024 - len(valid))
+    exact_size = valid + b" " * (64 * 1024 - len(valid))
 
-    assert len(exact_size) == 16 * 1024
+    assert len(exact_size) == 64 * 1024
     assert decode_request(exact_size).operation == "health"
     with pytest.raises(ValueError):
         decode_request(exact_size + b" ")
@@ -666,7 +666,7 @@ def test_response_decoder_rejects_schema_and_malformed_documents() -> None:
         valid.replace(b'"outcome":"ready"', b'"outcome":"ready","outcome":"busy"'),
         valid.replace(b'"outcome":"ready"', b'"outcome":NaN'),
         valid.decode().encode("utf-16"),
-        valid + b" " * (16 * 1024),
+        valid + b" " * (64 * 1024),
         b"\xef\xbb\xbf" + valid,
         valid.replace(b'"outcome":"ready"', b'"outcome":"busy"'),
     )

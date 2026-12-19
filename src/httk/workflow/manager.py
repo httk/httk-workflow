@@ -1569,11 +1569,20 @@ class TaskManager:
         return str(raw).strip().lower() not in {"false", "0", "no", "off"}
 
     def _seal_keys(self) -> tuple[seals.SealKey, ...]:
-        """Return the signing keys of ``seal.keys``; none resolving means an unsigned seal."""
+        """Return the signing keys of ``seal.keys``; none resolving means an unsigned seal.
+
+        Key problems never fail a succeeded job: a key that is unavailable, unreadable or of an algorithm this
+        installation cannot sign with is left out with a WARNING (see :func:`~httk.workflow.seals.seal_payload`).
+        """
 
         try:
             return seals.default_workspace_keys(self.workspace).keys
         except SealError:
+            return ()
+        except (ValueError, OSError) as exc:
+            _LOGGER.warning(
+                "the seal keys of %s cannot be resolved; the job seal is unsigned: %s", self.workspace.root, exc
+            )
             return ()
 
     # -- requests and joins -------------------------------------------------------------------------------------------

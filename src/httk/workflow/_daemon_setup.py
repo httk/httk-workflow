@@ -3,6 +3,7 @@
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -17,10 +18,26 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
+# Names a released httk-core lacks are imported inside this guard, so an older httk-core is named with its remedy
+# rather than surfacing as a bare ImportError.
+try:
+    from httk.core.crypto import (
+        ED25519,
+        SIGNATURE_ALGORITHMS,
+        PrivateKey,
+        SignatureAlgorithmUnavailable,
+        default_signature_algorithm,
+        generate_private_key,
+    )
+except ImportError as _missing:
+    raise ImportError("httk-core is too old for this httk-workflow; upgrade httk-core") from _missing
+
 from . import _fs
 from ._confine import confine_settings
 from ._daemon_activation import activation_document, read_active_snapshot, verify_active_snapshot
+from ._daemon_bootstrap import _broker_environment, _check_interpreter
 from ._daemon_cli import _anchored
+from ._daemon_client import MAX_DAEMON_DOCUMENT_BYTES
 from ._daemon_keys import initialize_response_seed, response_public_key
 from ._daemon_policy import (
     _LAUNCHER_NAME,
@@ -50,9 +67,10 @@ from .launchers import LAUNCHER_METADATA, _validate_launcher_metadata
 from .models import DAEMON_DIRECTORY, EXCHANGE_DIRECTORY, LAUNCHERS_DIRECTORY, WORKSPACE_DIRECTORY
 from .workspace import Workspace
 
+_LOGGER = logging.getLogger(__name__)
 _DAEMON_DOCUMENT = "daemon.json"
 _DAEMON_FORMAT = "httk-workspace-daemon"
-_DAEMON_VERSION = 3
+_DAEMON_VERSION = 4
 _DAEMON_PROTOCOL_VERSION = 5
 _MAX_WORKSPACE_BYTES = 1024 * 1024
 _MAX_LAUNCHER_BYTES = 64 * 1024
@@ -70,7 +88,8 @@ _FORCE_HINT = "; set force=true to approve it"
 _CONFIGURATION_FILE = "configuration.json"
 _CONFIGURATION_FORMAT = "httk-workspace-daemon-configuration"
 _CONFIGURATION_VERSION = 1
-_MAX_CONFIGURATION_BYTES = 64 * 1024
+#: The largest saved daemon configuration, in bytes: room for well over a hundred composite authorized keys.
+_MAX_CONFIGURATION_BYTES = 512 * 1024
 _LIST_KEYS = ("launchers", "authorized_keys")
 _EXECUTABLE_KEYS = ("bwrap", "python", "sbatch", "squeue", "scancel")
 _OPTIONAL_KEYS = ("sacct", "slurm_conf")
@@ -499,6 +518,10 @@ def _configuration(document: Mapping[str, object]) -> _Configuration:
 
     if set(document) != {"format", "format_version", *CONFIGURATION_KEYS}:
         raise ValueError("daemon configuration fields are missing or unknown")
+    # Bounded when assembled as well as when read, so init and configure refuse what could never be read back.
+    size = len(_canonical_bytes(document)) + 1
+    if size > _MAX_CONFIGURATION_BYTES:
+        raise ValueError(f"daemon configuration is too large: {size} bytes, the limit is {_MAX_CONFIGURATION_BYTES}")
     if document["format"] != _CONFIGURATION_FORMAT or document["format_version"] != _CONFIGURATION_VERSION:
         raise ValueError("unsupported daemon configuration format or version")
     max_submissions, force = document["max_submissions"], document["force"]
@@ -612,7 +635,10 @@ def _canonical_bytes(value: object) -> bytes:
 def _runtime_policy_bytes(policy: Policy) -> bytes:
     data = _canonical_bytes(policy_document(policy))
     if len(data) > _MAX_RUNTIME_POLICY_BYTES:
-        raise ValueError("compiled runtime policy exceeds the daemon policy size limit")
+        raise ValueError(
+            f"compiled runtime policy exceeds the daemon policy size limit: {len(data)} bytes, the limit is "
+            f"{_MAX_RUNTIME_POLICY_BYTES}"
+        )
     return data
 
 
@@ -681,22 +707,158 @@ def published_settings(settings: Mapping[str, object]) -> dict[str, object]:
     return published
 
 
-def _write_daemon_document(policy: Policy) -> None:
-    """Install ``exchange/daemon.json``: the unsigned menu a client reads, never a trust anchor.
+#: Run by the daemon's interpreter: it imports the service entry the bootstrap starts and the capabilities the
+#: service checks at startup, then reports its protocol version and the signature algorithms its
+#: ``httk.core.crypto`` can sign and verify with. An installation without them fails here, before activation.
+_SERVICE_PROBE = (
+    "import json\n"
+    "from httk.core.crypto import SIGNATURE_ALGORITHMS, signature_algorithm_available\n"
+    "import httk.workflow._daemon_service\n"
+    "from httk.workflow._daemon_keys import require_request_verification, require_response_signing\n"
+    "from httk.workflow._daemon_protocol import _FORMAT_VERSION\n"
+    "print(json.dumps({'protocol_version': _FORMAT_VERSION, "
+    "'signature_algorithms': [name for name in SIGNATURE_ALGORITHMS if signature_algorithm_available(name)]}))\n"
+)
+_PROBE_TIMEOUT = 120
+#: Probe results of this process, by interpreter file, path and environment: setup runs once per command.
+_PROBED: dict[tuple[object, ...], tuple[str, ...]] = {}
+#: Stands in for the active configuration digest when a prospective ``daemon.json`` is sized: it has this length.
+_DIGEST_PLACEHOLDER = "0" * 64
 
-    The exchange is opened from a workspace-root descriptor without following symlinks, and the document
-    is installed by an exclusive temporary and a rename, so whatever the client left at the name is
-    replaced rather than followed.
+
+def _trusted_python(policy: Policy) -> tuple[int, int, int, int]:
+    """Apply the bootstrap's interpreter checks to ``policy.python`` before setup runs it.
+
+    :param policy: The compiled policy.
+    :return: The identity of the interpreter file (device, inode, size, modification time), so a probe result is
+        reused only for the same file.
+    :raises ValueError: If the interpreter is missing, not an executable regular file, writable by others or owned
+        by another user than this one or root, or lies in, is reached through or resolves into the workspace, or
+        has a virtual environment there.
     """
 
+    try:
+        _check_interpreter(policy)
+        information = policy.python.stat()
+    except OSError as exc:
+        raise ValueError(f"cannot check the daemon's interpreter {policy.python}: {exc.strerror or exc}") from exc
+    return information.st_dev, information.st_ino, information.st_size, information.st_mtime_ns
+
+
+def _service_algorithms(policy: Policy) -> tuple[str, ...]:
+    """Return the signature algorithms the daemon's interpreter can sign and verify with, in this version's order.
+
+    The interpreter is first checked as the bootstrap checks it (:func:`_trusted_python`), on every call, and then
+    probed as the bootstrap runs the daemon: ``policy.python`` in isolated mode, with the broker's environment. It
+    may differ from the one running setup: it must import the daemon service this version starts and speak its
+    protocol, and only what it can verify is advertised.
+
+    :param policy: The compiled policy.
+    :return: The algorithms, Ed25519 always among them.
+    :raises ValueError: If the interpreter is untrusted, or cannot run the probe, such as one without this version
+        of httk-core and httk-workflow.
+    """
+
+    identity = _trusted_python(policy)
+    environment = _broker_environment(policy)
+    cached = (str(policy.python), identity, tuple(sorted(environment.items())))
+    if cached in _PROBED:
+        return _PROBED[cached]
+    problem = ""
+    try:
+        # Popen, not run: the probe must not depend on what else replaced subprocess.run in this process.
+        with subprocess.Popen(
+            [str(policy.python), "-I", "-c", _SERVICE_PROBE],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd="/",
+            env=environment,
+            close_fds=True,
+        ) as process:
+            try:
+                stdout, stderr = process.communicate(timeout=_PROBE_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                stdout, stderr = process.communicate()
+                problem = f"it did not answer within {_PROBE_TIMEOUT} s"
+            returncode = process.returncode
+    except OSError as exc:
+        raise ValueError(f"cannot run the daemon's interpreter {policy.python}: {exc.strerror or exc}") from exc
+    answer: dict[str, object] = {}
+    if not problem and returncode == 0:
+        with contextlib.suppress(ValueError):
+            loaded = json.loads(stdout)
+            if isinstance(loaded, dict):
+                answer = loaded
+    names = answer.get("signature_algorithms")
+    if not isinstance(names, list) or not all(type(name) is str for name in names) or ED25519 not in names:
+        if not problem:
+            lines = stderr.decode("utf-8", "replace").strip().splitlines()
+            problem = f"exit {returncode}" + (f": {lines[-1][:MAX_PUBLISHED_TEXT]}" if lines else "")
+        raise ValueError(
+            f"the daemon's interpreter {policy.python} cannot run this version's daemon service ({problem}); it "
+            "needs this version of httk-core and httk-workflow installed, or set python= to one that has them"
+        )
+    protocol = answer.get("protocol_version")
+    if type(protocol) is not int or protocol != _DAEMON_PROTOCOL_VERSION:
+        raise ValueError(
+            f"the daemon's interpreter {policy.python} runs a daemon service of protocol version "
+            f"{str(protocol)[:MAX_PUBLISHED_TEXT]}, not {_DAEMON_PROTOCOL_VERSION}; install this version of "
+            "httk-workflow there, or set python= to an interpreter that has it"
+        )
+    _PROBED[cached] = tuple(name for name in SIGNATURE_ALGORITHMS if name in names)
+    return _PROBED[cached]
+
+
+def _response_public_key(policy: Policy) -> str:
+    """Return the canonical public key of the enrollment's response seed, as a :class:`ValueError` when it cannot."""
+
+    try:
+        return response_public_key(policy.response_seed)
+    except SignatureAlgorithmUnavailable as exc:
+        raise ValueError(f"cannot derive the daemon's response public key here: {exc}") from exc
+
+
+def _daemon_document(policy: Policy, *, public_key: str, configuration_digest: str, algorithms: Sequence[str]) -> bytes:
+    """Return the bytes of ``exchange/daemon.json``, refusing a document that could not be served or read.
+
+    ``signature_algorithms`` lists *algorithms*, those the daemon's interpreter can verify, so a client signing
+    with another one refuses before it sends anything.
+
+    :param policy: The compiled policy.
+    :param public_key: The canonical response public key.
+    :param configuration_digest: The active configuration digest.
+    :param algorithms: What the daemon's interpreter can sign and verify with (:func:`_service_algorithms`).
+    :return: The canonical document and its newline.
+    :raises ValueError: If the daemon could not sign with its response key or verify the requests of an authorized
+        key, or the document is larger than clients read.
+    """
+
+    remedy = (
+        f"(it supports {', '.join(algorithms)}); install cryptography>=48 with OpenSSL >= 3.5 for it, as in the "
+        "PyPI wheels, or set python= to an interpreter that has it"
+    )
+    algorithm = public_key.partition(":")[0]
+    if algorithm not in algorithms:
+        raise ValueError(
+            f"the daemon's interpreter {policy.python} cannot sign with the enrollment's {algorithm} response key "
+            + remedy
+        )
+    unverifiable = sorted({key.partition(":")[0] for key in policy.authorized_keys} - set(algorithms))
+    if unverifiable:
+        raise ValueError(
+            f"the daemon's interpreter {policy.python} cannot verify the requests of the {', '.join(unverifiable)} "
+            f"keys in authorized_keys {remedy}; or remove those keys"
+        )
     document = {
         "format": _DAEMON_FORMAT,
         "format_version": _DAEMON_VERSION,
         "protocol_version": _DAEMON_PROTOCOL_VERSION,
         "workspace_id": policy.workspace_id,
         "enrollment_id": policy.enrollment_id,
-        "daemon_public_key": response_public_key(policy.response_seed),
-        "configuration_digest": read_active_snapshot(policy.daemon)[1],
+        "daemon_public_key": public_key,
+        "configuration_digest": configuration_digest,
         "configurations": {
             launcher.name: {
                 "digest": policy.configuration_digest(launcher.name),
@@ -705,9 +867,70 @@ def _write_daemon_document(policy: Policy) -> None:
             for launcher in policy.launchers
         },
         "request_max_age": policy.request_max_age,
+        "signature_algorithms": list(algorithms),
     }
+    data = _canonical_bytes(document) + b"\n"
+    if len(data) > MAX_DAEMON_DOCUMENT_BYTES:
+        raise ValueError(
+            f"{_DAEMON_DOCUMENT} would be {len(data)} bytes, more than the {MAX_DAEMON_DOCUMENT_BYTES} clients read; "
+            "approve fewer launchers"
+        )
+    return data
+
+
+def _preflight(policy: Policy, *, public_key: str | None = None) -> None:
+    """Check, before anything is activated, that *policy* can be served: probe the daemon's interpreter and size
+    the ``daemon.json`` it would publish.
+
+    :param policy: The compiled policy about to be activated.
+    :param public_key: The response public key, when the seed does not exist yet.
+    :raises ValueError: As :func:`_service_algorithms` and :func:`_daemon_document`.
+    """
+
+    _daemon_document(
+        policy,
+        public_key=_response_public_key(policy) if public_key is None else public_key,
+        configuration_digest=_DIGEST_PLACEHOLDER,
+        algorithms=_service_algorithms(policy),
+    )
+
+
+def _new_response_key(policy: Policy, algorithms: Sequence[str]) -> PrivateKey:
+    """Generate a new enrollment's response key: the default algorithm when the daemon's interpreter can sign with
+    it, otherwise Ed25519, with a WARNING naming the remedy."""
+
+    preferred = default_signature_algorithm()
+    if preferred in algorithms:
+        return generate_private_key()
+    _LOGGER.warning(
+        "the daemon's interpreter %s cannot sign with %s, so this enrollment's response key is Ed25519; install "
+        "cryptography>=48 with OpenSSL >= 3.5 for it, as in the PyPI wheels, and enroll again for a post-quantum key",
+        policy.python,
+        preferred,
+        extra={"context": "signature_algorithm_fallback"},
+    )
+    return generate_private_key(ED25519)
+
+
+def _write_daemon_document(policy: Policy) -> None:
+    """Install ``exchange/daemon.json``: the unsigned menu a client reads, never a trust anchor.
+
+    The exchange is opened from a workspace-root descriptor without following symlinks, and the document
+    is installed by an exclusive temporary and a rename, so whatever the client left at the name is
+    replaced rather than followed. It advertises what the daemon's interpreter can verify
+    (:func:`_service_algorithms`, which the preflight already probed).
+
+    :param policy: The active policy.
+    """
+
+    data = _daemon_document(
+        policy,
+        public_key=_response_public_key(policy),
+        configuration_digest=read_active_snapshot(policy.daemon)[1],
+        algorithms=_service_algorithms(policy),
+    )
     try:
-        install_document(policy.workspace, _DAEMON_DOCUMENT, _canonical_bytes(document) + b"\n")
+        install_document(policy.workspace, _DAEMON_DOCUMENT, data)
     except (OSError, ExchangeUnavailableError) as exc:
         raise ValueError(
             f"cannot publish {policy.exchange / _DAEMON_DOCUMENT}: {exc}; the workspace's exchange must be "
@@ -762,6 +985,11 @@ def initialize(
     Configuration values that *changes* does not set are discovered: executables on ``PATH``, the running
     interpreter, the effective Slurm configuration and its cluster, 128 submissions, and ``force=false``.
 
+    Before anything is created, the configured interpreter is probed for the signature algorithms it can sign and
+    verify with, as the bootstrap runs it: the response key uses the default algorithm when it can sign with it
+    (Ed25519 otherwise, with a WARNING), ``daemon.json`` advertises what it can verify, and the prospective
+    ``daemon.json`` is sized against what clients read.
+
     :param workspace: Workspace data root.
     :param changes: ``(operation, "KEY=VALUE")`` pairs with operation ``set`` or ``add``, applied in order to
         ``CONFIGURATION_KEYS`` and ``INITIALIZE_KEYS``; at least one launcher and one key must result.
@@ -791,11 +1019,13 @@ def initialize(
     cluster = _cluster(cluster, configuration.slurm_conf, None if scontrol is None else Path(scontrol))
     policy = _compile(workspace, secrets.token_hex(16), cluster, configuration)
     _runtime_policy_bytes(policy)
+    response_key = _new_response_key(policy, _service_algorithms(policy))
+    _preflight(policy, public_key=response_key.public_key.text)
     for directory in (policy.daemon, policy.snapshots, policy.broker):
         _mkdir_exclusive(directory)
     _fs.make_dirs(policy.workspace / LAUNCHERS_DIRECTORY, durable=True)
     _save_configuration(policy.daemon, configuration)
-    initialize_response_seed(policy.daemon)
+    initialize_response_seed(policy.daemon, key=response_key)
     with Ledger(
         policy.broker,
         policy.workspace_id,
@@ -892,6 +1122,10 @@ def activate(workspace: Path) -> tuple[Path, tuple[str, ...] | None]:
     decision and stops once it changed (never between deciding a submission and submitting it); ``daemon run``
     then starts it again on the change.
 
+    Before anything is published, the configured interpreter is probed and the prospective ``daemon.json`` sized,
+    as by ``init``; an existing response key of any algorithm is kept, and refused when that interpreter cannot
+    sign with it.
+
     :param workspace: Workspace data root.
     :return: The active runtime snapshot, and the names of the launchers whose approval changed, or
         ``None`` when the active snapshot already matched.
@@ -902,6 +1136,7 @@ def activate(workspace: Path) -> tuple[Path, tuple[str, ...] | None]:
 
     old_snapshot, old, old_digest = _active(workspace)
     new = _recompile(old, _load_configuration(old))
+    _preflight(new)
     _validate_private_directory(old.snapshots)
     _fs.make_dirs(new.workspace / LAUNCHERS_DIRECTORY, durable=True)
     # Opening the ledger refuses an earlier version's SQLite ledger and an identity mismatch; it takes no lock.
@@ -1015,8 +1250,11 @@ def relocate(workspace: Path) -> Path | None:
     if not os.path.lexists(workspace / WORKSPACE_DIRECTORY / DAEMON_DIRECTORY):
         return None
     snapshot, policy = _moved_active(workspace)
-    if policy.workspace != workspace or read_active_snapshot(policy.daemon)[0] != snapshot:
+    moved = policy.workspace != workspace or read_active_snapshot(policy.daemon)[0] != snapshot
+    if moved:
         policy = replace(policy, workspace=workspace)
+    _preflight(policy)
+    if moved:
         _validate_private_directory(policy.snapshots)
         snapshot = _publish(policy)
     _write_daemon_document(policy)

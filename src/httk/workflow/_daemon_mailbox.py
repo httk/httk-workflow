@@ -22,8 +22,10 @@ from pathlib import Path, PurePosixPath
 from typing import Self
 
 from . import _fs
+from ._daemon_protocol import _MAX_REQUEST_SIZE
 
-MAX_DOCUMENT_BYTES = 16 * 1024
+#: The largest mailbox document: exactly the protocol's request and response bound.
+MAX_DOCUMENT_BYTES = _MAX_REQUEST_SIZE
 #: The most publications one scan returns; the rest wait for a later scan, after these were consumed.
 MAX_DIRECTORY_ENTRIES = 4096
 #: The most directory entries one scan examines, whatever their names.

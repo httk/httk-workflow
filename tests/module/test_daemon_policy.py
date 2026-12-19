@@ -4,14 +4,39 @@ import base64
 import importlib
 import json
 import os
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from httk.core.crypto import (
+    ED25519,
+    MLDSA87_ED448_SHAKE256,
+    SIGNATURE_ALGORITHMS,
+    PublicKey,
+    generate_private_key,
+    signature_algorithm_available,
+)
 
-from httk.workflow._daemon_policy import ApprovedLauncher, load_policy, policy_document
+from httk.workflow import _daemon_policy as policy_module
+from httk.workflow._daemon_policy import (
+    MAX_POLICY_BYTES,
+    PUBLIC_KEY_BYTES,
+    SIGNATURE_BYTES,
+    ApprovedLauncher,
+    canonical_key_text,
+    load_policy,
+    policy_document,
+)
+
+#: Tests that create or check composite keys: the backend (cryptography>=48 with OpenSSL >= 3.5) is optional.
+_COMPOSITE = pytest.mark.skipif(
+    not signature_algorithm_available(MLDSA87_ED448_SHAKE256),
+    reason="needs the composite signature backend (cryptography>=48 with OpenSSL >= 3.5)",
+)
 
 AUTHORIZED_KEY = "ed25519:" + base64.b64encode(bytes(range(32))).decode("ascii")
 DIGEST = "0123456789abcdef" * 4
@@ -318,7 +343,7 @@ def test_authorized_keys_are_canonical_unique_ed25519_values(tmp_path: Path) -> 
     ):
         document = _document(tmp_path)
         document["authorized_keys"] = [invalid]
-        with pytest.raises(ValueError, match="canonical Ed25519"):
+        with pytest.raises(ValueError, match="canonical public keys"):
             load_policy(_write(tmp_path, document))
 
     document = _document(tmp_path)
@@ -384,7 +409,7 @@ def test_policy_source_is_bounded_regular_and_nofollow(tmp_path: Path) -> None:
         load_policy(directory)
 
     large = tmp_path / "large.json"
-    large.write_bytes(b"x" * (64 * 1024 + 1))
+    large.write_bytes(b"x" * (MAX_POLICY_BYTES + 1))
     with pytest.raises(ValueError, match="too large"):
         load_policy(large)
 
@@ -481,3 +506,117 @@ def test_a_previous_version_policy_is_refused_as_unsupported(tmp_path: Path) -> 
         load_policy(_write(tmp_path, document))
     with pytest.raises(ValueError, match="fields are missing or unknown"):
         load_policy(_write(tmp_path, {**_document(tmp_path), "exchange": str(tmp_path / "site/exchange")}))
+
+
+def _key_text_samples() -> list[object]:
+    """Valid and invalid key texts of both algorithms, including every spelling a strict check must refuse."""
+
+    ed25519 = generate_private_key(ED25519).public_key
+    composite = generate_private_key(MLDSA87_ED448_SHAKE256).public_key
+    mldsa, ed448 = composite.raw[:2592], composite.raw[2592:]
+    prime = 2**448 - 2**224 - 1
+    ed448_points = [
+        bytes(57),  # y = 0, small order
+        b"\x01" + bytes(56),  # y = 1, the identity
+        b"\x01" + bytes(55) + b"\x80",  # y = 1 with the sign bit
+        (prime - 1).to_bytes(57, "little"),  # y = -1, small order
+        prime.to_bytes(57, "little"),  # y = p, a non-canonical encoding
+    ]
+    encoded = base64.b64encode(ed25519.raw).decode("ascii")
+    return [
+        ed25519.text,
+        composite.text,
+        encoded,  # bare base64 is the legacy Ed25519 spelling, never canonical text
+        "ed25519:" + encoded[:-2] + "B=",  # nonzero padding bits
+        "ed25519:" + encoded.rstrip("="),
+        "ed25519:" + encoded + "\n",
+        " " + ed25519.text,
+        "ED25519:" + encoded,
+        "rsa:" + encoded,
+        "ed25519:" + base64.b64encode(ed25519.raw[:31]).decode("ascii"),
+        "ed25519:" + base64.b64encode(composite.raw).decode("ascii"),
+        "mldsa87-ed448-shake256:" + encoded,
+        "mldsa87-ed448-shake256:" + base64.b64encode(composite.raw[:-1]).decode("ascii"),
+        "mldsa87-ed448-shake256:" + base64.b64encode(composite.raw + b"\0").decode("ascii"),
+        composite.text + "=",
+        composite.text.removeprefix("mldsa87-ed448-shake256:"),
+        *("mldsa87-ed448-shake256:" + base64.b64encode(mldsa + point).decode("ascii") for point in ed448_points),
+        "mldsa87-ed448-shake256:" + base64.b64encode(mldsa + ed448).decode("ascii"),
+        "ed25519:",
+        ":",
+        "",
+        None,
+        32,
+        b"ed25519:" + encoded.encode("ascii"),
+    ]
+
+
+def _core_canonical(value: object) -> bool:
+    try:
+        return PublicKey.from_text(value).text == value  # type: ignore[arg-type]
+    except ValueError:
+        return False
+
+
+@_COMPOSITE
+def test_bootstrap_key_validator_has_parity_with_core_public_key_text() -> None:
+    samples = _key_text_samples()
+    assert [canonical_key_text(value) for value in samples] == [_core_canonical(value) for value in samples]
+    assert sum(_core_canonical(value) for value in samples) == 3  # both generated keys and the rebuilt composite
+
+
+@_COMPOSITE
+def test_bootstrap_length_tables_have_parity_with_core_keys_and_signatures() -> None:
+    assert set(PUBLIC_KEY_BYTES) == set(SIGNATURE_BYTES) == set(SIGNATURE_ALGORITHMS)
+    for algorithm in SIGNATURE_ALGORITHMS:
+        key = generate_private_key(algorithm)
+        assert len(key.public_key.raw) == PUBLIC_KEY_BYTES[algorithm]
+        assert len(key.sign(b"daemon")) == SIGNATURE_BYTES[algorithm]
+
+
+@_COMPOSITE
+def test_isolated_policy_module_validates_key_text_without_site_packages(tmp_path: Path) -> None:
+    samples = [value for value in _key_text_samples() if isinstance(value, str)]
+    script = (
+        "import json, runpy, sys\n"
+        "try:\n"
+        "    import httk.core\n"
+        "except ImportError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise SystemExit('httk.core is importable in the isolated bootstrap')\n"
+        "api = runpy.run_path(sys.argv[1])\n"
+        "print(json.dumps([api['canonical_key_text'](value) for value in json.load(sys.stdin)]))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", script, str(Path(policy_module.__file__))],
+        input=json.dumps(samples),
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == [_core_canonical(value) for value in samples]
+
+
+@_COMPOSITE
+def test_policy_accepts_composite_authorized_keys_and_bounds_them(tmp_path: Path) -> None:
+    composite = generate_private_key(MLDSA87_ED448_SHAKE256).public_key.text
+    document = _document(tmp_path)
+    document["authorized_keys"] = [AUTHORIZED_KEY, composite]
+    assert load_policy(_write(tmp_path, document)).authorized_keys == (AUTHORIZED_KEY, composite)
+    for invalid in (composite.removeprefix("mldsa87-ed448-shake256:"), composite + "=", composite[:-4]):
+        document["authorized_keys"] = [invalid]
+        with pytest.raises(ValueError, match="canonical public keys"):
+            load_policy(_write(tmp_path, document))
+    # 128 composite operators fit the bound; a policy file beyond it is refused when read.
+    many = [generate_private_key(MLDSA87_ED448_SHAKE256).public_key.text for _ in range(128)]
+    document["authorized_keys"] = many
+    path = _write(tmp_path, document)
+    assert path.stat().st_size < MAX_POLICY_BYTES
+    assert load_policy(path).authorized_keys == tuple(many)
+    document["authorized_keys"] = many * 2
+    with pytest.raises(ValueError, match=f"too large: the limit is {MAX_POLICY_BYTES} bytes"):
+        load_policy(_write(tmp_path, document))

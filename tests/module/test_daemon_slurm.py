@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from httk.workflow._bundles import exchange_pool
-from httk.workflow._daemon_auth import sign_request
+from httk.workflow._daemon_auth import sign_request, verify_response
 from httk.workflow._daemon_keys import initialize_response_seed, response_public_key
 from httk.workflow._daemon_mailbox import MailboxDirectory
 from httk.workflow._daemon_policy import ApprovedLauncher, Policy
@@ -480,7 +480,10 @@ def test_mailbox_to_scheduler_replays_after_reopening_private_state(policy: Poli
                     request.request_id + ".json", encode_request(sign_request(request, seed_path=client_seed))
                 )
             broker.run(threading.Event(), once=True)
-            assert decode_response(responses.read(start.request_id + ".json")) == submitted
+            # A replayed answer is re-signed: composite signatures are randomized, so compare what they authenticate.
+            replayed = decode_response(responses.read(start.request_id + ".json"))
+            verify_response(replayed, response_public_key(response_seed))
+            assert replace(replayed, signature=None) == replace(submitted, signature=None)
             assert decode_response(responses.read(status.request_id + ".json")).scheduler_state == "RUNNING"
             assert decode_response(responses.read(cancel.request_id + ".json")).outcome == "cancel_requested"
             assert requests.names() == ()

@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 import pytest
+from httk.core.crypto import MLDSA87_ED448_SHAKE256, generate_private_key, signature_algorithm_available
 
 from httk.workflow import Workspace, _bundles, _fs, _kernel
 from httk.workflow._bundles import (
@@ -34,6 +35,12 @@ from httk.workflow.errors import WorkflowError
 from httk.workflow.models import make_job_key
 from v3_helpers import cli_owner, job_mapping
 from v3_helpers import workspace as v3_workspace
+
+#: Tests that create or check composite keys: the backend (cryptography>=48 with OpenSSL >= 3.5) is optional.
+_COMPOSITE = pytest.mark.skipif(
+    not signature_algorithm_available(MLDSA87_ED448_SHAKE256),
+    reason="needs the composite signature backend (cryptography>=48 with OpenSSL >= 3.5)",
+)
 
 SOURCE = "2d7f3f6e-6f7a-4a4b-9a43-4c1f0d6c8e03"
 ADOPTER = "7c1e9a52-3b0d-4f6e-8a21-5d4c3b2a1f09"
@@ -962,6 +969,25 @@ def test_rekey_forces_the_claim_pool_of_the_owner_key(tmp_path: Path, keyed: boo
     assert _bundles.exchange_pool(key if keyed else None) == expected
     pools = [JobDefinition.from_path(rekeyed.member_dir(bundle, m) / "job.json").claim_pool for m in rekeyed.members]
     assert pools == [expected] * 3
+
+
+@_COMPOSITE
+def test_composite_owner_key_is_canonical_text_and_names_its_own_pool(tmp_path: Path) -> None:
+    key = generate_private_key(MLDSA87_ED448_SHAKE256).public_key.text
+    legacy = json.loads(
+        BundleManifest(uuid.uuid4().hex, SOURCE, CREATED, None, None, (member_of(family()[0], None),)).to_json()
+    )
+    assert BundleManifest.from_mapping({**legacy, "owner_key": key}).owner_key == key
+    encoded = key.removeprefix("mldsa87-ed448-shake256:")
+    for invalid in (encoded, key + "=", "mldsa87-ed448-shake256:" + encoded[:-4], "ed25519:" + encoded, " " + key):
+        with pytest.raises(BundleError, match="owner_key must be a canonical public key"):
+            BundleManifest.from_mapping({**legacy, "owner_key": invalid})
+    jobs = family()
+    scratch, bundle, manifest = inbox(tmp_path, "s", jobs, owner_key=key)
+    rekeyed = rekey_untrusted(scratch, bundle, manifest, workspace_id=ADOPTER)
+    expected = "exchange-" + hashlib.sha256(key.encode()).hexdigest()[:16]
+    pools = [JobDefinition.from_path(rekeyed.member_dir(bundle, m) / "job.json").claim_pool for m in rekeyed.members]
+    assert rekeyed.owner_key == key and pools == [expected] * 3
 
 
 def test_rekey_is_deterministic_per_workspace(tmp_path: Path) -> None:
