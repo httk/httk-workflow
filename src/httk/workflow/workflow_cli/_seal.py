@@ -5,10 +5,18 @@ The ``seal``/``unseal``/``verify`` verbs live beside the subjects they act on: `
 """
 
 import json
-from collections.abc import Mapping, Sequence
+import sys
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
+from httk.core.cli import CLIContext
+
+from ..projects import LegacyProjectError, discover_project
 from ..seals import UNVERIFIABLE, VALID_TRUSTED, VALID_UNKNOWN_KEY, _trust_anchors
+
+#: One verified document for the upgrade hint: its project root (``None`` outside any), verdict, verified signers
+#: and their algorithms (parallel to the signers, as a verification reports them).
+type HintDocument = tuple[Path | None, str, Sequence[str], Sequence[str]]
 
 
 def _default_trusted_keys(path: Path, explicit: list[str]) -> list[str]:
@@ -69,3 +77,64 @@ def render_seal_entries(entries: Sequence[Mapping[str, object]], *, as_json: boo
             print(f"  {discrepancy['kind']}\t{discrepancy['path']}")
     print(final)
     return exit_code
+
+
+def enclosing_project(path: Path) -> Path | None:
+    """Return the project whose continuity the upgrade hint compares against: the one enclosing *path*.
+
+    :param path: The verified tree.
+    :return: The project root, or ``None`` outside any (or inside a legacy) project.
+    """
+
+    try:
+        return discover_project(path)
+    except (LegacyProjectError, OSError, ValueError):
+        return None
+
+
+def entry_documents(project: Path | None, entries: Iterable[Mapping[str, object]]) -> list[HintDocument]:
+    """Return the upgrade-hint documents of seal verification entries (``SealVerification.as_entry``).
+
+    :param project: The project the entries' tree lies in, or ``None``.
+    :param entries: The verdict entries.
+    :return: One document per entry.
+    """
+
+    documents: list[HintDocument] = []
+    for entry in entries:
+        signers, algorithms = entry.get("signers"), entry.get("signer_algorithms")
+        documents.append(
+            (
+                project,
+                str(entry.get("verdict")),
+                [str(item) for item in signers] if isinstance(signers, list) else [],
+                [str(item) for item in algorithms] if isinstance(algorithms, list) else [],
+            )
+        )
+    return documents
+
+
+def print_upgrade_hint(documents: Iterable[HintDocument], context: CLIContext) -> None:
+    """Print the ``httk project upgrade`` hint once on stderr when a verified document can take current signatures.
+
+    It is computed from verification results the command already has, compared once per project against the
+    local key rings and the project's pin (:func:`~httk.core.project.upgrade.upgrade_hint_needed`), with each
+    verified signer's algorithm, so a signer the project's accepted-algorithm policy excludes never continues.
+    Blocked and not-applicable documents never trigger it; a key ring or project that cannot be read only
+    suppresses it. It never changes the command's output or exit status.
+
+    :param documents: The verified documents.
+    :param context: The command's context, for its program name.
+    """
+
+    from httk.core.project.upgrade import signer_continuity, upgrade_hint, upgrade_hint_needed
+
+    by_project: dict[Path | None, list[tuple[str, Sequence[str], Sequence[str]]]] = {}
+    for project, verdict, signers, algorithms in documents:
+        by_project.setdefault(project, []).append((verdict, signers, algorithms))
+    try:
+        needed = any(upgrade_hint_needed(found, signer_continuity(project)) for project, found in by_project.items())
+    except (OSError, ValueError):
+        return
+    if needed:
+        print(upgrade_hint(context.program), file=sys.stderr)

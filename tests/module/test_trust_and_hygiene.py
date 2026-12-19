@@ -13,9 +13,9 @@ import pytest
 from httk.core.cli import CLIContext
 from httk.core.crypto import ed25519_generate_seed, ed25519_public_key, ed25519_sign
 from httk.core.identity import (
-    identity_key_paths,
     identity_public_key,
     initialize_identity,
+    resolve_operator_identity,
     sign_document,
     verify_document,
 )
@@ -330,7 +330,7 @@ def test_signed_operator_request_round_trips_and_is_attributed(tmp_path: Path, m
     created, identity = initialize_identity("Me", "me@example.org")
     assert created and identity.short == "me"
     workspace, ref = _request_workspace(tmp_path)
-    published = _cancel(workspace, ref, "Me <me@example.org>", identity_key_paths("me")[0])
+    published = _cancel(workspace, ref, "Me <me@example.org>", resolve_operator_identity("me").seed_path)
     document = json.loads(published.read_text(encoding="utf-8"))
     assert document["operator_key"] == identity_public_key()
     assert verify_document(document).valid
@@ -361,7 +361,7 @@ def test_forged_operator_request_is_quarantined(tmp_path: Path, monkeypatch) -> 
     _isolate(tmp_path, monkeypatch)
     configure_identity()
     workspace, ref = _request_workspace(tmp_path)
-    published = _cancel(workspace, ref, "an-impostor", identity_key_paths("local")[0])
+    published = _cancel(workspace, ref, "an-impostor", resolve_operator_identity("local").seed_path)
     # Everything about the request is honest except who is claimed to have said it.
     forged = {**json.loads(published.read_text(encoding="utf-8")), "operator": "somebody-else"}
     published.write_text(json.dumps(forged), encoding="utf-8")

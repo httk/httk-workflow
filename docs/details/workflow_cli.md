@@ -138,7 +138,7 @@ Remote-capable commands (workspace status, settings, `gc`, `check`, `repair`,
 | `workspace check [NAME...]` | check the job tree, read-only, for what the kernel cannot resolve; only while nothing else uses the workspace | `--json` |
 | `workspace repair NAME...` | check like `workspace check`, then quarantine unparsable entries and fix the exchange index, after confirmation; quiescent workspace only | `--yes`, `--json` |
 | `workspace gc [NAME...]` | collect what the retention policy allows and recover dead owners (remote: over the adapter) | `--dry-run`, `--category CATEGORY` (repeatable), `--json` |
-| `workspace seal [NAME...]` | record every job's seal digest under one signed workspace seal, listing the unsealed jobs; `--upgrade` upgrades a version 1 seal in place (see {doc}`sealing`) | `--keys REFS`, `--upgrade`, `--trusted-key` (with `--upgrade`) |
+| `workspace seal [NAME...]` | record every job's seal digest under one signed workspace seal, listing the unsealed jobs; an older seal takes current signatures through `httk project upgrade` (see {doc}`sealing`) | `--keys REFS` |
 | `workspace unseal [NAME...]` | remove a workspace's seal, refused while its project is sealed | `--yes` skips the confirmation |
 | `workspace verify [NAME...]` | verify a workspace seal and list the jobs that drifted since it; drift exits `1`, an unverifiable signature `4` | `--trusted-key`, `--json`, `--deep` (also verify each recorded job seal), `--content` (implies `--deep`, also checks uncompressed digests) |
 
@@ -763,7 +763,11 @@ state tree, and `job why JOB` shows its hold, destination and the way back.
 ### Sealing, detaching and unlocking jobs
 
 `job seal` and `job unseal` are the per-job half of {doc}`sealing`. `job seal`
-seals a succeeded job that has no seal yet, with the workspace's `seal.keys`.
+seals a succeeded job that has no seal yet, with the workspace's `seal.keys`;
+a key there that cannot sign (an identity selector that selects no key, an
+absent seed file, a key of an algorithm that cannot sign here, a project key
+that is no longer the pin) refuses it rather than sealing with fewer keys
+(see {doc}`sealing`).
 `job unseal` releases a succeeded job from its seal, after confirmation, which
 is what lets `job delete` remove it.
 
@@ -1511,10 +1515,12 @@ On a workspace of a `mount-daemon` remote (`-w REMOTE:WS`), `run` asks the
 remote's daemon to start one approved manager configuration with a typed,
 signed request: `--configuration NAME` (required there) names it, `--time-limit`
 sets the job's Slurm `--time` (above 120 s and up to the configuration's
-`slurm.time_limit_max`), `--request-id` fixes the request ID for a retry and
-`--wait-seconds` (0.05 to 120, default 10) bounds the mailbox wait. No other
-manager option applies there, and `--configuration`, `--request-id` and
-`--wait-seconds` are refused for every other workspace. `httk manager status`,
+`slurm.time_limit_max`), `--request-id` fixes the request ID for a retry,
+`--wait-seconds` (0.05 to 120, default 10) bounds the mailbox wait and
+`--operator SHORT[#SELECTOR]` selects the identity, or one key of its ring,
+that signs. No other manager option applies there, and `--configuration`,
+`--request-id`, `--wait-seconds` and `--operator` are refused for every other
+workspace. `httk manager status`,
 `log` and `cancel` follow the started managers; see {doc}`workspace_daemon`.
 
 Every confined manager without placement prefixes that takes the `default` pool
@@ -1709,9 +1715,20 @@ mounted `EXCHANGE/exchange.json` and, when present, the daemon identities in
 
 | Command | What it does | Notable options |
 | --- | --- | --- |
-| `manager status REMOTE` | print passive status, inspect a manager with `--handle`, or inspect an original job command with `--request-id` | mutually exclusive `--handle` / `--request-id`; `--wait-seconds` |
-| `manager cancel REMOTE` | request manager cancellation | required `--handle`; `--request-id`, `--wait-seconds` |
+| `manager status REMOTE` | print passive status, inspect a manager with `--handle`, or inspect an original job command with `--request-id` | mutually exclusive `--handle` / `--request-id`; `--wait-seconds`, `--operator` |
+| `manager cancel REMOTE` | request manager cancellation | required `--handle`; `--request-id`, `--wait-seconds`, `--operator` |
 | `manager log REMOTE` | print a manager's published log | required `--handle` |
+| `manager rotate-key -w REMOTE:WS` | rotate the daemon's authorization from another accepted key of the identity's ring to its default key; `--request-id` of a cached rotation resends it before any key is selected | `--operator SHORT[#SELECTOR]`, `--request-id`, `--wait-seconds` |
+
+Every signed command to a daemon (`run`, `manager status` with `--handle` or
+`--request-id`, `manager cancel`, and the job commands) takes `--operator
+SHORT[#SELECTOR]`: `SHORT` signs with the identity's default key,
+`SHORT#ALGORITHM` or `SHORT#sha256:FINGERPRINT` with that key of its ring.
+Before sending, the client compares the key with the `accepted_keys` the
+daemon publishes: when the default key is not accepted but exactly one other
+key of the ring is, it first rotates that key to the default key; otherwise it
+fails at once and names the fingerprint to authorize. A key selected
+explicitly is never rotated to; see {doc}`workspace_daemon` (key rotation).
 
 The daemon itself is set up on its host with `httk daemon` (see
 {doc}`workspace_daemon`):
@@ -1720,8 +1737,10 @@ The daemon itself is set up on its host with `httk daemon` (see
 | --- | --- | --- |
 | `daemon init WORKSPACE [KEY=VALUE...]` | approve global `slurm` launchers, create and enable the exchange when it is not enabled and enroll the workspace, then check the sandbox | `--add KEY=VALUE` |
 | `daemon set WORKSPACE KEY=VALUE...` | change the daemon configuration (values, then `--add`, then `--remove`), activated by `reload` or when the daemon next starts | `--add KEY=VALUE`, `--remove KEY=VALUE` |
-| `daemon unset WORKSPACE KEY...` | clear `sacct` or `slurm_conf`, or reset `max_submissions` or `force` to its default | |
-| `daemon show WORKSPACE` | describe the enrollment and its daemon configuration | `--json` |
+| `daemon unset WORKSPACE KEY...` | clear `sacct` or `slurm_conf`, or reset `max_submissions`, `force` or `key_rotation` to its default | |
+| `daemon show WORKSPACE` | describe the enrollment, its key successions (inert and conflicting ones marked), its pending succession clearings and its daemon configuration | `--json` |
+| `daemon succession add OLD NEW WORKSPACE` | declare that the accepted key OLD was rotated to NEW, which then signs in its place and owns what it owned; needs a version 7 policy, also with `key_rotation=false` | `--json` |
+| `daemon succession clear OLD WORKSPACE` | remove the successions of OLD (also conflicting ones); warns about managers its successors started that still claim OLD's jobs; run again, it completes an interrupted clear (also by the fingerprint `daemon show` lists as pending) | `--json` |
 | `daemon check WORKSPACE` | activate the configuration and check the real sandbox and scheduler clients | |
 | `daemon run WORKSPACE` | activate the configuration and run the confined Slurm broker | `--once` |
 | `daemon reload WORKSPACE` | activate the changed configuration and launcher bundles; a running daemon restarts on it | |
@@ -1834,7 +1853,9 @@ Verify the whole tree with `httk project verify`.
 `job verify` and `workspace verify --deep` mirror `project verify --manifest`:
 `ok` (exit 0) when every entry is `valid_trusted`, `UNTRUSTED` (exit 3) when no
 entry is invalid but a signer is untrusted, `FAILED` (exit 1) on any invalid
-entry, an unsealed job included. See {doc}`sealing`.
+entry, an unsealed job included. When a seal they verified could take current
+signatures, both print one hint on stderr naming `httk project upgrade`,
+without changing their output or exit status. See {doc}`sealing`.
 
 ## Signed manifests and operator identity
 
@@ -1857,7 +1878,7 @@ instead.
 ### What a verified manifest proves
 
 The signing key lives in the tree it signs: `httk_project/keys/project.seed`
-has mode `0600` and is excluded from the manifest, but not absent. **Anybody who
+(after `httk project rekey`, `httk_project/keys/project~<fpr16>.seed`) has mode `0600` and is excluded from the manifest, but not absent. **Anybody who
 can write the project directory can re-sign it.** A manifest proves that the
 tree is exactly what somebody with the seed described; it is not a tamper seal
 against an attacker with write access. Verification compares the signing key
@@ -1886,7 +1907,8 @@ A request verb records the selected identity's `Name <email>` label and signs th
 request with that identity's key. Omitting `--operator` selects the default
 identity. A selector containing `<` is a literal `Name <email>` label, signed
 with the default identity's key; any other selector must be a configured short
-name. For remote requests the control-center identity signs locally; every
+name, which signs with the identity's default key, or `SHORT#ALGORITHM` or
+`SHORT#sha256:FINGERPRINT`, which signs with that key of its ring. For remote requests the control-center identity signs locally; every
 request is built and signed before any is sent, and the signed requests travel
 in as many remote commands as their size needs, in order (a remote command is
 one argument, at most 128 KiB). Every batch is preflighted (its documents

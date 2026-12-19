@@ -32,12 +32,16 @@ outside any workspace.
 
 The authority is the job's `state.json`, which records the SHA-256 of the seal
 document the manager wrote: a seal document a job planted itself proves
-nothing. A job seal is never rewritten, not even to upgrade its format.
+nothing. A job seal is never rebuilt or re-signed in place: `httk project
+upgrade` may only append signature layers after its bytes (see [Signature layers and `httk project
+upgrade`](#signature-layers-and-httk-project-upgrade)); every digest of a seal,
+here and below, is of its *base* bytes, the document as first written, which
+layers never change.
 
 ### Workspace seal
 
 A workspace seal records the digests (`seal_sha256` and `seal_shake256`) of
-every job's seal, or `null` for a job without one, which `workspace seal` lists as unsealed. It lives at
+every job seal's base bytes, or `null` for a job without one, which `workspace seal` lists as unsealed. It lives at
 `.httk-workspace/seal.json`. Each record names its job by key, id and
 placement. `httk workspace verify` lists every job that drifted since the
 snapshot and exits `1` on any drift: `missing_job` (no job of the recorded key),
@@ -72,8 +76,9 @@ Seals are written as `httk-seal` format version 2: the body names its signers
 (`body_shake256`), so a signature can be neither added nor removed without
 breaking the seal, and a key may be Ed25519 or the post-quantum composite
 `mldsa87-ed448-shake256`. Version 1 seals (SHA-256 body digest, signers listed
-only beside the body) are still read and verified unchanged; see
-[Upgrading version 1 seals](#upgrading-version-1-seals). A seal with no signing
+only beside the body) are still read and verified unchanged; see [Signature
+layers and `httk project upgrade`](#signature-layers-and-httk-project-upgrade)
+for how an older seal takes signatures by current keys. A seal with no signing
 key that resolves is written unsigned, with an empty `signers` list.
 
 ## Auto-sealing succeeded jobs
@@ -105,15 +110,39 @@ A seal is signed by one or more keys, each named by a *ref*:
 | Ref | Signs with |
 | --- | --- |
 | `project` | the project's own signing seed, discovered from the tree |
-| `identity` | the default operator identity |
-| `identity:<short>` | a named operator identity |
+| `identity` | the default operator identity's default key |
+| `identity:<selector>` | one key of an identity's key ring: `SHORT` (its default key), `SHORT#ALGORITHM` or `SHORT#sha256:HEX` (see {external+httk-core:doc}`identity`) |
 | a path | a seed file (a base64 Ed25519 seed, or an `ALGORITHM:BASE64` key) |
 
 The `--keys REFS` option on `workspace seal` and `project seal` overrides the
 setting (or the project's `seal_keys` member) for that call; `job seal` uses
-the setting. A ref that cannot be resolved, or whose key's algorithm cannot
-sign on this installation, is skipped with a warning; a manager never fails a
-succeeded job for a key reason, it seals unsigned instead.
+the setting. A `project` or `identity` ref with no key here at all (no
+project, no project seed on this machine, no configured identity) is a missing
+role, and the others still sign. Without a `seal.keys` setting (and for the
+tree of `httk collect`), the default `project,identity` below an httk v1
+project (`ht.project`) is no error either: each ref the legacy project stops is
+a missing role, with a warning naming `httk project import-v1`; refs you name
+(`--keys`, `seal.keys`) fail there. Any other ref that cannot sign is never
+skipped silently: an explicit `identity:<selector>` that is malformed, selects
+no key or several, or names a verify-only key, a seed file that is absent or
+unreadable, a key whose algorithm cannot sign on this installation, a key
+designated twice (a project key signing as an identity, say) and a project key
+that is no longer the project's pin all refuse `workspace seal`, `job seal` (the
+request is dropped with the reason), a move's release record and `httk
+collect`'s id ledger with an error naming the ref, rather than signing with
+fewer keys than asked. The keys are checked again immediately before they
+sign, all of them in one check, so keys resolved before a `httk project rekey`
+never sign afterwards.
+Only a manager sealing a succeeded job, which it never fails for a key reason,
+leaves such a key out, with a warning, and seals unsigned when none is left.
+`httk workspace set seal.keys=...` stores each identity selector
+pinned to its key: `identity:SHORT#ALGORITHM` and a fingerprint prefix are
+stored as `identity:SHORT#sha256:<fingerprint>` (a bare `identity:SHORT` keeps
+following the default key), and a selector that selects no key or several is
+refused.
+
+A job seal is at most 32 MiB and a release record at most 1 MiB, the sizes
+every reader accepts: a larger one is refused before anything is written.
 
 ## What a seal refuses
 
@@ -156,8 +185,8 @@ These still work unchanged:
 A file too large to copy, such as a trajectory, is handed to a later job by
 moving it: `httk job new --input-move-from-job NAME=PATH` (or
 `new_job(..., move_inputs=...)`) renames PATH, inside a succeeded job of the
-same workspace, into the new job. The job seal is never rewritten, since
-workspace and project seals bind its digest. Instead, before the file moves,
+same workspace, into the new job. The job seal's base bytes never change,
+since `state.json`, workspace and project seals bind their digest. Instead, before the file moves,
 the move creates one *release record* for the released path in
 `<payload>/.httk-job/releases/`, named by the SHA-256 of the payload-relative
 path (`<64 hex>.json`):
@@ -197,23 +226,38 @@ algorithm the project's `accepted_signature_algorithms` policy accepts), only
 the trusted signers authorize, so neither a signer appended to a version 1
 signature list nor one of a refused algorithm can excuse a missing file of a
 trusted seal; when none is trusted, every signer authorizes, and the verdict
-stays `valid_unknown_key`. Other signatures on the record (cosigners) may be by
+stays `valid_unknown_key`. A seal trusted through a signature layer is
+authorized by its trusted signers, in its base and in its layers alike; a layer
+signer never authorizes for a seal that is not trusted, so a layer appended to
+an untrusted seal excuses nothing. This rule is *httk-core*'s
+`release_authorities`, shared by verification, `httk collect` and moves. A
+record's own signature counts whether it is in the record's base or in a layer
+of it. Other signatures on the record (cosigners) may be by
 any key, but must verify like the authorizing one. A seal signer of an
 algorithm this *httk* does not know is never trusted, but authorizes by its
 exact key text, so a record it signed is not refused: like any record with a
 signature that cannot be checked here, it only makes the verdict
 `unverifiable`. For a job a workspace manages, `workspace verify`, `job
-verify` with a job selector, `httk collect` and a move apply the same anchors
-(by default the project's pinned keys and the local identities) and the same
-policy, both resolved from the workspace's root, never from project metadata
-inside a payload; a payload directory named by path, possibly free-standing, is
-verified under its nearest project's. A move out of a job with a signed seal is
+verify` with a job selector, `httk collect`, a move and `httk project upgrade`
+apply one snapshot of the anchors (by default the project's pinned keys and the
+local identities), the policy and the revoked keys, all resolved from the
+workspace's root, never from project metadata inside a payload (a project or
+legacy marker there is never read, so it can neither hide a revocation nor
+change the verdict); a payload directory named by path, possibly free-standing,
+is verified under its nearest project's. A key that project revoked (`httk
+project rekey --revoke`) is never an anchor, even while a local identity's key
+ring holds it or it is named with `--trusted-key`, and never authorizes a
+record, also not as a signer of an untrusted seal. A move out of a job with a
+signed seal (its base signed: a layer on an unsigned seal does not make it
+signed, nor give it a release authority) is
 therefore refused while `seal.keys` resolves no such key that can sign here;
-after a rekey, name the old key (`identity:<short>-<algorithm>`, or the retired
-project seed `httk_project/keys/project.retired-<n>.seed`). A record carrying a
-signature this installation cannot check, even beside a verifying authorized
-one, makes the job's verdict `unverifiable`; `httk collect` uses such a record
-by its digests, with a warning. A record amending an unsigned seal may be
+after a rekey, run `httk project upgrade` first, so the new key countersigns
+the seal, or name the old key (`identity:<short>#sha256:<fingerprint>`). A
+record carrying a signature this installation cannot check, in its base or in
+a layer, makes the job's verdict `unverifiable` only when no authorized
+signature of it verified; `httk collect` and moves decide by the same
+verdict. `httk collect` uses such a record by its digests, with a
+warning. A record amending an unsigned seal may be
 unsigned. Verification opens only the records
 of the sealed files that are missing, never lists the directory, so nothing
 else placed there affects it. A missing file without such a record is still
@@ -320,8 +364,10 @@ Each entry's verdict is one of:
 - `valid_unknown_key`: the signature verifies but nothing pins the signer;
 - `unverifiable`: the seal still describes the tree, but a signature uses an
   algorithm this installation cannot check (the composite algorithm needs a
-  recent *cryptography* with an OpenSSL 3.5 backend). It is never valid;
-  `httk collect` still uses such a seal by its digests, with a warning;
+  recent *cryptography* with an OpenSSL 3.5 backend), and no signature that can
+  be checked makes it trusted. It is never valid; `httk collect` still uses
+  such a seal by its digests, with a warning. A seal that a checkable signature
+  makes trusted stays `valid_trusted`, its reason naming what was not counted;
 - `invalid`: the seal no longer describes the tree, a signature does not
   verify, or the seal is not a well-formed seal of its subject: a job seal must
   be of kind `job` and name the job its `job.json` defines, a workspace seal of
@@ -370,37 +416,88 @@ vouched for, and the cost follows the decompressed size of the files.
 `--content` implies `--deep` on `workspace verify`. `httk project verify` does
 not take `--content`: run `workspace verify --content` on each workspace.
 
-## Upgrading version 1 seals
+## Signature layers and `httk project upgrade`
 
-Version 1 seals keep verifying; upgrading them adds the version 2 guarantees
-(bound signers, SHAKE256 digests). Job seals are never rewritten: a version 2
-workspace seal records the SHAKE256 of each version 1 job seal as it is.
+Signed documents are never rebuilt to take signatures by newer keys (after
+`httk identity rekey`, `httk project rekey`, or to add a post-quantum key to a
+version 1 seal). `httk project upgrade` instead appends a *signature layer*
+(*httk-core*'s `httk-layered` framing) to each document that a continuing
+signer signed but whose current key has not: the project's pinned key, or an
+identity's default key. A layer countersigns the exact bytes before it and adds
+no claims. The original bytes stay the document's *base*, so its old
+signatures keep verifying, and every binding of it is unchanged: the SHA-256 a
+job's `state.json` records, a workspace seal's `seal_sha256` and
+`seal_shake256`, a project seal's record of a workspace seal, an input move's
+check of the origin's seal, and a release record's `amends` (a body digest)
+all digest the base. *httk* releases that predate layers refuse a layered file
+rather than misread it. The framing, the verification model, continuity and
+the planner are *httk-core*'s; see *Signature layers* and *Upgrading signed
+documents* in its {external+httk-core:doc}`sealing` guide.
 
 ```console
-httk project seal --upgrade                     # a sealed project: every workspace seal, then the project seal
-httk workspace seal --upgrade                   # an unsealed project, or a workspace outside any project
-httk workspace seal --upgrade --trusted-key KEY # trust another anchor for the old seal
+httk project upgrade --check   # report what is upgradeable or blocked; change nothing (exit 5 if any)
+httk project upgrade           # add the layers
+httk project upgrade WORKSPACE # a workspace outside any project, upgraded alone
 ```
 
-The upgrade (`upgrade_workspace_seal` in Python) refuses unless the old seal
-verifies as `valid_trusted` under the project's signature policy, still
-records exactly the workspace's present jobs, and every recorded job seal
-still has its recorded digest. It re-signs with the old seal's signers that are
-still here, each under its old role: the project key when a project signature
-was made by one of the project's keys (a pinned key, or the key of its current
-or a retired seed, which is read without following links and must match the
-pin), the default identity when an old signer is a local identity key itself
-(after `httk identity rekey`, the new key signs), and records the old seal in
-`upgraded_from`. A `--trusted-key` anchor makes the old seal valid, never a
-key that may continue it, and a local identity key never signs a seal no local
-identity signed. An upgrade that would not verify
-restores the old seal. An unsigned seal is never upgraded, since nothing
-vouches for its content: seal the workspace anew (`httk workspace unseal`,
-then `httk workspace seal`). `workspace seal --upgrade` is refused while the
-project is sealed, since it would break the project seal: `project seal
---upgrade` upgrades the workspaces first, also under a project seal that
-`httk project rekey` already rewrote as version 2, and can be rerun after an
-interruption.
+Through its member handler, a workflow workspace contributes its workspace
+seal and, for each job, the job seal and the release records effective against
+it:
+
+- The documents of a job are planned only when it is `succeeded` (not `away`
+  or any other state, which are reported as skipped) and its `state.json` binds
+  exactly its seal's base. Only a release record that validly amends that
+  exact seal is layered; historical, stale or incomplete records are reported
+  and left alone, as is a job seal that does not name its job or a workspace
+  seal that does not name its workspace. A record that amends the seal validly
+  but is no longer effective only because every key that signed it with release
+  authority (a signer of the seal: a base signer, or a key whose signature on
+  the seal verified in a layer) lost trust (revoked, as by `httk project
+  revoke-key`, or no longer trusted here) is blocked, not skipped: its moved file is no longer covered, so
+  `httk project upgrade` and `httk project revoke-key` exit 1 until the file is
+  released anew or the job sealed anew.
+- A job seal and its release records belong to the job, so their layers are
+  appended by the job's owner through a `layer` job request: applied at once
+  when the job is unowned, as `httk job seal` is, or by the manager that owns
+  it at the job's next boundary (rerun the upgrade afterwards). A document
+  needing more than one layer (signers too many for one request: the layers
+  are sized against the request that carries them, JSON escaping included)
+  takes one request per layer, each expecting the document with the earlier
+  layers appended. The owner appends the layer only while the document still
+  holds exactly the bytes the layer was signed over, `state.json` still binds
+  the seal and, for a release record, the record as it stands is still
+  effective against that seal under the current anchors, policy and revoked
+  keys (covering a missing file, authorized), before the record with the new
+  layer is checked: a layer racing `httk job unseal` and `httk job seal`, the
+  file's return or a lost authorization is dropped and the document is kept as
+  it is, and a layer never makes effective a record that is not. It opens the
+  job's documents from the workspace root without following a link, and the
+  new document keeps exactly the old one's mode. Release records are
+  classified as verification decides them: only a verified signature by a
+  release authority makes one trusted.
+- The workspace seal is layered by the command itself, by a compare-and-swap
+  replacement of the file. The temporaries a replacement killed midway left
+  beside it are removed by the next upgrade.
+- A workspace below the project that is not a registered member is reported,
+  with the remedy of registering it (`httk workspace register`).
+- A document the project manifest or project seal records as a plain file
+  (the workspace was not a registered member when they were written) is never
+  layered, since that would break them: it is reported, with the remedy of
+  registering the workspace (`httk workspace register`) and writing the
+  manifest (`httk project manifest`) or project seal anew.
+
+Layering is not a modification a sealed workspace or project refuses: it adds
+no claims. Every document is classified again after its layer, a rerun changes
+nothing once all are current, and a run interrupted at any document continues
+where it stopped. An unsigned seal never takes a layer, since nothing vouches
+for its content; it, and a release record amending it, are reported as not
+applicable: seal anew (`httk workspace unseal`, then `httk workspace seal`, or
+`httk job unseal`, then `httk job seal`).
+
+`httk workspace verify`, `httk job verify`, `httk collect` and `httk job new
+--input-move-from-job` print a one-line hint on stderr when a seal they
+verified could take current signatures; their output and exit status do not
+change.
 
 ## Not to be confused with
 

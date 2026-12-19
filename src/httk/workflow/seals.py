@@ -11,10 +11,11 @@ that workspace's seal. Each level therefore binds the level below it, so a
 project seal transitively pins whole payloads without re-hashing them, and a
 change to any covered byte becomes a discrepancy the moment the seal is verified.
 
-A job seal is never rewritten. A sealed file moved out to another job (``job
-new --input-move-from-job``) is recorded by a signed *release record* in the
-payload's ``.httk-job/releases/`` directory (one record per path), which amends the seal: verification
-accepts the file's absence while a valid record covers it.
+A job seal's signed content is never rewritten. A sealed file moved out to
+another job (``job new --input-move-from-job``) is recorded by a signed
+*release record* in the payload's ``.httk-job/releases/`` directory (one record
+per path), which amends the seal: verification accepts the file's absence while
+a valid record covers it.
 
 The signature is over a domain-separated digest of the document body, exactly as
 :mod:`httk.core.project.sealing` signs a project seal, so a digest signed as a
@@ -29,9 +30,18 @@ records as ``httk-job-release`` version 2: their bodies bind their signers
 SHAKE256 digest next to the SHA-256 one, a workspace seal pins each job seal by
 ``seal_shake256`` too, and any supported signature algorithm signs them.
 Version 1 seals and release records (Ed25519 only) stay readable and
-verifiable. A version 1 workspace seal is upgraded in place by
-:func:`upgrade_workspace_seal`; a version 1 job seal is not, and a release
-against it is written as version 2, amending its ``body_sha256``.
+verifiable; a release against a version 1 job seal is written as version 2,
+amending its ``body_sha256``.
+
+Every seal and release record may carry signature layers
+(:mod:`httk.core.project.layers`): ``httk project upgrade`` countersigns an
+older document with the current keys of the signers that continue it, keeping
+every byte of it. Every binding to a document digests its *base* bytes —
+``state.json`` ``seal.sha256``, a workspace seal's ``seal_sha256`` and
+``seal_shake256``, a project seal's member digests — so a layer never breaks
+one; a release record's ``amends`` names the seal's signed-body digest, which
+layers never change either. A job's seal and release records are layered only
+through the job request protocol (the ``layer`` request), by the job's owner.
 """
 
 import errno
@@ -41,6 +51,7 @@ import logging
 import os
 import re
 import stat
+import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import islice
@@ -49,41 +60,53 @@ from pathlib import Path, PurePosixPath
 # Version 2 seals need an httk-core that writes them. Every name a released httk-core lacks is imported inside
 # this guard, so an older httk-core is named with its remedy rather than surfacing as a bare ImportError.
 try:
-    from httk.core.crypto import PublicKey, SignatureAlgorithmUnavailable, signature_algorithm_available
+    from httk.core.crypto import PrivateKey, PublicKey, SignatureAlgorithmUnavailable, signature_algorithm_available
     from httk.core.digests import content_sha256_file, sha256_file, shake256_hex
     from httk.core.format_messages import missing_backend_message, require_document_version
     from httk.core.identity import local_public_keys
-    from httk.core.project import accepted_signature_algorithms
-    from httk.core.project.manifests import (
-        _project_signer_keys,
-        _refuse_unrelated_local_signers,
-        resolve_trusted_keys,
+    from httk.core.project import accepted_signature_algorithms, trusted_project_keys
+    from httk.core.project.anchor import revoked_project_keys, without_revoked_keys
+    from httk.core.project.layers import (
+        MAX_LAYER_BYTES,
+        MAX_LAYERS,
+        LayeredDocument,
+        LayeredError,
+        LayeredVerification,
+        SignatureLayer,
+        parse_layered,
+        sign_layers,
+        verify_layered,
     )
+    from httk.core.project.manifests import resolve_trusted_keys
     from httk.core.project.sealing import (
         INVALID,
         UNVERIFIABLE,
         VALID_TRUSTED,
         VALID_UNKNOWN_KEY,
         Discrepancy,
+        LayeredSeal,
         Seal,
         SealKey,
         SealKeys,
         SealReport,
+        SealSignerError,
         SealVerification,
         build_seal_body,
+        check_signing_keys,
         default_project_keys,
         diff_records,
         normalize_trusted_keys,
-        parse_seal,
+        parse_layered_seal,
+        read_layered_seal,
         read_seal,
+        release_authorities,
         resolve_seal_keys,
         resolve_signing_keys,
         seal_signers,
-        seal_upgrade_provenance,
         sign_seal_body,
         signing_key,
+        verify_layered_seal,
         verify_seal,
-        verify_seal_body,
         verify_signed_body,
     )
 except ImportError as _missing:
@@ -110,6 +133,7 @@ from .workspace import Workspace
 
 __all__ = [
     "INVALID",
+    "LAYER_SEAL_DOCUMENT",
     "UNVERIFIABLE",
     "VALID_TRUSTED",
     "VALID_UNKNOWN_KEY",
@@ -120,21 +144,26 @@ __all__ = [
     "SealKeys",
     "SealReport",
     "SealVerification",
+    "apply_job_layer",
     "default_project_keys",
     "default_workspace_keys",
     "is_job_sealed",
     "is_project_sealed",
     "is_workspace_sealed",
+    "job_document_bytes",
     "job_releases_path",
     "job_seal_digest",
     "job_seal_path",
+    "layer_release_document",
     "project_seal_path",
     "project_signature_policy",
     "read_job_release",
     "read_job_releases",
     "read_seal",
+    "read_workspace_seal",
     "record_job_release",
     "recorded_job_path",
+    "request_job_layer",
     "require_cli_modifiable",
     "resolve_seal_keys",
     "resolve_signing_keys",
@@ -145,7 +174,6 @@ __all__ = [
     "unseal_job",
     "unseal_workspace",
     "unsealed_jobs",
-    "upgrade_workspace_seal",
     "valid_job_releases",
     "verify_job_seal",
     "verify_seal",
@@ -159,8 +187,10 @@ _LOGGER = logging.getLogger(__name__)
 _SEAL_NAME = "seal.json"
 #: The seal version this httk-workflow writes for jobs and workspaces.
 _SEAL_VERSION = 2
-#: The largest job seal read from a (job-written) payload; version 2 records are about 1.8 times larger.
+#: The largest job seal base read from a (job-written) payload; version 2 records are about 1.8 times larger.
 _SEAL_LIMIT = 32 * 1024 * 1024
+#: The most a layered file adds to its base: the header line and the largest layers.
+_LAYERS_LIMIT = 128 + MAX_LAYERS * MAX_LAYER_BYTES
 _RELEASES_DIRECTORY = "releases"
 _RELEASE_FORMAT = "httk-job-release"
 #: Every release record version this httk reads; it writes version 2.
@@ -249,6 +279,19 @@ def is_workspace_sealed(workspace: Workspace) -> bool:
     return workspace_seal_path(workspace).is_file()
 
 
+def read_workspace_seal(workspace: Workspace) -> LayeredSeal:
+    """Read a workspace's seal file, plain or layered, layer-aware.
+
+    :param workspace: The sealed workspace.
+    :return: The seal its base holds and the signature layers over it.
+    :raises ValueError: If the file is not a valid seal (a :class:`~httk.core.project.layers.LayeredError` for a
+        layered file whose framing, layers or base are invalid, or whose base is too large).
+    :raises OSError: If the file cannot be read.
+    """
+
+    return read_layered_seal(workspace_seal_path(workspace), max_base_bytes=_SEAL_LIMIT)
+
+
 def is_project_sealed(project_root: str | os.PathLike[str]) -> bool:
     """Return whether one project carries a seal.
 
@@ -291,11 +334,39 @@ def _ref_role(ref: str) -> str:
     return "file"
 
 
-def _resolve_refs(refs: Sequence[str], root: str | os.PathLike[str]) -> SealKeys:
-    """Resolve seal-key refs one by one, so one unreadable key never costs the others.
+#: The refs a workspace or tree signs with when the user named none (no ``seal.keys`` setting).
+_DEFAULT_REFS = ("project", "identity")
 
-    A ref that is unavailable — absent, of an algorithm this installation cannot
-    sign with (logged by httk-core), or unreadable (logged here) — is a missing role.
+
+def _below_legacy_project(exc: BaseException) -> bool:
+    """Whether *exc* is, or was raised from, the discovery of an httk v1 project (``ht.project``)."""
+
+    while exc is not None:
+        if isinstance(exc, LegacyProjectError):
+            return True
+        exc = exc.__cause__  # type: ignore[assignment]
+    return False
+
+
+def _resolve_refs(
+    refs: Sequence[str], root: str | os.PathLike[str], *, best_effort: bool = False, defaulted: bool = False
+) -> SealKeys:
+    """Resolve seal-key refs one by one, so one key that cannot sign never costs the others their check.
+
+    A ref with no key at all here (no project, no project seed on this
+    machine, no configured identity: core's plain ``SealError``) is a missing
+    role, as released. Every other failure — an explicit ref that is
+    unavailable or cannot sign, a key of an algorithm this installation cannot
+    sign with, a key designated twice, a project-role key that is no longer
+    the pin, a key that cannot be read — fails the request with
+    :class:`~httk.core.project.sealing.SealSignerError`: a ref never narrows
+    the signers silently. Only with *best_effort* (a manager sealing a
+    succeeded job, which key problems never fail) is it a missing role too,
+    with a WARNING. With *defaulted* (the refs are the default
+    ``project,identity``, which the user did not name), a tree below an httk v1
+    project (``ht.project``) is no failure either: as released, each ref its
+    discovery stops is a missing role, with a WARNING naming ``httk project
+    import-v1``; refs the user named still fail.
     """
 
     keys: list[SealKey] = []
@@ -303,9 +374,16 @@ def _resolve_refs(refs: Sequence[str], root: str | os.PathLike[str]) -> SealKeys
     for ref in refs:
         try:
             keys.extend(resolve_signing_keys([ref], project_root=root).keys)
+        except SealSignerError as exc:
+            if not (best_effort or defaulted and _below_legacy_project(exc)):
+                raise
+            _LOGGER.warning("seal key %r cannot sign and is left out: %s", ref, exc, extra={"context": "seal_key"})
+            missing.append(_ref_role(ref))
         except SealError:
             missing.append(_ref_role(ref))
         except (ValueError, OSError) as exc:
+            if not (best_effort or defaulted and _below_legacy_project(exc)):
+                raise SealSignerError(f"seal key {ref!r} cannot be read: {exc}") from exc
             _LOGGER.warning(
                 "seal key %r cannot be read and will not sign: %s", ref, exc, extra={"context": "seal_key_unreadable"}
             )
@@ -315,23 +393,36 @@ def _resolve_refs(refs: Sequence[str], root: str | os.PathLike[str]) -> SealKeys
     return SealKeys(tuple(keys), tuple(missing))
 
 
-def default_workspace_keys(workspace: Workspace, refs: Sequence[str] | None = None) -> SealKeys:
+def default_workspace_keys(
+    workspace: Workspace, refs: Sequence[str] | None = None, *, best_effort: bool = False
+) -> SealKeys:
     """Resolve a workspace's signing keys from ``seal.keys`` or explicit *refs*.
 
-    Each ref resolves on its own: one that is unavailable, cannot sign here, or
-    is unreadable is a missing role (with a WARNING for the last two), and the
-    others still sign.
+    Each ref resolves on its own. One with no key at all here is a missing
+    role; any other that cannot sign fails the request (see
+    :class:`~httk.core.project.sealing.SealSignerError`), unless *best_effort*.
+    Without a ``seal.keys`` setting the default ``project,identity`` is used,
+    and a workspace below an httk v1 project (``ht.project``) then signs
+    without the refs its discovery stops, with a WARNING, as released.
 
     :param workspace: The workspace whose ``seal.keys`` setting is read.
     :param refs: Key refs to use instead of the setting, when given.
+    :param best_effort: Leave out a key that cannot sign, with a WARNING, rather than fail: only a manager's
+        sealing of a succeeded job, which key problems never fail, asks for it.
     :return: The resolved signing keys and the roles that could not be resolved.
+    :raises httk.core.project.sealing.SealSignerError: If a ref names a key that cannot sign (an explicit ref that
+        is unavailable, malformed, ambiguous or verify-only, a key of an algorithm this installation cannot sign
+        with, a key designated twice, a project-role key that is not the pin, an unreadable key), unless
+        *best_effort*.
     :raises httk.workflow.errors.SealError: If no key at all could be resolved.
     """
 
+    defaulted = False
     if refs is None:
-        setting = workspace.read_settings().get("seal.keys", "project,identity")
-        refs = [item.strip() for item in str(setting).split(",") if item.strip()]
-    return _resolve_refs(refs, workspace.root)
+        setting = workspace.read_settings().get("seal.keys")
+        defaulted = setting is None
+        refs = _DEFAULT_REFS if setting is None else [item.strip() for item in str(setting).split(",") if item.strip()]
+    return _resolve_refs(refs, workspace.root, best_effort=best_effort, defaulted=defaulted)
 
 
 def tree_ledger_keys(root: str | os.PathLike[str]) -> tuple[SealKey, ...]:
@@ -340,14 +431,20 @@ def tree_ledger_keys(root: str | os.PathLike[str]) -> tuple[SealKey, ...]:
     A tree has no workspace settings, so the default ``seal.keys`` refs of a
     workspace (``project,identity``) are used, with the ``project`` ref
     discovered from *root*. When no key resolves, the sweep runs without a
-    ledger: this logs a warning and returns no keys.
+    ledger: this logs a warning and returns no keys. Below an httk v1 project
+    (``ht.project``) a ref its discovery stops is a missing role, with a
+    WARNING, as released: these refs are the default, not the user's.
 
     :param root: The swept tree.
     :return: The resolved signing keys, or ``()`` when none is available.
+    :raises httk.core.project.sealing.SealSignerError: If a key is present but cannot sign (see
+        :func:`default_workspace_keys`): never a ledger silently signed by fewer keys.
     """
 
     try:
-        return _resolve_refs(("project", "identity"), root).keys
+        return _resolve_refs(_DEFAULT_REFS, root, defaulted=True).keys
+    except SealSignerError:
+        raise
     except SealError as exc:
         _LOGGER.warning(
             "no signing key is available to seal an id ledger (%s); entry ids collected from %s are store-minted "
@@ -358,21 +455,63 @@ def tree_ledger_keys(root: str | os.PathLike[str]) -> tuple[SealKey, ...]:
         return ()
 
 
-def _signing_keys(keys: Sequence[SealKey], what: str) -> tuple[SealKey, ...]:
-    """Keep the keys that can sign here; a malformed key or an unavailable algorithm is skipped with a WARNING."""
+def _signing_keys(
+    keys: Sequence[SealKey], what: str, *, root: str | os.PathLike[str], best_effort: bool
+) -> tuple[SealKey, ...]:
+    """Check *keys* immediately before they sign *what*, and return them.
+
+    Keys resolved earlier, or supplied by a caller, are checked again right
+    before publication, once for all of them
+    (:func:`~httk.core.project.sealing.check_signing_keys` in the project
+    governing *root*, which reads ``project.json`` and the key rings once: a
+    project-role key must still be the pin, no key designated twice), and each
+    must be well formed and of an algorithm this installation can sign with. A
+    key that fails fails the publication with
+    :class:`~httk.core.project.sealing.SealSignerError`; with *best_effort* (a
+    manager sealing a succeeded job) it is left out with a WARNING instead.
+    """
 
     usable: list[SealKey] = []
     for role, key in keys:
         try:
-            algorithm = signing_key(key).algorithm
-        except ValueError as exc:
-            _LOGGER.warning("the %s key is malformed and does not sign %s: %s", role, what, exc)
-            continue
-        if not signature_algorithm_available(algorithm):
-            message = missing_backend_message(algorithm, operation="signing with")
-            _LOGGER.warning("the %s key does not sign %s: %s", role, what, message)
+            try:
+                algorithm = signing_key(key).algorithm
+            except ValueError as exc:
+                raise SealSignerError(f"the {role} key is malformed: {exc}") from exc
+            if not signature_algorithm_available(algorithm):
+                raise SealSignerError(
+                    f"the {role} key cannot sign here: {missing_backend_message(algorithm, operation='signing with')}"
+                )
+        except SealSignerError as exc:
+            if not best_effort:
+                raise SealSignerError(f"{what} cannot be signed: {exc}") from exc
+            _LOGGER.warning("the %s key does not sign %s: %s", role, what, exc)
             continue
         usable.append((role, key))
+    if not usable:
+        return ()
+    try:
+        check_signing_keys(usable, project_root=root)  # once per publication: project.json and rings read once
+    except SealSignerError as exc:
+        if not best_effort:
+            raise SealSignerError(f"{what} cannot be signed: {exc}") from exc
+        # Best effort: find the keys the project refuses and leave out only those; if the rest still does not pass
+        # together, sign with none rather than with a refused combination.
+        kept: list[SealKey] = []
+        for role, key in usable:
+            try:
+                check_signing_keys([(role, key)], project_root=root)
+            except SealSignerError as single:
+                _LOGGER.warning("the %s key does not sign %s: %s", role, what, single)
+                continue
+            kept.append((role, key))
+        try:
+            if kept:
+                check_signing_keys(kept, project_root=root)
+        except SealSignerError as rest:
+            _LOGGER.warning("the signing keys do not sign %s together: %s", what, rest)
+            kept = []
+        usable = kept
     return tuple(usable)
 
 
@@ -383,41 +522,67 @@ def _signed_seal_bytes(
     keys: Sequence[SealKey],
     *,
     what: str,
+    root: str | os.PathLike[str],
+    best_effort: bool,
 ) -> tuple[bytes, bool]:
-    """Return the bytes of a version 2 seal signed by every key of *keys* that can sign here, and whether it is signed.
+    """Return the bytes of a version 2 seal signed by every key of *keys*, and whether it is signed.
 
-    Key problems never fail the seal: a key that cannot sign is left out with a
-    WARNING, and with no key left the seal is unsigned (no signers).
+    The keys are checked immediately before they sign (:func:`_signing_keys`, in the project governing *root*):
+    one that cannot sign fails the seal, or with *best_effort* is left out with a WARNING; with no key left the
+    seal is unsigned (no signers). A seal larger than every reader accepts (:data:`_SEAL_LIMIT`) is refused before
+    anything is written.
+
+    :param kind: The seal kind.
+    :param subject: The seal subject.
+    :param records: The seal records.
+    :param keys: The signing keys.
+    :param what: The seal, for messages.
+    :param root: The governing root the keys are checked in (the workspace's).
+    :param best_effort: Leave out a key that cannot sign rather than fail.
+    :return: The seal document's bytes, and whether it is signed.
+    :raises httk.core.project.sealing.SealSignerError: If a key cannot sign, unless *best_effort*.
+    :raises httk.workflow.errors.FormatError: If the seal would be larger than its readers accept.
     """
 
-    signing = _signing_keys(keys, what)
+    signing = _signing_keys(keys, what, root=root, best_effort=best_effort)
     try:
         body = build_seal_body(kind, subject, records, format_version=_SEAL_VERSION, keys=signing)
         digest, signatures = sign_seal_body(body, signing, format_version=_SEAL_VERSION)
     except SignatureAlgorithmUnavailable as exc:
+        if not best_effort:
+            raise SealSignerError(f"{what} cannot be signed here: {exc}") from exc
         _LOGGER.warning("%s cannot be signed here, so it is written unsigned: %s", what, exc)
         body = build_seal_body(kind, subject, records, format_version=_SEAL_VERSION)
         digest, signatures = sign_seal_body(body, (), format_version=_SEAL_VERSION)
-    return json_bytes({**body, "body_shake256": digest, "signatures": signatures}) + b"\n", bool(signatures)
+    data = json_bytes({**body, "body_shake256": digest, "signatures": signatures}) + b"\n"
+    _within_limit(data, _SEAL_LIMIT, what)
+    return data, bool(signatures)
+
+
+def _within_limit(data: bytes, limit: int, what: str) -> None:
+    """Refuse to publish a signed document larger than its readers accept, so nothing unreadable is ever written."""
+
+    if len(data) > limit:
+        raise FormatError(f"{what} would be {len(data)} bytes, more than the {limit} its readers accept")
 
 
 # -- job seals ---------------------------------------------------------------
 
 
 def _job_seal_bytes(payload: str | os.PathLike[str]) -> bytes | None:
-    """Read a payload's seal document without following a link or blocking.
+    """Read a payload's seal file, layered or plain, without following a link or blocking.
 
     :param payload: The job payload directory.
-    :return: The seal bytes, or ``None`` when the payload has no seal.
+    :return: The exact file bytes, or ``None`` when the payload has no seal.
     :raises httk.workflow.errors.FormatError: If ``.httk-job`` or the seal is a symlink or special file,
         or the seal is oversized.
     """
 
-    return _job_state_bytes(payload, _SEAL_NAME)
+    return _job_state_bytes(payload, _SEAL_NAME, _SEAL_LIMIT + _LAYERS_LIMIT)
 
 
-def _job_state_bytes(payload: str | os.PathLike[str], name: str) -> bytes | None:
-    """Read one ``.httk-job`` document (the seal or the releases) without following a link or blocking."""
+def _job_state_bytes(payload: str | os.PathLike[str], name: str, limit: int) -> bytes | None:
+    """Read one ``.httk-job`` document of at most *limit* bytes without following a link or blocking."""
 
     try:
         state = _fs.open_dir_under(Path(payload), JOB_STATE_DIRECTORY)
@@ -426,7 +591,7 @@ def _job_state_bytes(payload: str | os.PathLike[str], name: str) -> bytes | None
     except _fs.UnsafePath as exc:
         raise FormatError(str(exc)) from exc
     try:
-        return _fs.read_bounded(_fs.anchored(state, name), _SEAL_LIMIT, nonblock=True)
+        return _fs.read_bounded(_fs.anchored(state, name), limit, nonblock=True)
     except _fs.UnsafePath as exc:
         raise FormatError(str(exc)) from exc
     except OSError as exc:
@@ -437,50 +602,93 @@ def _job_state_bytes(payload: str | os.PathLike[str], name: str) -> bytes | None
         os.close(state)
 
 
-def _parse_job_seal(data: bytes, shown: Path) -> Seal:
-    """Validate seal bytes read once, by their own format version."""
+def _parse_job_seal(data: bytes, shown: Path) -> LayeredSeal:
+    """Parse seal bytes read once, layer-aware, by the base's own format version.
 
-    return parse_seal(data, location=shown)
+    :param data: The seal file's bytes.
+    :param shown: The seal's path, for messages.
+    :return: The seal and its layered document.
+    :raises ValueError: If the bytes are not a valid seal (a :class:`~httk.core.project.layers.LayeredError` for a
+        layered file whose framing, layers or base are invalid, or whose base is too large).
+    """
+
+    return parse_layered_seal(data, location=shown, max_base_bytes=_SEAL_LIMIT)
 
 
-def job_seal_digest(payload: str | os.PathLike[str]) -> str | None:
-    """Return the SHA-256 of a job's seal document, or ``None`` when it has none.
+def _job_seal_base(payload: str | os.PathLike[str]) -> bytes | None:
+    """Return the base bytes of a job's seal, read once, or ``None`` when it has none.
 
-    :param payload: The job directory.
-    :return: The hex digest, which ``state.json`` records as ``seal.sha256``.
-    :raises httk.workflow.errors.FormatError: If the seal or ``.httk-job`` is a symlink or special file.
+    :param payload: The job payload directory.
+    :return: The seal's base bytes, which every binding digests, or ``None``.
+    :raises httk.workflow.errors.FormatError: If the seal or ``.httk-job`` is a symlink or special file, or the seal
+        is a layered file whose framing is invalid.
     """
 
     data = _job_seal_bytes(payload)
-    return None if data is None else hashlib.sha256(data).hexdigest()
+    if data is None:
+        return None
+    try:
+        return parse_layered(data, max_base_bytes=_SEAL_LIMIT, location=job_seal_path(payload)).base
+    except LayeredError as exc:
+        raise FormatError(str(exc)) from exc
+
+
+def job_seal_digest(payload: str | os.PathLike[str]) -> str | None:
+    """Return the SHA-256 of a job seal's base bytes, or ``None`` when the job has none.
+
+    Signature layers never change it: it is the digest of the seal as its manager wrote it.
+
+    :param payload: The job directory.
+    :return: The hex digest, which ``state.json`` records as ``seal.sha256``.
+    :raises httk.workflow.errors.FormatError: If the seal or ``.httk-job`` is a symlink or special file, or a
+        layered seal file is malformed.
+    """
+
+    base = _job_seal_base(payload)
+    return None if base is None else hashlib.sha256(base).hexdigest()
 
 
 def _job_seal_digests(payload: str | os.PathLike[str]) -> tuple[str, str] | None:
-    """Return the SHA-256 and SHAKE256 of a job's seal document, read once, or ``None`` when it has none."""
+    """Return the SHA-256 and SHAKE256 of a job seal's base bytes, read once, or ``None`` when it has none."""
 
-    data = _job_seal_bytes(payload)
-    return None if data is None else (hashlib.sha256(data).hexdigest(), shake256_hex(data))
+    base = _job_seal_base(payload)
+    return None if base is None else (hashlib.sha256(base).hexdigest(), shake256_hex(base))
 
 
 def seal_payload(
-    payload: str | os.PathLike[str], *, job_id: str, job_key: str, keys: Sequence[SealKey], durable: bool
+    payload: str | os.PathLike[str],
+    *,
+    job_id: str,
+    job_key: str,
+    keys: Sequence[SealKey],
+    durable: bool,
+    root: str | os.PathLike[str] | None = None,
+    best_effort: bool = False,
 ) -> tuple[str, bool]:
     """Compute and write the job seal of a quiescent payload directory, replacing any earlier copy.
 
     The seal is an ``httk-seal`` version 2 document whose records are
     :func:`httk.workflow.manifests.payload_file_records` with SHAKE256 digests.
-    Key problems never fail it: a key that cannot sign here (malformed, or of an
-    algorithm this installation cannot run) is left out with a WARNING, and
-    without any key the seal is unsigned — its records and ``body_shake256``,
-    with no signers and an empty ``signatures``.
+    The keys are checked immediately before they sign: a key that cannot sign
+    (malformed, of an algorithm this installation cannot run, designated twice,
+    or a project-role key that is no longer the pin) fails the seal with
+    :class:`~httk.core.project.sealing.SealSignerError`. With *best_effort* (a
+    manager sealing a succeeded job, which key problems never fail) it is left
+    out with a WARNING instead. Without any key the seal is unsigned — its
+    records and ``body_shake256``, with no signers and an empty ``signatures``.
 
     :param payload: The job directory (its processes are gone).
     :param job_id: The job UUID, the seal's subject.
     :param job_key: The job key, the seal's subject.
     :param keys: The signing keys; empty for an unsigned seal.
     :param durable: Fsync the written seal.
+    :param root: The governing root whose project the keys are checked in: the root of the workspace managing the
+        job, or ``None`` for *payload* itself.
+    :param best_effort: Leave out a key that cannot sign, with a WARNING, rather than fail.
     :return: The SHA-256 of the written seal document and whether it is signed.
-    :raises httk.workflow.errors.FormatError: If ``.httk-job`` is a symlink or not a directory.
+    :raises httk.core.project.sealing.SealSignerError: If a key cannot sign, unless *best_effort*.
+    :raises httk.workflow.errors.FormatError: If ``.httk-job`` is a symlink or not a directory, or the seal would
+        be larger than its readers accept.
     """
 
     base = Path(payload)
@@ -493,7 +701,15 @@ def seal_payload(
         _fs.make_dirs(state.absolute(), durable=durable)
     # Only the job's own identity: a seal names no workspace or placement, so it stays true wherever the job moves.
     subject = {"job_id": job_id, "job_key": job_key}
-    data, signed = _signed_seal_bytes("job", subject, records, keys, what=f"the seal of job {job_key}")
+    data, signed = _signed_seal_bytes(
+        "job",
+        subject,
+        records,
+        keys,
+        what=f"the seal of job {job_key}",
+        root=base if root is None else root,
+        best_effort=best_effort,
+    )
     _fs.write_file(_fs.loc(state / _SEAL_NAME), data, durable=durable)
     return hashlib.sha256(data).hexdigest(), signed
 
@@ -502,17 +718,31 @@ def seal_payload(
 
 
 def _check_body(
-    body_bytes: bytes, digest: str, signatures: Sequence[Mapping[str, object]], version: int
+    body_bytes: bytes,
+    digest: str,
+    signatures: Sequence[Mapping[str, object]],
+    version: int,
+    *,
+    trusted_keys: Iterable[str] = (),
+    accepted_algorithms: Collection[str] | None = None,
 ) -> SealVerification:
     """Check one signed body by its version; an unsigned body only needs its digest to match.
 
     The verdict is ``INVALID`` with the reason, ``UNVERIFIABLE`` when a
-    signature's algorithm cannot be checked here, and valid otherwise (trust is
-    not classified: no anchors are given). An unsigned body is valid with no signers.
+    signature's algorithm cannot be checked here, and valid otherwise, trusted
+    only under *trusted_keys* and *accepted_algorithms*. An unsigned body is
+    valid (``valid_unknown_key``) with no signers.
     """
 
     if signatures:
-        return verify_signed_body(body_bytes, digest, signatures, format_version=version)
+        return verify_signed_body(
+            body_bytes,
+            digest,
+            signatures,
+            format_version=version,
+            trusted_keys=trusted_keys,
+            accepted_algorithms=accepted_algorithms,
+        )
     try:
         expected = sign_seal_body(json.loads(body_bytes), (), format_version=version)[0]
     except ValueError:
@@ -523,15 +753,57 @@ def _check_body(
     return SealVerification(True, VALID_UNKNOWN_KEY, "unsigned", (), (), ())
 
 
-def _seal_integrity(seal: Seal) -> tuple[str | None, str | None]:
-    """Return why a seal is invalid, and why its signatures cannot be checked here; ``(None, None)`` when usable.
+def _integrity(
+    document: LayeredDocument,
+    base: SealVerification,
+    *,
+    trusted_keys: Iterable[str] = (),
+    accepted_algorithms: Collection[str] | None = None,
+) -> LayeredVerification:
+    """Check a document's signature layers over a base already checked by :func:`_check_body`."""
 
-    A usable seal's recorded body digest matches its body and every signature it
-    carries verifies (an unsigned seal needs only the digest); trust in the
-    signers is not checked.
+    return verify_layered(
+        document, lambda _base: base, trusted_keys=trusted_keys, accepted_algorithms=accepted_algorithms
+    )
+
+
+def _seal_check(
+    seal: LayeredSeal, *, trusted_keys: Iterable[str] = (), accepted_algorithms: Collection[str] | None = None
+) -> LayeredVerification:
+    """Check a seal's body, its signatures and its signature layers; an unsigned seal needs only its digest.
+
+    Trust is classified only under *trusted_keys* and *accepted_algorithms*.
     """
 
-    verification = _check_body(seal.body_bytes, seal.body_digest, seal.signatures, seal.format_version)
+    trusted = tuple(trusted_keys)
+    base = seal.seal
+    checked = _check_body(
+        base.body_bytes,
+        base.body_digest,
+        base.signatures,
+        base.format_version,
+        trusted_keys=trusted,
+        accepted_algorithms=accepted_algorithms,
+    )
+    return _integrity(seal.document, checked, trusted_keys=trusted, accepted_algorithms=accepted_algorithms)
+
+
+def _seal_integrity(seal: LayeredSeal) -> tuple[str | None, str | None]:
+    """Return why a seal is invalid, and why its signatures cannot be checked here; ``(None, None)`` when usable.
+
+    A usable seal's recorded body digest matches its body, every signature it
+    carries verifies (an unsigned seal needs only the digest), and every
+    signature layer covers what precedes it and verifies; trust in the signers
+    is not checked. A signature that cannot be checked here makes the seal
+    usable by its digests only.
+    """
+
+    return _integrity_reasons(_seal_check(seal))
+
+
+def _integrity_reasons(verification: LayeredVerification) -> tuple[str | None, str | None]:
+    """Return why a checked document is invalid, and why its signatures cannot be checked here."""
+
     if verification.verdict == INVALID:
         return verification.reason, None
     return None, verification.reason if verification.verdict == UNVERIFIABLE else None
@@ -564,6 +836,8 @@ class Release:
     :param version: The record's format version.
     :param shake256: The file's SHAKE256, as a version 2 seal records it, or ``None``.
     :param body_shake256: The recorded digest of a version 2 signed body; empty for version 1.
+    :param document: The record file as read: its base (the stored record document) and any signature layers;
+        ``None`` for a record not read from a file.
     """
 
     path: str
@@ -579,6 +853,7 @@ class Release:
     version: int = 1
     shake256: str | None = None
     body_shake256: str = ""
+    document: LayeredDocument | None = None
 
     @property
     def body_digest(self) -> str:
@@ -586,8 +861,14 @@ class Release:
 
         return self.body_shake256 if self.version >= 2 else self.body_sha256
 
+    @property
+    def layers(self) -> tuple[SignatureLayer, ...]:
+        """The signature layers over the record, innermost first; none for a plain record."""
+
+        return () if self.document is None else self.document.layers
+
     def as_mapping(self) -> dict[str, object]:
-        """Return the record document as it is stored.
+        """Return the record document as it is stored: the base of a layered record file.
 
         :return: ``{format, version, body, body_sha256 | body_shake256, signatures}``.
         """
@@ -689,14 +970,22 @@ def _parse_release(document: object, location: str = "a release record") -> Rele
     )
 
 
+def _parse_release_file(data: bytes, location: str) -> Release:
+    """Parse one release record file, layered or plain: its base is the record document."""
+
+    document = parse_layered(data, max_base_bytes=_RELEASE_LIMIT, location=location)
+    release = _parse_release(json.loads(document.base), location)
+    return replace(release, document=document)
+
+
 def _read_release(directory: int, name: str, payload: str | os.PathLike[str]) -> Release | None:
     """Read one record file below the open release directory; ``None`` when absent, unsafe or malformed (warned)."""
 
     try:
-        data = _fs.read_bounded(_fs.anchored(directory, name), _RELEASE_LIMIT, nonblock=True)
+        data = _fs.read_bounded(_fs.anchored(directory, name), _RELEASE_LIMIT + _LAYERS_LIMIT, nonblock=True)
         if data is None:
             return None
-        release = _parse_release(json.loads(data), f"the release record {name}")
+        release = _parse_release_file(data, f"the release record {name}")
         if _release_name(release.path) != name:
             raise FormatError(f"it is not named for its path {release.path!r}")
     except (WorkflowError, OSError, ValueError) as exc:
@@ -761,12 +1050,21 @@ def read_job_release(payload: str | os.PathLike[str], path: str) -> Release | No
 
 
 def _release_document(
-    seal: Seal, *, path: str, size: int, sha256: str, released_to: Mapping[str, str], keys: Sequence[SealKey]
+    seal: Seal,
+    *,
+    path: str,
+    size: int,
+    sha256: str,
+    released_to: Mapping[str, str],
+    keys: Sequence[SealKey],
+    root: str | os.PathLike[str],
 ) -> tuple[Release, bytes]:
     """Sign one version 2 release body amending *seal* and return the record with its stored bytes.
 
     The record amends the seal's body digest of the seal's own version, and
-    carries the file's ``shake256`` when the seal records one.
+    carries the file's ``shake256`` when the seal records one. The keys are
+    checked immediately before they sign, in the project governing *root*
+    (:func:`_signing_keys`): one that cannot sign fails the record.
     """
 
     body: dict[str, object] = {
@@ -788,7 +1086,7 @@ def _release_document(
         if not isinstance(shake256, str):
             raise FormatError(f"the seal of {seal.path} records no SHAKE256 digest of {path!r}")
         body["shake256"] = shake256
-    signing = _signing_keys(keys, f"the release record of {path}")
+    signing = _signing_keys(keys, f"the release record of {path}", root=root, best_effort=False)
     body["signers"] = seal_signers(signing)
     digest, signatures = sign_seal_body(body, signing, format_version=2)
     document = {
@@ -798,7 +1096,9 @@ def _release_document(
         "body_shake256": digest,
         "signatures": signatures,
     }
-    return _parse_release(document), json_bytes(document) + b"\n"
+    data = json_bytes(document) + b"\n"
+    _within_limit(data, _RELEASE_LIMIT, f"the release record of {path}")
+    return replace(_parse_release(document), document=LayeredDocument(data)), data
 
 
 def _open_releases(payload: str | os.PathLike[str], durable: bool) -> int:
@@ -828,8 +1128,8 @@ def record_job_release(
 
     The record is created exclusively before the file moves (it is the intent
     and the claim): a second mover of the same path finds it and is refused,
-    and a record whose file is still in place changes nothing. The seal itself
-    is never rewritten, so workspace and project seals binding its digest stay
+    and a record whose file is still in place changes nothing. The seal's
+    content is never rewritten, so workspace and project seals binding its digest stay
     valid. The record is always written as version 2, also against a version 1
     seal, whose ``body_sha256`` it then amends.
 
@@ -840,12 +1140,15 @@ def record_job_release(
     :param sha256: The file's SHA-256, as the seal records it.
     :param released_to: ``{"job_key", "path"}``: the receiving job and the file's payload-relative path there.
     :param keys: The signing keys; empty for an unsigned record, exactly as for a seal.
-    :param seal: The job's seal, already validated by the caller; read from the payload when not given.
+    :param seal: The job's seal (the base of a layered seal file), already validated by the caller; read from the
+        payload when not given.
     :param replace: Replace the path's record (a stale one, or one naming another key) in one rename.
     :return: The created record.
     :raises FileExistsError: If the path already has a release record (it is released or being moved).
+    :raises httk.core.project.sealing.SealSignerError: If a key cannot sign (checked immediately before it signs,
+        in the workspace's project).
     :raises httk.workflow.errors.FormatError: If the job has no seal, its seal or release directory is unusable,
-        or a version 2 seal does not record the file's SHAKE256.
+        a version 2 seal does not record the file's SHAKE256, or the record would be larger than its readers accept.
     """
 
     if seal is None:
@@ -853,10 +1156,12 @@ def record_job_release(
         if data is None:
             raise FormatError(f"{payload} has no seal to amend")
         try:
-            seal = _parse_job_seal(data, job_seal_path(payload))
+            seal = _parse_job_seal(data, job_seal_path(payload)).seal
         except ValueError as exc:
             raise FormatError(str(exc)) from exc
-    release, data = _release_document(seal, path=path, size=size, sha256=sha256, released_to=released_to, keys=keys)
+    release, data = _release_document(
+        seal, path=path, size=size, sha256=sha256, released_to=released_to, keys=keys, root=workspace.root
+    )
     directory = _open_releases(payload, workspace.durable)
     try:
         target = _fs.anchored(directory, _release_name(path))
@@ -882,84 +1187,138 @@ def _withdraw_job_release(workspace: Workspace, payload: Path, release: Release)
         os.close(directory)
 
 
+@dataclass(frozen=True)
+class _Anchors:
+    """One trust snapshot, resolved together from the governing root: anchors, policy and revoked keys.
+
+    Every check of one subject — its seal's verdict, the authority of its release records, an input move's
+    release signer, the upgrade planner — takes one snapshot, so the three never come from different projects:
+    the governing root is the workspace that manages a job (or a free-standing payload itself), never the nearest
+    project of whatever a payload holds.
+
+    :param trusted: The trust anchors, as key texts or ``sha256:`` fingerprints, never a revoked key.
+    :param accepted: The accepted signature algorithms, or ``None`` for all.
+    :param revoked: The governing project's revoked keys, which never authorize a release record.
+    """
+
+    trusted: tuple[str, ...]
+    accepted: Collection[str] | None
+    revoked: tuple[str, ...] = ()
+
+
+def _governing_project(path: str | os.PathLike[str]) -> tuple[Path | None, Mapping[str, object]]:
+    """Return the project enclosing *path* (``None`` outside one) and its metadata, read once.
+
+    :param path: A path inside the tree, from which the project is discovered.
+    :return: The project root (or ``None``) and its metadata (empty outside a project).
+    :raises LegacyProjectError: If *path* is inside a legacy project.
+    :raises ValueError: If the project's metadata is malformed.
+    """
+
+    project = discover_project(Path(path))
+    return project, ({} if project is None else read_project(project))
+
+
 def _trust_anchors(path: str | os.PathLike[str], explicit: Sequence[str] = ()) -> tuple[str, ...]:
     """Return the default trust anchors of the tree holding *path*.
 
     These are the enclosing project's pinned keys, every *explicit* anchor, and
     the local identities' public keys, so a tree sealed by its own project or
-    its own operator verifies as trusted without naming a key. The project's
-    accepted-algorithm policy is not applied here: every verification applies
-    it (:func:`project_signature_policy`).
+    its own operator verifies as trusted without naming a key. A key the
+    project revoked is never among them: it is dropped from the merged list,
+    also when a local key ring holds it or it is named explicitly. The
+    project's accepted-algorithm policy is not applied here: every
+    verification applies it (:func:`project_signature_policy`).
 
     :param path: A path inside the tree, from which the project is discovered.
     :param explicit: Explicit anchors: keys, ``sha256:`` fingerprints or ``*.pub`` files.
     :return: The trust anchors, unique, in stable order.
     :raises LegacyProjectError: If *path* is inside a legacy project.
-    :raises ValueError: If an explicit anchor cannot be canonicalized.
+    :raises ValueError: If an explicit anchor cannot be canonicalized, or the project's metadata is malformed.
     """
 
-    project = discover_project(Path(path))
-    trusted = list(resolve_trusted_keys(project, trusted_keys=explicit))
+    return _default_anchors(*_governing_project(path), explicit)
+
+
+def _default_anchors(project: Path | None, metadata: Mapping[str, object], explicit: Sequence[str]) -> tuple[str, ...]:
+    """Merge a project's anchors, *explicit* ones and the local identity keys, then drop the revoked ones."""
+
+    trusted = list(trusted_project_keys(metadata)) if project is not None else []
+    trusted += [key for key in resolve_trusted_keys(None, trusted_keys=explicit) if key not in trusted]
     trusted += [key for key in local_public_keys() if key not in trusted]
-    return tuple(trusted)
-
-
-#: The trust anchors and the accepted-algorithm policy release records are authorized under.
-type _Anchors = tuple[tuple[str, ...], Collection[str] | None]
+    return without_revoked_keys(metadata, trusted)
 
 
 def _tree_anchors(path: str | os.PathLike[str]) -> _Anchors:
-    """Return the default trust anchors of the tree holding *path* and its project's policy (:func:`_trust_anchors`).
+    """Return the trust snapshot of the tree holding *path*: its default anchors (:func:`_trust_anchors`), its
+    project's accepted-algorithm policy and its project's revoked keys, from one read of its project.
 
-    Inside a legacy project, whose keys and policy are not read, these are the local identity keys and no policy.
+    Inside a legacy project, whose keys and policy are not read, these are the local identity keys and no policy;
+    a legacy project has no key history, so it revokes nothing.
+
+    :param path: A path inside the tree, from which the project is discovered: the governing root.
+    :return: The trust snapshot.
+    :raises ValueError: If the project's metadata is malformed.
     """
 
     try:
-        return _trust_anchors(path), project_signature_policy(path)
+        project, metadata = _governing_project(path)
     except LegacyProjectError:
-        return tuple(local_public_keys()), None
+        return _Anchors(tuple(local_public_keys()), None)
+    return _Anchors(
+        _default_anchors(project, metadata, ()),
+        accepted_signature_algorithms(metadata),
+        revoked_project_keys(metadata),
+    )
 
 
-def _seal_release_keys(
-    seal: Seal, trusted_keys: Collection[str], accepted_algorithms: Collection[str] | None = None
-) -> frozenset[str] | None:
-    """Return the key texts whose signature on a release record counts against *seal*; ``None`` when it is unsigned.
+def _explicit_anchors(
+    path: str | os.PathLike[str], anchors: Iterable[str], accepted: Collection[str] | None
+) -> _Anchors:
+    """Return the trust snapshot of explicit *anchors* and policy, under the project governing *path*.
 
-    The candidates are, for a version 2 seal, its bound signers while its body
-    digest matches, and for a version 1 seal (whose signature list lies outside
-    its body) the keys of its signatures while they all verify. When some
-    candidate is trusted — anchored by *trusted_keys*, of an algorithm
-    *accepted_algorithms* accepts (when given) — only the trusted candidates
-    authorize, so neither a signer appended to a version 1 list nor a signer of
-    an algorithm the policy refuses can excuse a missing file of a trusted seal.
-    Otherwise every candidate authorizes: the seal is then not trusted anyway.
+    The project's revoked keys are dropped from *anchors* — explicit anchors a library caller passes are filtered
+    too, so a revoked project key never comes back as an anchor, whoever names it — and carried as the snapshot's
+    revoked keys. A legacy project has no key history, so nothing is dropped inside one.
 
-    A signer whose key text this httk cannot read (an algorithm it does not
-    know) stays a candidate as its opaque text, matched exactly. It is never
-    trusted, but a release record it signed is still recognized as its; such a
-    record is usable only by its digests, as its signature cannot be checked here.
+    :param path: A path inside the tree, from which the project is discovered: the governing root.
+    :param anchors: The explicit trust anchors, as key texts or ``sha256:`` fingerprints.
+    :param accepted: The accepted signature algorithms, or ``None`` for all.
+    :return: The trust snapshot.
+    :raises ValueError: If the project's metadata is malformed.
     """
 
-    if not seal.signatures and not seal.signers:
+    listed = tuple(anchors)
+    try:
+        _project, metadata = _governing_project(path)
+    except LegacyProjectError:
+        return _Anchors(listed, accepted)
+    return _Anchors(without_revoked_keys(metadata, listed), accepted, revoked_project_keys(metadata))
+
+
+def _as_layered(payload: str | os.PathLike[str], seal: Seal | LayeredSeal) -> LayeredSeal | None:
+    """Return *seal* layer-aware, or ``None`` when the payload's seal file no longer holds it.
+
+    A bare :class:`Seal` (from the frozen reader) is never wrapped: the
+    payload's seal file is read again, without following a link, and parsed
+    from its one byte representation, so its layers are the ones over exactly
+    that seal; it must still hold the seal given (the same signed body, and
+    base bytes of the digest the seal was read with).
+    """
+
+    if isinstance(seal, LayeredSeal):
+        return seal
+    try:
+        data = _job_seal_bytes(payload)
+        layered = None if data is None else _parse_job_seal(data, job_seal_path(payload))
+    except (WorkflowError, OSError, ValueError) as exc:
+        _LOGGER.info("%s: the seal cannot be read again with its layers: %s", payload, exc)
         return None
-    if _seal_integrity(seal)[0] is not None:
-        return frozenset()
-    texts = [item.get("key") for item in (seal.signers if seal.format_version >= 2 else seal.signatures)]
-    candidates: set[PublicKey] = set()
-    opaque: set[str] = set()
-    for text in texts:
-        if (key := _public_key_or_none(text)) is not None:
-            candidates.add(key)
-        elif isinstance(text, str):
-            opaque.add(text)
-    anchors = normalize_trusted_keys(trusted_keys)
-    trusted = {
-        key.text
-        for key in candidates
-        if (key.text in anchors or key.fingerprint in anchors)
-        and (accepted_algorithms is None or key.algorithm in accepted_algorithms)
-    }
-    return frozenset(trusted or {key.text for key in candidates} | opaque)
+    if layered is None or layered.seal.body_digest != seal.body_digest:
+        return None
+    if seal.file_sha256 and hashlib.sha256(layered.document.base).hexdigest() != seal.file_sha256:
+        return None
+    return layered
 
 
 def _public_key_or_none(text: object) -> PublicKey | None:
@@ -971,36 +1330,127 @@ def _public_key_or_none(text: object) -> PublicKey | None:
         return None
 
 
-def _release_signers(release: Release) -> tuple[str | None, frozenset[str], frozenset[str]]:
-    """Return why a record is invalid, the keys whose signature on it verified, and those not checkable here."""
+@dataclass(frozen=True)
+class _ReleaseSigners:
+    """What checking one release record's signatures, in its base and its layers, established.
 
-    verification = _check_body(json_bytes(release.body), release.body_digest, release.signatures, release.version)
-    if verification.verdict == INVALID:
-        return verification.reason, frozenset(), frozenset()
-    verified: set[str] = set()
-    unchecked: set[str] = set()
-    for signature in release.signatures:
-        text = str(signature.get("key"))
+    :param problem: Why the record is invalid, or ``None``.
+    :param verified: The key texts whose signature verified, in the base or a layer.
+    :param unchecked: The base signers whose signature cannot be checked here (by key text, or the verbatim text
+        of a key this httk cannot read).
+    :param unchecked_layers: The layer signers whose signature cannot be checked here.
+    """
+
+    problem: str | None
+    verified: frozenset[str] = frozenset()
+    unchecked: frozenset[str] = frozenset()
+    unchecked_layers: frozenset[str] = frozenset()
+
+
+def _split_signers(keys: Iterable[object], verified: Collection[str]) -> tuple[set[str], set[str]]:
+    """Split signer key texts into those whose fingerprint is among *verified* and the others."""
+
+    good: set[str] = set()
+    other: set[str] = set()
+    for text in keys:
         key = _public_key_or_none(text)
         if key is None:
-            unchecked.add(text)
-            continue
-        (verified if key.fingerprint in verification.signers else unchecked).add(key.text)
-    return None, frozenset(verified), frozenset(unchecked)
+            other.add(str(text))
+        else:
+            (good if key.fingerprint in verified else other).add(key.text)
+    return good, other
+
+
+def _release_signers(release: Release) -> _ReleaseSigners:
+    """Check a record's body digest, its signatures and its signature layers (no anchors)."""
+
+    base = _check_body(json_bytes(release.body), release.body_digest, release.signatures, release.version)
+    document = release.document if release.document is not None else LayeredDocument(b"")
+    verification = _integrity(document, base)
+    if verification.verdict == INVALID:
+        return _ReleaseSigners(verification.reason)
+    verified, unchecked = _split_signers((signature.get("key") for signature in release.signatures), base.signers)
+    unchecked_layers: set[str] = set()
+    for layer, result in zip(release.layers, verification.layers, strict=False):
+        good, other = _split_signers((signer.get("key") for signer in layer.signers), result.signers)
+        verified |= good
+        unchecked_layers |= other
+    return _ReleaseSigners(None, frozenset(verified), frozenset(unchecked), frozenset(unchecked_layers - verified))
+
+
+def _authorities(seal: LayeredSeal, anchors: _Anchors) -> frozenset[str] | None:
+    """Return the keys whose signature on a release record of *seal* counts, under one trust snapshot.
+
+    :func:`~httk.core.project.sealing.release_authorities` with the snapshot's anchors, policy and revoked keys,
+    all from the governing root: never a revocation (or its absence) read from the payload's own tree.
+    """
+
+    return release_authorities(
+        seal, trusted_keys=anchors.trusted, accepted_algorithms=anchors.accepted, revoked_keys=anchors.revoked
+    )
+
+
+def _former_authorities(seal: LayeredSeal) -> frozenset[str] | None:
+    """Return the keys whose signature on a release record of *seal* could have counted: every signer of the seal.
+
+    The authorities of the seal were every key that signed it trusted, with no key revoked and every algorithm
+    accepted: its base candidates and every signer whose signature verified on it, in its base or in a layer (as
+    :func:`~httk.core.project.sealing.release_authorities` computes them with each of the seal's signers as an
+    anchor). A record that is valid against these and not against :func:`_authorities` is ineffective only because
+    its authorizing signer was revoked or is no longer trusted here, also a layer signer whose trust was the record's
+    only authority, which the upgrade planner reports as blocked (re-release the file, or re-seal the job), never
+    as nothing to do.
+
+    :param seal: The seal, read with :func:`read_layered_seal`.
+    :return: The keys, or ``None`` when the seal is unsigned.
+    """
+
+    base = release_authorities(seal)
+    if base is None:
+        return None
+    entries = (*seal.seal.signers, *seal.seal.signatures, *(s for layer in seal.document.layers for s in layer.signers))
+    signers = {key.text for entry in entries if (key := _public_key_or_none(entry.get("key"))) is not None}
+    return base | (release_authorities(seal, trusted_keys=sorted(signers)) or frozenset())
+
+
+def _authorized_anchors(authorities: frozenset[str] | None, anchors: _Anchors) -> tuple[str, ...]:
+    """Return the trust anchors among the release *authorities*: the keys whose verified signature makes a record
+    trusted.
+
+    A record's verdict is the shared layered verdict with the release authority applied to its verified signers,
+    so only an authorized key the snapshot anchors counts as trusted; any other trusted cosigner is a signer of
+    unknown key for it. Against an unsigned seal (no authority) every anchor counts.
+    """
+
+    if authorities is None:
+        return anchors.trusted
+    listed = normalize_trusted_keys(anchors.trusted)
+    kept: list[str] = []
+    for text in sorted(authorities):
+        key = _public_key_or_none(text)
+        if key is not None and (key.text in listed or key.fingerprint in listed):
+            kept.append(key.text)
+    return tuple(kept)
 
 
 def _job_releases(
-    payload: str | os.PathLike[str], seal: Seal, paths: Iterable[str], anchors: Callable[[], _Anchors]
+    payload: str | os.PathLike[str],
+    seal: LayeredSeal,
+    paths: Iterable[str],
+    authorities: Callable[[], frozenset[str] | None],
 ) -> tuple[dict[str, Release], dict[str, Release]]:
     """Return the valid release records of the missing files *paths*, and those valid but not checkable here.
 
-    A record is checkable only when every signature it carries could be
-    checked: one unchecked signature keeps it out of the valid records even
-    when an authorized one verified. *anchors* is called only when a record
-    is consulted.
+    The authorizing keys are what *authorities* returns (called only when a record is consulted): :func:`_authorities`
+    of *seal* under one trust snapshot of the governing root. A record counts by a signature that verified, or one that cannot
+    be checked here, in its base or a layer, by an authorizing key. As for every layered document, trust is
+    decided over the checkable signatures: a record with an authorized signature that verified is valid, and one
+    whose signatures (in its base or a layer) cannot be checked here only counts against it when no authorized
+    signature verified; such a record is returned among those not checkable here.
     """
 
-    recorded = {str(record.get("path")): record for record in seal.records if record.get("type") == "file"}
+    records = seal.seal.records
+    recorded = {str(record.get("path")): record for record in records if record.get("type") == "file"}
     wanted = [
         path
         for path in dict.fromkeys(paths)
@@ -1008,35 +1458,63 @@ def _job_releases(
     ]
     if not wanted:
         return {}, {}
-    authorities = _seal_release_keys(seal, *anchors())
+    authorized = authorities()
     valid: dict[str, Release] = {}
     unchecked: dict[str, Release] = {}
     for path in wanted:
         release = read_job_release(payload, path)
         if release is None:
             continue
-        record = recorded[path]
-        problem, verified, unverified = _release_signers(release)
-        if problem is None and authorities is not None and not (verified | unverified) & authorities:
-            problem = "no key that signed the seal signed it"
-        if problem is None and release.amends != seal.body_digest:
-            problem = "it amends another seal"
-        elif problem is None and (record.get("sha256"), record.get("size"), record.get("shake256")) != (
-            release.sha256,
-            release.size,
-            release.shake256,
-        ):
-            problem = "it does not match the sealed file"
+        signers = _release_signers(release)
+        problem = _release_problem(release, signers, seal.seal, recorded[path], authorized)
         if problem is not None:
             _LOGGER.info("%s: the release record of %s is not valid: %s", payload, path, problem)
             continue
-        (unchecked if unverified else valid)[path] = release
+        (unchecked if _unchecked(signers, authorized) else valid)[path] = release
     return valid, unchecked
+
+
+def _release_problem(
+    release: Release,
+    signers: _ReleaseSigners,
+    seal: Seal,
+    record: Mapping[str, object],
+    authorities: frozenset[str] | None,
+) -> str | None:
+    """Return why *release* (its *signers* checked) does not validly amend *seal*'s *record*, or ``None``."""
+
+    if signers.problem is not None:
+        return signers.problem
+    signed = signers.verified | signers.unchecked | signers.unchecked_layers
+    if authorities is not None and not signed & authorities:
+        return "no key that signed the seal signed it"
+    if release.amends != seal.body_digest:
+        return "it amends another seal"
+    if (record.get("sha256"), record.get("size"), record.get("shake256")) != (
+        release.sha256,
+        release.size,
+        release.shake256,
+    ):
+        return "it does not match the sealed file"
+    return None
+
+
+def _unchecked(signers: _ReleaseSigners, authorities: frozenset[str] | None) -> bool:
+    """Whether a valid record counts only by its digests: no authorized signature verified, and one is uncheckable.
+
+    This is the shared layered verdict (trust over the checkable signatures) with the release authority applied
+    to the verified signers: a signature this installation cannot check, in the record's base or in a layer, only
+    matters when no authorized signature verified, so an authorized Ed25519 layer over a base whose composite
+    signature cannot be checked here counts as checked, exactly as ``httk project upgrade`` classifies it.
+    """
+
+    authorized = signers.verified if authorities is None else signers.verified & authorities
+    return not authorized and bool(signers.unchecked or signers.unchecked_layers)
 
 
 def valid_job_releases(
     payload: str | os.PathLike[str],
-    seal: Seal,
+    seal: Seal | LayeredSeal,
     paths: Iterable[str],
     *,
     trusted_keys: Iterable[str] | None = (),
@@ -1048,43 +1526,59 @@ def valid_job_releases(
 
     Only the record files of *paths* are opened; the release directory is never
     listed, so nothing else in it affects validation. A record is valid when
-    its body digest checks, it amends exactly *seal* (``amends`` is the seal's
-    body digest of its own version), and its ``sha256``, ``size`` and, against
-    a version 2 seal, ``shake256`` are those *seal* records for the path.
-    Against a signed seal it must also carry a verifying signature by an
-    authorized key, and every other signature it carries must verify. The
-    candidates are the keys bound into a version 2 seal's ``signers``, or the
-    keys whose signatures verify on a version 1 seal; when some candidate is
-    trusted (anchored by *trusted_keys*, of an algorithm *accepted_algorithms*
-    accepts), only the trusted ones authorize. A bound signer of an algorithm
-    this httk does not know is a candidate by its exact key text, never
-    trusted; a record it signed is one with a signature not checkable here.
-    Against an unsigned seal an unsigned record is accepted. A record whose
-    file is present in the payload covers nothing, so a stale record (a move
-    that never happened) changes nothing.
+    its body digest checks, every signature layer it carries covers what
+    precedes it, it amends exactly *seal* (``amends`` is the seal's base body
+    digest of its own version, which layers never change), and its ``sha256``,
+    ``size`` and, against a version 2 seal, ``shake256`` are those *seal*
+    records for the path. Against a signed seal it must also carry a verifying
+    signature, in its base or a layer, by an authorized key, and every other
+    signature it carries must verify. The authorized keys are
+    :func:`~httk.core.project.sealing.release_authorities` of the seal: when
+    the seal (with its layers) is ``valid_trusted`` under *trusted_keys* and
+    *accepted_algorithms*, its trusted signers in the base or a layer;
+    otherwise only its base signers, the trusted ones when there are any, so
+    a layer appended to an untrusted seal never authorizes. A bound signer of
+    an algorithm this httk does not know is a candidate by its exact key text,
+    never trusted; a record it signed is one with a signature not checkable
+    here. Against an unsigned seal an unsigned record is accepted. A record
+    whose file is present in the payload covers nothing, so a stale record (a
+    move that never happened) changes nothing.
 
     :param payload: The job payload directory.
-    :param seal: The job's seal.
+    :param seal: The job's seal: read layer-aware, or a plain seal from the frozen reader, in which case the
+        payload's seal file is read again with its layers and must still hold that seal (else no record is valid).
     :param paths: The payload-relative paths to look up, normally the sealed files that are missing.
     :param trusted_keys: Trust anchors that select the authorizing signers; ``None`` for the default anchors of
         the tree holding *anchor_root* (its project's pinned keys and the local identity keys) under its
-        project's accepted-algorithm policy, resolved only when a record is consulted.
+        project's accepted-algorithm policy, resolved only when a record is consulted. A key that project
+        revoked is never an anchor, also not when named here, and never authorizes.
     :param accepted_algorithms: The algorithms whose signers may count as trusted, or ``None`` for all;
         ignored when *trusted_keys* is ``None``.
     :param unverifiable: Also return records carrying a signature whose algorithm this installation cannot
         check (with a WARNING): they are used by their digests.
-    :param anchor_root: Where the default anchors and policy are resolved from: the root of the workspace that
-        manages the job, so they are the ones ``workspace verify`` applies, or ``None`` for *payload* itself
-        (a free-standing payload, whose nearest project is used). Ignored unless *trusted_keys* is ``None``.
+    :param anchor_root: The governing root, whose project's anchors, policy and revoked keys are resolved together
+        (one snapshot): the root of the workspace that manages the job, so they are the ones ``workspace verify``
+        applies, or ``None`` for *payload* itself (a free-standing payload, whose nearest project is used). With
+        explicit *trusted_keys*, only its revoked keys are used. A project the payload holds below it is never
+        read.
     :return: The valid records by released path.
+    :raises ValueError: If the anchors' project metadata is malformed.
     """
 
-    def anchors() -> _Anchors:
-        if trusted_keys is None:
-            return _tree_anchors(payload if anchor_root is None else anchor_root)
-        return tuple(trusted_keys), accepted_algorithms
+    layered = _as_layered(payload, seal)
+    if layered is None:
+        _LOGGER.info("%s: the seal changed since it was read, so no release record is valid against it", payload)
+        return {}
+    current = layered
+    root = payload if anchor_root is None else anchor_root
 
-    valid, unchecked = _job_releases(payload, seal, paths, anchors)
+    def authorities() -> frozenset[str] | None:
+        # One snapshot of the governing root: its anchors, its policy and its revoked keys together.
+        if trusted_keys is None:
+            return _authorities(current, _tree_anchors(root))
+        return _authorities(current, _explicit_anchors(root, trusted_keys, accepted_algorithms))
+
+    valid, unchecked = _job_releases(payload, layered, paths, authorities)
     if unverifiable and unchecked:
         _LOGGER.warning(
             "%s: the release records of %s carry signatures this installation cannot check; "
@@ -1101,6 +1595,317 @@ def _request(workspace: Workspace, ref: JobRef, action: str) -> str | None:
 
     with _kernel.register_owner(workspace, kind="cli", label=f"job {action}", allocation=None, advertised={}) as owner:
         return request_now(workspace, owner, ref, action, f"job {action}")
+
+
+def _layer_document_limit(document: str) -> int:
+    """Return the largest base of one job document a ``layer`` request names: a seal's or a release record's."""
+
+    return _SEAL_LIMIT if document == LAYER_SEAL_DOCUMENT else _RELEASE_LIMIT
+
+
+def job_document_bytes(payload: str | os.PathLike[str], document: str) -> bytes | None:
+    """Read one signed job document a ``layer`` request may name, without following a link or blocking.
+
+    :param payload: The job payload directory.
+    :param document: :data:`LAYER_SEAL_DOCUMENT` or :func:`layer_release_document`.
+    :return: The exact file bytes, or ``None`` when the document is absent.
+    :raises httk.workflow.errors.FormatError: If a path component is a symlink or special file, or the file is
+        larger than its kind's base and the largest signature layers.
+    """
+
+    relative, _, name = f"{JOB_STATE_DIRECTORY}/{document}".rpartition("/")
+    try:
+        directory = _fs.open_dir_under(Path(payload), relative)
+    except FileNotFoundError:
+        return None
+    except _fs.UnsafePath as exc:
+        raise FormatError(str(exc)) from exc
+    try:
+        return _fs.read_bounded(
+            _fs.anchored(directory, name), _layer_document_limit(document) + _LAYERS_LIMIT, nonblock=True
+        )
+    except _fs.UnsafePath as exc:
+        raise FormatError(str(exc)) from exc
+    finally:
+        os.close(directory)
+
+
+#: The ``layer`` request's name of a job's seal, relative to its ``.httk-job``.
+LAYER_SEAL_DOCUMENT = _SEAL_NAME
+
+
+def layer_release_document(path: str) -> str:
+    """Return the ``layer`` request's name of the release record of one payload-relative path.
+
+    :param path: The payload-relative path of the released file.
+    :return: ``releases/<name>.json``, relative to the payload's ``.httk-job``.
+    """
+
+    return f"{_RELEASES_DIRECTORY}/{_release_name(path)}"
+
+
+#: The reason a ``layer`` request carries.
+_LAYER_REASON = "project upgrade"
+
+
+def _layer_request_room(job_id: str, placement: str | PurePosixPath, document: str) -> int:
+    """Return how many bytes the ``layer`` request for *document* of a job leaves for its layer line.
+
+    The line is carried as the request's ``layer`` string, JSON-escaped and without its newline
+    (:func:`_escaped_layer_size`), in an unsigned request whose every other member is at its longest; a layer
+    whose escaped size is at most this can always be posted (:data:`~httk.workflow._requests.MAX_REQUEST_BYTES`).
+    """
+
+    from . import _requests
+
+    probe = _requests.compose(
+        action="layer",
+        job_id=job_id,
+        placement=placement,
+        operator="cli",
+        reason=_LAYER_REASON,
+        seed_path=None,
+        request_id=str(uuid.UUID(int=0)),
+        created_at="0001-01-01T00:00:00.000000+00:00",
+        document=document,
+        expected_sha256="0" * 64,
+        layer="x",
+    )
+    return _requests.MAX_REQUEST_BYTES - (len(json_bytes(probe)) - 1)
+
+
+def _escaped_layer_size(line: bytes) -> int:
+    """Return the bytes a layer line takes as a ``layer`` request's string, JSON-escaped, without its newline."""
+
+    return len(json_bytes(line.decode("utf-8").removesuffix("\n"))) - 2
+
+
+def _sign_request_layers(
+    current: LayeredDocument,
+    keys: Sequence[tuple[str, PrivateKey]],
+    *,
+    job_id: str,
+    placement: str | PurePosixPath,
+    document: str,
+) -> tuple[SignatureLayer, ...]:
+    """Sign the layers that add every key's signature over one job document, each small enough for its request.
+
+    Each layer travels in one ``layer`` request (:func:`request_job_layer`), whose size is bounded: the signers are
+    split over layers (:func:`~httk.core.project.layers.sign_layers`) budgeted against the serialized request, so
+    every layer produced can be posted. The budget is first what the request leaves; a layer whose JSON escaping
+    takes it past that shrinks the budget by the excess, and the keys sign again (rarely: only when a layer
+    nearly fills a request).
+
+    :param current: The job document as it stands, layered or plain.
+    :param keys: The signing keys, each a ``(role, key)`` pair, in signature order.
+    :param job_id: The job's UUID.
+    :param placement: The job's placement.
+    :param document: :data:`LAYER_SEAL_DOCUMENT` or :func:`layer_release_document`.
+    :return: The new layers, innermost first.
+    :raises httk.core.project.layers.LayeredError: If one signer alone does not fit in a request, or the document
+        would hold too many layers.
+    """
+
+    room = _layer_request_room(job_id, placement, document)
+    budget = room + 1  # sign_layers counts the newline, which the request does not carry
+    while True:
+        if budget <= 0:
+            raise LayeredError(f"a {document} layer request leaves no room for a signature layer")
+        layers = sign_layers(current, keys, max_layer_bytes=budget)
+        excess = max(_escaped_layer_size(layer.line) - room for layer in layers)
+        if excess <= 0:
+            return layers
+        budget -= excess
+
+
+def request_job_layer(workspace: Workspace, ref: JobRef, *, document: str, layer: bytes, expected: bytes) -> str | None:
+    """Ask the owner of a sealed job to append a signature layer to its seal or one of its release records.
+
+    The ``layer`` request applies now when the job is unowned, as ``job seal`` does; a manager that owns the job
+    applies it at the job's next boundary. Either way the owner appends the layer only while the document still
+    holds exactly *expected* (a compare-and-swap) and the job's ``state.json`` still binds its seal. A layer adds
+    no claims, so the request is not a modification that a sealed workspace or project refuses.
+
+    :param workspace: The workspace.
+    :param ref: The job.
+    :param document: :data:`LAYER_SEAL_DOCUMENT` or :func:`layer_release_document`.
+    :param layer: One signed layer line, its newline included, small enough for one request (``httk project
+        upgrade`` splits its signers over layers budgeted against the request); a document taking several layers
+        takes one request each, in order, each expecting the document with every earlier layer appended.
+    :param expected: The exact current file bytes the layer countersigns.
+    :return: ``None`` when the layer was appended now, otherwise why not (yet).
+    """
+
+    from .removal import request_now  # removal executes requests with this module's helpers
+
+    extra = {
+        "document": document,
+        "layer": layer.decode("utf-8").removesuffix("\n"),
+        "expected_sha256": hashlib.sha256(expected).hexdigest(),
+    }
+    with _kernel.register_owner(workspace, kind="cli", label="job layer", allocation=None, advertised={}) as owner:
+        return request_now(workspace, owner, ref, "layer", _LAYER_REASON, extra=extra)
+
+
+def apply_job_layer(
+    payload: str | os.PathLike[str],
+    *,
+    root: str | os.PathLike[str],
+    binding: str | None,
+    document: str,
+    layer: str,
+    expected_sha256: str,
+    durable: bool,
+) -> str | None:
+    """Append a signature layer to a job's seal or one release record, as the job's owner (the ``layer`` request).
+
+    Every directory from the workspace *root* down to the document is opened
+    without following a link, and kept open until the document is replaced.
+    Immediately before publishing, the owner checks again everything that made
+    the document layerable: it must still hold exactly the bytes the layer was
+    signed over, the job's seal base must be the one ``state.json`` binds
+    (*binding*), be a seal of this job and carry a signature (a layer never
+    signs a seal nobody signed), and the new file must parse strictly and
+    verify. A release record must also still be effective against that seal:
+    signed, amending it, matching its record of the file, authorized by its
+    release authority (:func:`~httk.core.project.sealing.release_authorities`
+    under the workspace's default anchors, policy and revoked keys, as
+    verification applies them now), and its file must not be present in the
+    payload again; the record as it stands must be all that before the record
+    with the new layer is checked, so a layer never makes a record effective
+    that is not. The document is then replaced atomically, keeping its exact
+    mode. A layer never changes the base, so no binding changes.
+
+    :param payload: The owned job's payload directory, below *root*.
+    :param root: The workspace root, below which no directory on the way to the document may be a link.
+    :param binding: ``state.json`` ``seal.sha256``.
+    :param document: :data:`LAYER_SEAL_DOCUMENT` or :func:`layer_release_document`.
+    :param layer: The canonical layer line, without its newline.
+    :param expected_sha256: The SHA-256 of the exact file bytes the layer countersigns.
+    :param durable: Fsync the new document.
+    :return: ``None`` when the layer was appended, otherwise why it was not.
+    """
+
+    is_seal = document == LAYER_SEAL_DOCUMENT
+    location = Path(os.path.abspath(payload))
+    seal_path = location / JOB_STATE_DIRECTORY / _SEAL_NAME
+    shown = location / JOB_STATE_DIRECTORY / document
+    try:
+        below = location.relative_to(os.path.abspath(root))
+        state = _fs.open_dir_under(Path(root), PurePosixPath(*below.parts, JOB_STATE_DIRECTORY))
+    except (FileNotFoundError, ValueError, TypeError, _fs.UnsafePath) as exc:
+        return f"{shown} cannot be opened below the workspace root without following a link: {exc}"
+    directory = state
+    try:
+        seal_data = _fs.read_bounded(_fs.anchored(state, _SEAL_NAME), _SEAL_LIMIT + _LAYERS_LIMIT, nonblock=True)
+        if seal_data is None:
+            return f"{seal_path} is gone"
+        sealed = _parse_job_seal(seal_data, seal_path)
+        if hashlib.sha256(sealed.document.base).hexdigest() != binding:
+            return "the job's seal is not the one its manager wrote (state.json); verify the job"
+        if not sealed.seal.signatures and not sealed.seal.signers:
+            return "the job's seal is unsigned, and a layer never signs a seal nobody signed"
+        if (subject := _job_subject_problem(sealed.seal, location)) is not None:
+            return f"the job's seal is not this job's: {subject}"
+        name = _SEAL_NAME
+        if not is_seal:
+            directory = _fs.open_dir_under(state, _RELEASES_DIRECTORY)
+            name = document.rpartition("/")[2]
+        limit = _layer_document_limit(document)
+        data = (
+            seal_data
+            if is_seal
+            else _fs.read_bounded(_fs.anchored(directory, name), limit + _LAYERS_LIMIT, nonblock=True)
+        )
+        if data is None:
+            return f"{shown} is gone"
+        if hashlib.sha256(data).hexdigest() != expected_sha256:
+            return f"{shown} changed since the layer was signed; rerun the upgrade"
+        current = parse_layered(data, max_base_bytes=limit, location=shown)
+        new = LayeredDocument(
+            current.base, (*current.layers, SignatureLayer.from_line(layer.encode("utf-8") + b"\n"))
+        ).data
+        if is_seal:
+            problem = _seal_integrity(_parse_job_seal(new, shown))[0]
+        else:
+            # The record as it stands must be effective under the authorities of now, before the proposed layer
+            # is considered: a layer never makes a record effective that was not (its signer lost authority, say).
+            anchors = _tree_anchors(root)
+            original = _release_layer_problem(
+                location, anchors, sealed, _parse_release_file(data, str(shown)), document
+            )
+            if original is not None:
+                return f"{shown} is not an effective release record now: {original}"
+            problem = _release_layer_problem(location, anchors, sealed, _parse_release_file(new, str(shown)), document)
+        if problem is not None:
+            return f"the layer does not verify over {shown}: {problem}"
+        mode = stat.S_IMODE(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode)
+        _write_exact_mode(_fs.anchored(directory, name), new, mode, durable=durable)
+    except (OSError, ValueError, WorkflowError, _fs.UnsafePath) as exc:
+        return f"{shown}: {exc}"
+    finally:
+        if directory != state:
+            os.close(directory)
+        os.close(state)
+    return None
+
+
+def _write_exact_mode(target: _fs.Loc, data: bytes, mode: int, *, durable: bool) -> None:
+    """Replace *target* atomically with *data*, its new file having exactly *mode*, whatever the umask.
+
+    The temporary is created as :func:`httk.workflow._fs.write_file` creates it, then given *mode* through a
+    descriptor of that very file (checked by its identity) before it is renamed onto *target*.
+    """
+
+    staged = _fs.stage_file(target, data, durable=False, mode=mode)
+    try:
+        descriptor = os.open(
+            staged.temporary.path,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            dir_fd=staged.temporary.at,
+        )
+        try:
+            status = os.fstat(descriptor)
+            if (status.st_dev, status.st_ino) != staged.identity:
+                raise OSError(errno.ESTALE, f"the temporary of {target.path} was replaced")
+            os.fchmod(descriptor, mode)
+            if durable:
+                os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    except BaseException:
+        _fs.remove_file(staged.temporary, durable=False)
+        raise
+    _fs.replace_staged(staged, durable=durable)
+
+
+def _release_layer_problem(
+    payload: Path, anchors: _Anchors, seal: LayeredSeal, release: Release, document: str
+) -> str | None:
+    """Return why a release record (as it stands, or with its new layer) is not one to layer now, or ``None``.
+
+    It must be the record of the path it names, signed in its base, and still
+    effective against *seal*: amending it, matching its record of the file,
+    authorized under *anchors* (the workspace's default anchors, policy and
+    revoked keys, one snapshot), every signature verifying, and its file
+    absent from the payload.
+    """
+
+    if layer_release_document(release.path) != document:
+        return "it is not the release record of the path it names"
+    if not release.signatures:
+        return "the release record is unsigned, and a layer never signs a record nobody signed"
+    if os.path.lexists(payload.joinpath(*PurePosixPath(release.path).parts)):
+        return "its file is present in the job again, so the record covers nothing"
+    recorded = next(
+        (item for item in seal.seal.records if item.get("type") == "file" and item.get("path") == release.path), None
+    )
+    if recorded is None:
+        return "the job's seal records no such file"
+    problem = _release_problem(release, _release_signers(release), seal.seal, recorded, _authorities(seal, anchors))
+    if problem == "it amends another seal":
+        return "it does not amend the job's seal (a historical or stale record)"
+    return problem
 
 
 def seal_job(workspace: Workspace, ref: JobRef) -> str | None:
@@ -1196,6 +2001,9 @@ def seal_workspace(workspace: Workspace, *, keys: SealKeys | None = None) -> tup
     :param keys: The signing keys, or ``None`` for the workspace's ``seal.keys``.
     :return: The workspace seal path and the jobs without a seal.
     :raises httk.workflow.errors.SealedError: If the workspace is already sealed.
+    :raises httk.core.project.sealing.SealSignerError: If a key of ``seal.keys``, or one of *keys*, cannot sign
+        (checked again immediately before it signs).
+    :raises httk.workflow.errors.FormatError: If the seal would be larger than its readers accept.
     """
 
     if is_workspace_sealed(workspace):
@@ -1221,11 +2029,15 @@ def seal_workspace(workspace: Workspace, *, keys: SealKeys | None = None) -> tup
     if keys is None:
         try:
             keys = default_workspace_keys(workspace)
+        except SealSignerError:
+            raise
         except SealError:
             keys = None
     subject = {"workspace_id": workspace.workspace_id, "unsealed_jobs": len(unsealed)}
     signing = () if keys is None else keys.keys
-    data, _signed = _signed_seal_bytes("workspace", subject, records, signing, what="the workspace seal")
+    data, _signed = _signed_seal_bytes(
+        "workspace", subject, records, signing, what="the workspace seal", root=workspace.root, best_effort=False
+    )
     path = workspace_seal_path(workspace)
     _fs.write_file(_fs.loc(path), data, durable=workspace.durable)
     return path, unsealed
@@ -1242,61 +2054,6 @@ def unseal_workspace(workspace: Workspace) -> None:
     if project is not None and is_project_sealed(project):
         raise SealedError("cannot unseal a workspace while its project is sealed; unseal the project first")
     _fs.remove_file(_fs.loc(workspace_seal_path(workspace)), durable=workspace.durable)
-
-
-def _canonical_or_none(value: object) -> str | None:
-    """Return the canonical text of one recorded key, or ``None`` when it is not a key."""
-
-    try:
-        return canonical_public_key(str(value))
-    except ValueError:
-        return None
-
-
-def _continuity_keys(workspace: Workspace, old: Seal) -> tuple[SealKey, ...]:
-    """Resolve the keys that continue an old workspace seal's signers, by core's rule for project seals.
-
-    The project key signs when the old seal carried a project-role signature by
-    a key of the enclosing project: a pinned one, or the key of its current or
-    a retired seed (read through core's protected, pin-checked reader). The
-    operator's default identity signs only when a local identity key itself
-    signed the old seal (by key text, whatever its role), and no key that is a
-    local identity key signs otherwise, so an identity never signs content that
-    no local identity signed. Trust anchors establish validity, never continuity.
-    """
-
-    try:
-        project = discover_project(workspace.root)
-    except LegacyProjectError:
-        project = None
-    project_keys = set() if project is None else _project_signer_keys(project, read_project(project))
-    old_signers = {key for key in (_canonical_or_none(item.get("key")) for item in old.signatures) if key is not None}
-    refs: list[str] = []
-    if any(
-        item.get("role") == "project" and _canonical_or_none(item.get("key")) in project_keys for item in old.signatures
-    ):
-        refs.append("project")
-    if old_signers & set(local_public_keys()):
-        refs.append("identity")
-    if not refs:
-        raise SealError(
-            "no signer of the old workspace seal is a project key or a local identity, so nothing here may re-sign it"
-        )
-    try:
-        resolved = _resolve_refs(refs, workspace.root)
-    except SealError:
-        resolved = SealKeys((), tuple(refs))
-    if resolved.missing_roles:
-        raise SealError(
-            f"cannot resolve the {', '.join(resolved.missing_roles)} key that signed the old workspace seal"
-        )
-    try:
-        _refuse_unrelated_local_signers(
-            [signing_key(key).public_key.text for _role, key in resolved.keys], old_signers, "workspace seal"
-        )
-    except ValueError as exc:
-        raise SealError(str(exc)) from exc
-    return resolved.keys
 
 
 def _workspace_subject_problem(workspace: Workspace, seal: Seal) -> str | None:
@@ -1376,118 +2133,6 @@ def _live_job(record: Mapping[str, object], live: Mapping[str, tuple[JobRef, Pur
     return ref
 
 
-def _upgraded_workspace_records(workspace: Workspace, old: Seal) -> list[dict[str, object]]:
-    """Return a version 1 workspace seal's records with ``seal_shake256``, each job seal read once.
-
-    The old seal must be well formed (unique records of the version 1 layout
-    and a complete subject naming this workspace), and the workspace must hold
-    exactly the recorded jobs, each with the seal bytes whose SHA-256 is recorded.
-    """
-
-    if (problem := _workspace_subject_problem(workspace, old)) is not None:
-        raise SealError(problem)
-    present = _live_jobs(workspace)
-    records: list[dict[str, object]] = []
-    seen: set[str] = set()
-    for record in old.records:
-        job_key, sha256 = str(record["job_key"]), record["seal_sha256"]
-        seen.add(job_key)
-        ref = _live_job(record, present)
-        if ref is None:
-            raise SealError(f"job {job_key} that the workspace seal records is gone; verify the workspace")
-        try:
-            data = _job_seal_bytes(ref.path)
-        except FormatError as exc:
-            raise SealError(f"the seal of job {job_key} is unusable: {exc}; verify the workspace") from exc
-        if (None if data is None else hashlib.sha256(data).hexdigest()) != sha256:
-            raise SealError(f"job {job_key} no longer matches the workspace seal; verify the workspace")
-        records.append({**record, "seal_shake256": None if data is None else shake256_hex(data)})
-    if set(present) != seen:
-        raise SealError(
-            "the workspace holds jobs its seal does not record; verify it, and seal it anew (unseal, seal) to "
-            "snapshot them"
-        )
-    return records
-
-
-def upgrade_workspace_seal(workspace: Workspace, *, trusted_keys: Iterable[str]) -> bool:
-    """Upgrade a version 1 workspace seal to version 2, rebuilt from its own verified content.
-
-    Only the workspace seal is rewritten; job seals are never rewritten. The
-    old seal must verify ``valid_trusted`` against *trusted_keys* under the
-    enclosing project's accepted-algorithm policy, and the workspace must hold
-    exactly the recorded jobs. Each recorded job seal is read once: its SHA-256
-    must equal the recorded ``seal_sha256``, and the new seal records its
-    ``seal_shake256`` too. The new seal keeps the old subject and records, is
-    signed by the keys that continue the old signers (the project key for a
-    project signature, the operator's default identity only when a local
-    identity signed), records the old seal as ``upgraded_from``, replaces it
-    atomically, and is verified after writing; the old seal is restored when
-    that fails. A version 2 seal is left alone.
-
-    :param workspace: The workspace whose seal to upgrade.
-    :param trusted_keys: The trust anchors the old seal must verify against: canonical keys or
-        ``sha256:`` fingerprints (``httk.core.project.manifests.resolve_trusted_keys`` resolves files).
-    :return: Whether the seal was rewritten.
-    :raises httk.workflow.errors.SealError: If the workspace is unsealed, the seal is not a trusted, well-formed
-        seal of this workspace, the workspace changed since it was sealed, no key continues its signers, or the
-        upgraded seal does not verify.
-    """
-
-    path = workspace_seal_path(workspace)
-    try:
-        old_data = path.read_bytes()
-    except FileNotFoundError as exc:
-        raise SealError(f"workspace {workspace.workspace_id} is not sealed") from exc
-    try:
-        old = parse_seal(old_data, location=path)
-    except ValueError as exc:
-        raise SealError(str(exc)) from exc
-    if old.format_version >= _SEAL_VERSION:
-        return False
-    if not old.signatures:
-        # Nothing vouches for an unsigned seal's content, so nothing may re-sign it: only a new snapshot helps.
-        raise SealError(
-            "the workspace seal is unsigned, so it cannot be upgraded: seal the workspace anew with "
-            "`httk workspace unseal` and then `httk workspace seal` (unseal its project first when it is sealed)"
-        )
-    trusted = tuple(trusted_keys)
-    accepted = project_signature_policy(workspace.root)
-    base = verify_seal_body(old, trusted_keys=trusted, accepted_algorithms=accepted)
-    if base.verdict != VALID_TRUSTED:
-        remedy = (
-            "name a key you trust with --trusted-key"
-            if base.verdict == VALID_UNKNOWN_KEY
-            else "verify the workspace (`httk workspace verify`)"
-        )
-        raise SealError(
-            f"the workspace seal does not verify as trusted ({base.verdict}: {base.reason}); only a valid_trusted "
-            f"seal is upgraded: {remedy}"
-        )
-    records = _upgraded_workspace_records(workspace, old)
-    keys = _continuity_keys(workspace, old)
-    body = build_seal_body(
-        old.kind,
-        old.subject,
-        records,
-        format_version=_SEAL_VERSION,
-        keys=keys,
-        upgraded_from=seal_upgrade_provenance(old),
-    )
-    digest, signatures = sign_seal_body(body, keys, format_version=_SEAL_VERSION)
-    _fs.write_file(
-        _fs.loc(path), json_bytes({**body, "body_shake256": digest, "signatures": signatures}) + b"\n", durable=True
-    )
-    signer_keys = [signing_key(key).public_key.text for _role, key in keys]
-    check = verify_workspace_seal(workspace, trusted_keys=[*trusted, *signer_keys], accepted_algorithms=accepted)
-    if check.verdict != VALID_TRUSTED or check.discrepancies:
-        _fs.write_file(_fs.loc(path), old_data, durable=True)
-        raise SealError(
-            f"the upgraded workspace seal does not verify ({check.verdict}: {check.reason}); the old seal was restored"
-        )
-    return True
-
-
 def _combine(base: SealVerification, discrepancies: Sequence[Discrepancy]) -> SealVerification:
     """Fold record discrepancies into a signature verdict; ``reencoded`` alone is reported, not invalidating."""
 
@@ -1504,17 +2149,24 @@ def verify_job_seal(
     expected_roles: Iterable[str] = (),
     content: bool = False,
     accepted_algorithms: Collection[str] | None = None,
+    anchor_root: str | os.PathLike[str] | None = None,
 ) -> SealVerification:
     """Verify a job seal's signature and that it still describes the payload.
 
     Verification needs only the payload directory, so it works the same for a
-    job inside a workspace and for a free-standing job directory. A sealed
+    job inside a workspace and for a free-standing job directory. The seal's
+    signature layers are verified with it
+    (:func:`~httk.core.project.sealing.verify_layered_seal`): it is trusted
+    when any checkable signature, in its base or a layer, is. A sealed
     file that is missing because it was moved to another job is not a
     discrepancy while a valid release record covers it (:func:`valid_job_releases`,
-    authorized under *trusted_keys* and *accepted_algorithms*); one covered by
-    a record carrying any signature that cannot be checked here makes an
-    otherwise valid verdict ``unverifiable``. The seal must be a ``job`` seal
-    naming the job its ``job.json`` defines, with one record per path.
+    authorized under *trusted_keys*, *accepted_algorithms* and the revoked keys
+    of the project governing *anchor_root*). A record counts by an authorized
+    signature that verified; one with no such signature, which counts only by
+    an authorized signature that cannot be checked here, covers its file but
+    makes an otherwise valid verdict ``unverifiable``. The seal must be a
+    ``job`` seal naming the job its ``job.json`` defines, with one record per
+    path.
 
     With *content*, every sealed digest manifest
     (:data:`httk.workflow.runtime_utils.DIGEST_MANIFEST_NAME`) is checked too: every
@@ -1525,18 +2177,40 @@ def verify_job_seal(
     not invalidate the seal.
 
     :param payload: The job payload directory.
-    :param trusted_keys: Trust anchors to classify the signers against.
+    :param trusted_keys: Trust anchors to classify the signers against; a key the enclosing project revoked is
+        never one.
     :param expected_roles: Signing roles the seal is expected to carry.
     :param content: Also verify the content digests of the sealed digest manifests.
     :param accepted_algorithms: The algorithms whose signers may count as trusted (the project's
         :func:`project_signature_policy`), or ``None`` for all.
+    :param anchor_root: The governing root whose project's revoked keys are dropped from *trusted_keys* and
+        never authorize a release record: the root of the workspace that manages the job, or ``None`` for
+        *payload* itself (a free-standing payload, whose nearest project governs). A project the payload holds
+        below the governing root is never read.
     :return: The verdict, including any payload discrepancies; a symlinked or
         special ``.httk-job`` or ``seal.json`` is an ``invalid`` discrepancy.
+    :raises ValueError: If the governing project's metadata is malformed.
     """
 
-    payload = Path(payload)
-    trusted = tuple(trusted_keys)
-    expected = tuple(expected_roles)
+    root = payload if anchor_root is None else anchor_root
+    return _verify_job_seal(
+        Path(payload),
+        _explicit_anchors(root, trusted_keys, accepted_algorithms),
+        expected_roles=tuple(expected_roles),
+        content=content,
+    )
+
+
+def _verify_job_seal(
+    payload: Path,
+    anchors: _Anchors,
+    *,
+    expected_roles: tuple[str, ...] = (),
+    content: bool = False,
+) -> SealVerification:
+    """Verify a job seal under one trust snapshot of its governing root (:func:`verify_job_seal`)."""
+
+    expected = expected_roles
     path = job_seal_path(payload)
     try:
         data = _job_seal_bytes(payload)
@@ -1560,10 +2234,14 @@ def verify_job_seal(
             expected,
             (Discrepancy(payload.name, "missing"),),
         )
-    seal = _parse_job_seal(data, path)
-    # verify_seal's signature check, on the seal read once through the descriptor.
-    base = verify_seal_body(
-        seal, trusted_keys=trusted, expected_roles=expected, accepted_algorithms=accepted_algorithms
+    try:
+        layered = _parse_job_seal(data, path)
+    except LayeredError as exc:
+        return SealVerification(False, INVALID, str(exc), (), expected, (Discrepancy(payload.name, "invalid"),))
+    seal = layered.seal
+    # The signature check of the seal and its layers, on the file read once through the descriptor.
+    base = verify_layered_seal(
+        layered, trusted_keys=anchors.trusted, expected_roles=expected, accepted_algorithms=anchors.accepted
     )
     if (problem := _job_subject_problem(seal, payload)) is not None:
         base = replace(base, valid=False, verdict=INVALID, reason=problem)
@@ -1572,7 +2250,7 @@ def verify_job_seal(
     if any(item.kind == "missing" for item in discrepancies):
         # A file moved out to another job is covered by a valid release record, not missing.
         missing = [item.path for item in discrepancies if item.kind == "missing"]
-        released, unchecked = _job_releases(payload, seal, missing, lambda: (trusted, accepted_algorithms))
+        released, unchecked = _job_releases(payload, layered, missing, lambda: _authorities(layered, anchors))
         covered = {*released, *unchecked}
         discrepancies = [item for item in discrepancies if not (item.kind == "missing" and item.path in covered)]
         if unchecked and base.valid:
@@ -1724,24 +2402,24 @@ def _workspace_discrepancies(seal: Seal, live: Mapping[str, tuple[JobRef, PurePo
 
 def _verify_workspace(
     workspace: Workspace,
-    seal: Seal,
+    seal: LayeredSeal,
     live: Mapping[str, tuple[JobRef, PurePosixPath]],
     *,
     trusted_keys: Iterable[str],
     expected_roles: Iterable[str],
     accepted_algorithms: Collection[str] | None,
 ) -> tuple[SealVerification, bool]:
-    """Verify one read workspace seal against the live jobs *live*; also return whether its records are well formed.
+    """Verify one read workspace seal, with its layers, against the live jobs *live*; also whether it is well formed.
 
     A seal that fails subject validation is ``invalid`` without any record diff: its records are not traversed.
     """
 
-    base = verify_seal_body(
+    base = verify_layered_seal(
         seal, trusted_keys=trusted_keys, expected_roles=expected_roles, accepted_algorithms=accepted_algorithms
     )
-    if (problem := _workspace_subject_problem(workspace, seal)) is not None:
+    if (problem := _workspace_subject_problem(workspace, seal.seal)) is not None:
         return replace(base, valid=False, verdict=INVALID, reason=problem), False
-    return _combine(base, _workspace_discrepancies(seal, live)), True
+    return _combine(base, _workspace_discrepancies(seal.seal, live)), True
 
 
 def verify_workspace_seal(
@@ -1753,8 +2431,9 @@ def verify_workspace_seal(
 ) -> SealVerification:
     """Verify a workspace seal's signature and every job's seal digest.
 
-    A version 2 seal pins each job seal by both its SHA-256 and its SHAKE256,
-    which are taken from one read. The seal must be a ``workspace`` seal naming
+    A version 2 seal pins each job seal by both its SHA-256 and its SHAKE256
+    of the job seal's base bytes, which are taken from one read. Its signature
+    layers are verified with it. The seal must be a ``workspace`` seal naming
     this workspace, counting the jobs it records without a seal, with one
     well-formed record per job key whose ``job_id`` is its key's; otherwise it
     is ``invalid`` and its records are not compared. Each recorded job must be
@@ -1763,21 +2442,26 @@ def verify_workspace_seal(
     ``mismatch``); a job present but not recorded is ``unsealed``.
 
     :param workspace: The workspace to verify.
-    :param trusted_keys: Trust anchors to classify the signers against.
+    :param trusted_keys: Trust anchors to classify the signers against; a key the enclosing project revoked is
+        never one.
     :param expected_roles: Signing roles the seal is expected to carry.
     :param accepted_algorithms: The algorithms whose signers may count as trusted (the project's
         :func:`project_signature_policy`), or ``None`` for all.
     :return: The verdict, including jobs that disagree with the seal.
+    :raises ValueError: If the enclosing project's metadata is malformed.
     """
 
     if not is_workspace_sealed(workspace):
         return SealVerification(False, INVALID, "not sealed", (), tuple(expected_roles), ())
-    seal = read_seal(workspace_seal_path(workspace))
+    try:
+        seal = read_workspace_seal(workspace)
+    except LayeredError as exc:
+        return SealVerification(False, INVALID, str(exc), (), tuple(expected_roles), ())
     verification, _wellformed = _verify_workspace(
         workspace,
         seal,
         _live_jobs(workspace),
-        trusted_keys=trusted_keys,
+        trusted_keys=_explicit_anchors(workspace.root, trusted_keys, accepted_algorithms).trusted,
         expected_roles=expected_roles,
         accepted_algorithms=accepted_algorithms,
     )
@@ -1805,20 +2489,24 @@ def _workspace_entries(
     if not is_workspace_sealed(workspace):
         verification = SealVerification(False, INVALID, "not sealed", (), (), ())
         return [verification.as_entry("workspace", workspace.workspace_id)]
-    seal = read_seal(workspace_seal_path(workspace))
+    anchors = _explicit_anchors(workspace.root, trusted_keys, accepted_algorithms)
+    try:
+        seal = read_workspace_seal(workspace)
+    except LayeredError as exc:
+        return [SealVerification(False, INVALID, str(exc), (), (), ()).as_entry("workspace", workspace.workspace_id)]
     live = _live_jobs(workspace)
     verification, wellformed = _verify_workspace(
         workspace,
         seal,
         live,
-        trusted_keys=trusted_keys,
+        trusted_keys=anchors.trusted,
         expected_roles=(),
-        accepted_algorithms=accepted_algorithms,
+        accepted_algorithms=anchors.accepted,
     )
     entries = [verification.as_entry("workspace", workspace.workspace_id)]
     if not deep or not wellformed:
         return entries
-    for record in seal.records:
+    for record in seal.seal.records:
         if record["seal_sha256"] is None:
             continue
         job_key = str(record["job_key"])
@@ -1835,9 +2523,7 @@ def _workspace_entries(
                 (Discrepancy(job_key, kind),),
             )
         else:
-            job = verify_job_seal(
-                ref.path, trusted_keys=trusted_keys, content=content, accepted_algorithms=accepted_algorithms
-            )
+            job = _verify_job_seal(ref.path, anchors, content=content)
         entries.append(job.as_entry("job", job_key))
     return entries
 

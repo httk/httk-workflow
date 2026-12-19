@@ -535,6 +535,7 @@ _DAEMON_OPTIONS = (
     ("--configuration", "configuration"),
     ("--request-id", "request_id"),
     ("--wait-seconds", "wait_seconds"),
+    ("--operator", "operator"),
 )
 
 _LOG_FILE_REFUSAL = (
@@ -1078,4 +1079,10 @@ def build_run_parser(
         type=float,
         metavar="SECONDS",
         help="mount-daemon remote only: bound the mailbox wait (0.05 to 120 seconds; default: 10)",
+    )
+    parser.add_argument(
+        "--operator",
+        metavar="SELECTOR",
+        help="mount-daemon remote only: the identity, or one key of its ring (SHORT#ALGORITHM or "
+        "SHORT#sha256:FINGERPRINT), that signs the start (default: the default identity)",
     )

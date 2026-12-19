@@ -500,6 +500,10 @@ def handle_job_new(arguments: argparse.Namespace, context: CLIContext) -> int:
                 [(into, _)] = shares([{"tag": tag}])
                 job = new_job(into, target, tag=tag, move_inputs=move_inputs, **shared)
                 results = iter([] if job is None else [job])
+                if move_inputs:
+                    code = _report_jobs(results, arguments, context, batch=None)
+                    _hint_moved_from(into, job, context)
+                    return code
             return _report_jobs(results, arguments, context, batch=len(items) if items else None)
         except DuplicateTagError as exc:
             # The library names its keyword; the operator needs the flag.
@@ -509,6 +513,26 @@ def handle_job_new(arguments: argparse.Namespace, context: CLIContext) -> int:
                 f"{existing.job_key} ({existing.state}); "
                 "pass --duplicate-tag allow to create another or --duplicate-tag skip to skip it"
             ) from exc
+
+
+def _hint_moved_from(workspace: Workspace, job: ScaffoldedJob | None, context: CLIContext) -> None:
+    """Hint ``httk project upgrade`` once when the seal of a job an input was moved out of can take current keys.
+
+    The hint is computed from the verifications the move itself made of each signed origin seal (under the
+    workspace's trust anchors and policy), never from verifying the seals again, so it describes exactly the seals
+    that authorized the move.
+    """
+
+    from ._seal import HintDocument, enclosing_project, print_upgrade_hint
+
+    if job is None or not job.origin_seals:
+        return
+    project = enclosing_project(workspace.root)
+    documents: list[HintDocument] = [
+        (project, verification.verdict, verification.signers, verification.signer_algorithms)
+        for verification in job.origin_seals
+    ]
+    print_upgrade_hint(documents, context)
 
 
 def _report_jobs(
@@ -1925,9 +1949,10 @@ def ensure_identity_key(identity: OperatorIdentity) -> None:
             )
         short = identity.short
         raise ValueError(
-            f"identity {short!r} has no key file at {identity.seed_path}; "
-            f"remove it with `httk identity remove {short}` then re-add it with "
-            f"`httk identity add {short} ...`, or restore the key file at {identity.seed_path}"
+            f"identity {short!r} has no signing key at {identity.seed_path}: the selected key is verify-only or "
+            f"missing; import its seed with `httk identity add-key {short} FILE`, make a key with a seed the "
+            f"default with `httk identity use-key {short}#sha256:FINGERPRINT` (`httk identity show {short}` "
+            f"lists the ring), or create one with `httk identity rekey {short}`"
         )
 
 
@@ -3043,32 +3068,58 @@ def handle_job_verify(arguments: argparse.Namespace, context: CLIContext) -> int
     verified under the workspace's anchors and policy, as ``workspace verify`` applies them. Prints one verdict line
     per job, its signers with their algorithms, and ``ok``, ``UNTRUSTED``, ``UNVERIFIABLE`` or ``FAILED``; exits 0
     when every seal is valid and trusted, 3 when one is valid but signed by an unknown key, 4 when one is
-    unverifiable (a signature's algorithm cannot be checked here), 1 otherwise (an unsealed job is invalid).
+    unverifiable (a signature's algorithm cannot be checked here), 1 otherwise (an unsealed job is invalid). When a
+    verified seal can take current signatures, ``httk project upgrade`` is hinted once on stderr.
     """
 
     from ..seals import project_signature_policy, verify_job_seal, verify_tree
-    from ._seal import _default_trusted_keys, render_seal_entries
+    from ._seal import (
+        HintDocument,
+        _default_trusted_keys,
+        enclosing_project,
+        entry_documents,
+        print_upgrade_hint,
+        render_seal_entries,
+    )
 
     explicit = list(arguments.trusted_key)
     workspace: Workspace | None = None
     authority: tuple[list[str], tuple[str, ...] | None] | None = None
     entries: list[dict[str, object]] = []
+    hints: list[HintDocument] = []
     for selector in arguments.jobs:
         directory = (context.cwd / Path(selector).expanduser()).resolve()
         if (directory / "job.json").is_file():
             trusted = _default_trusted_keys(directory, explicit)
-            entries += verify_tree(directory, trusted_keys=trusted, content=arguments.content).entries
+            found = verify_tree(directory, trusted_keys=trusted, content=arguments.content).entries
+            hints += entry_documents(enclosing_project(directory), found)
+            entries += found
             continue
         if workspace is None:
             workspace = Workspace(_local_root(arguments, context, action="verify job seals"))
             authority = _default_trusted_keys(workspace.root, explicit), project_signature_policy(workspace.root)
         assert authority is not None
         for ref in resolve_job_selectors(workspace, context.cwd, [selector]):
+            # One snapshot of the workspace: its anchors, its policy and its project's revoked keys.
             verification = verify_job_seal(
-                ref.path, trusted_keys=authority[0], content=arguments.content, accepted_algorithms=authority[1]
+                ref.path,
+                trusted_keys=authority[0],
+                content=arguments.content,
+                accepted_algorithms=authority[1],
+                anchor_root=workspace.root,
             )
             entries.append(verification.as_entry("job", ref.job_key))
-    return render_seal_entries(entries, as_json=arguments.json)
+            hints.append(
+                (
+                    enclosing_project(workspace.root),
+                    verification.verdict,
+                    verification.signers,
+                    verification.signer_algorithms,
+                )
+            )
+    code = render_seal_entries(entries, as_json=arguments.json)
+    print_upgrade_hint(hints, context)
+    return code
 
 
 def handle_job_precheck(arguments: argparse.Namespace, context: CLIContext) -> int:
@@ -3117,7 +3168,10 @@ def _add_operator_option(parser: argparse.ArgumentParser) -> None:
     """Add ``--operator``, the identity that signs a command's requests."""
 
     parser.add_argument(
-        "--operator", metavar="IDENTITY", help='configured identity short name or a literal "Name <email>"'
+        "--operator",
+        metavar="IDENTITY",
+        help='configured identity short name, one key of its ring (SHORT#ALGORITHM or SHORT#sha256:FINGERPRINT), '
+        'or a literal "Name <email>"',
     )
 
 

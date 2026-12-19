@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from httk.core.cli import CLIContext
-from httk.core.identity import add_identity, identity_key_paths, identity_public_key, initialize_identity
+from httk.core.identity import add_identity, identity_public_key, initialize_identity, resolve_operator_identity
 from test_moving import assert_in, claim_root, find, io_workers, single, tree  # noqa: F401 (io_workers: fixture)
 
 from httk.workflow import Workspace, _fs, _kernel
@@ -78,7 +78,7 @@ def test_eject_records_configured_owner_key(tmp_path: Path, capsys: pytest.Captu
 def test_eject_records_explicit_non_default_identity_key(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     initialize_identity("Default Operator", "default@example.test")
     add_identity("secondary", "Second Operator", "second@example.test")
-    expected_key = identity_public_key(identity_key_paths("secondary")[0])
+    expected_key = identity_public_key(resolve_operator_identity("secondary").seed_path)
     source, source_name = registered(tmp_path, "operator")
     mapping, _, _ = single(source)
     assert (

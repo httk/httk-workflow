@@ -130,6 +130,10 @@ WORKSPACE/
                          written by init/activate
     snapshots/<digest>.json  immutable runtime policy snapshots
     broker/ledger/       the ledger; broker/ is writable for the broker
+    broker/successions/<hex>.<digest>/record  one key succession each, named
+                         by the SHA-256 fingerprint of the rotated key and
+                         a digest of the listing epochs it was recorded
+                         under (see [Key rotation](#key-rotation))
 ```
 
 - The daemon runs in one Bubblewrap sandbox. The workspace is read-only at
@@ -314,6 +318,7 @@ or restores a default. `init` discovers what is not given:
 | `slurm_conf` | optional fixed Slurm configuration file | `SLURM_CONF` when it names a file, else `/etc/slurm/slurm.conf` when present |
 | `max_submissions` | quota of manager starts kept in the ledger history (see [Quotas](#quotas)) | 128 |
 | `force` | `true` approves CPU, memory and time above the sanity limits | `false` |
+| `key_rotation` | `true` lets a client rotate its authorized key to a successor; `false` refuses new rotation requests and still honours the recorded successions (see [Key rotation](#key-rotation)) | `true` |
 | `cluster` (`init` only) | the fixed Slurm cluster name | `SLURM_CLUSTER_NAME`, the `ClusterName` of the Slurm configuration, or a bounded `scontrol show config` call |
 | `scontrol` (`init` only) | used only to discover the cluster name | on `PATH` |
 
@@ -504,8 +509,8 @@ httk daemon reload /proj/campaign/workspace
 ```
 
 `set` applies its `KEY=VALUE` values, then `--add`, then `--remove`; `unset`
-clears `sacct` or `slurm_conf`, or resets `max_submissions` or `force` to its
-default. Both approve the result exactly as a start would and save it only
+clears `sacct` or `slurm_conf`, or resets `max_submissions`, `force` or
+`key_rotation` to its default. Both approve the result exactly as a start would and save it only
 when it is accepted; it publishes nothing and works while a daemon runs. Every
 `reload`, `check` and `run` compiles the saved configuration with the current
 launcher bundles. When the result differs from the active runtime snapshot, it
@@ -554,8 +559,13 @@ setting of a `mount-daemon` remote whose mount path changed.
 After updating *httk-workflow* on the remote host, restart the daemon. An
 enrollment from the earlier layout is not migrated; reconcile outstanding
 work first, then re-enroll as described in
-[Upgrading an enrollment](#upgrading-an-enrollment). A snapshot from an earlier policy
-format is refused at start; there is no migration. Update the client before or
+[Upgrading an enrollment](#upgrading-an-enrollment). A snapshot from a policy
+format before version 6 is refused at start; there is no migration. A version 6
+snapshot keeps working byte for byte with key rotation off until the next
+activation writes version 7 (see [Key rotation](#key-rotation)): `init`, and
+`check`, `run` and `reload` when they activate, write version 7; `set` and
+`unset` only save the configuration, and `succession add|clear` and a
+relocation keep the active snapshot's version. Update the client before or
 together with the remote host: the current client reads `exchange.json`,
 `daemon.json` and version 4 of `managers.json`. A bundle carrying `owner_key`
 is refused by an older *httk-workflow* because its manifest members differ;
@@ -630,28 +640,27 @@ httk job adopt --move /mnt/cluster/exchange/outbox/CLIENT_JOB_KEY
 ```
 
 The daemon executes a `job_request` only for an indexed exchange root adopted
-from the inbox whose recorded `owner_key` matches the command-signing key,
-which must also remain in `authorized_keys`. Ownership is per key and never
-moves: after `httk identity rekey`, jobs and managers stay owned by the old key,
-which the rekey keeps as identity `<short>-<old algorithm>` (for example
-`alice-ed25519`). Control them with that identity, keeping its key in
-`authorized_keys`, or let them drain first. Job commands select it with
-`--operator alice-ed25519`. Manager starts (`httk run -w REMOTE:WS
---configuration NAME`) and the signed manager commands (`httk manager status
-REMOTE` with `--handle` or `--request-id`, and `httk manager cancel`) sign with
-the default identity and have no identity selector, an accepted limitation: make
-the old identity the default while you use them, `httk identity default
-alice-ed25519`, and switch back afterwards. A refusal, and a retry whose cached
-request the old key signed, name this remedy.
+from the inbox whose recorded `owner_key` is the command-signing key, or a key
+the daemon rotated to it (see [Key rotation](#key-rotation)); the signing key
+must be accepted. Ownership and attribution stay with the recorded keys: the
+job keeps its `owner_key`, and each command is attributed to the exact key
+that signed it. After `httk identity rekey`, the old key stays in the
+identity's key ring: every signed client command takes `--operator
+SHORT#sha256:FINGERPRINT` to sign with it (`httk identity show` lists the ring),
+including manager starts (`httk run -w REMOTE:WS --configuration NAME`) and
+the signed manager commands (`httk manager status REMOTE` with `--handle` or
+`--request-id`, and `httk manager cancel`). A refusal, and a retry whose cached
+request the old key signed, name this remedy; or rotate the daemon's
+authorization to the new key.
 Local jobs, keyless submissions,
 children, transferred or adopted jobs, and roots with an index entry recreated
 by `workspace repair` are refused with `not_owner`. A mounted-daemon job command
-with `--operator` must use the identity that ejected the job. `detach` never
+with `--operator` must use the key that ejected the job, or its successor. `detach` never
 applies through the daemon because only roots are controllable and roots have
 no parent; children move and stop with their root, daemon ejects include the
 whole tree, and children are absent from `status.json`. A
 `job_request_status` observation answers `unknown_command` unless signed by the
-same key as the original command. Selectors are internal job UUIDs or unique
+same key as the original command, or by a key the daemon rotated it to. Selectors are internal job UUIDs or unique
 UUID prefixes from `status.json`; paths, globs and tags are refused. `--force`
 is refused. Eject destinations are relative to the mounted exchange outbox,
 resolved by the server, and ejects include the whole tree. `--destination` may
@@ -817,10 +826,212 @@ jobs. A plain unconfined workspace copy (for example, your own `rsync` or
 `tar`) includes this private directory; a new `init` creates a new key, while
 exchange transfers and `job eject` move job bundles only and never include it.
 
+### Key rotation
+
+A client whose identity was rekeyed (`httk identity rekey`) can move the
+daemon's authorization from its old key to its new one without the operator,
+when the daemon's `key_rotation` is `true`.
+
+`daemon.json` advertises `key_rotation` and `accepted_keys`, the fingerprints
+of the keys a request may be signed with now: the keys of `authorized_keys`
+that were not rotated, and the tips of the chains rooted in them. At every
+poll each daemon instance reads the installed `daemon.json` back (without
+following a symlink, bounded) and installs its own again when the bytes
+differ; after a rotation, and when a rotation's retry is replayed, it installs
+it unconditionally. The advertisement therefore converges after a crash
+between recording a rotation and publishing it, after a failed publication,
+after another instance or the operator changed a succession, and after an
+instance still serving older records installed a stale one. An instance whose
+policy is no longer active installs nothing: it retires. A document that
+cannot be built is logged (`daemon_document_unpublishable`) once until its
+reason changes. Before a signed command sends anything, the client looks at
+`accepted_keys`:
+
+- The selected key is accepted: it signs.
+- The default key of the identity is not accepted, but exactly one other key of
+  its ring is: the client first rotates that key to the default key, then
+  sends the command, which the default key signs.
+- Otherwise the client fails at once, naming the fingerprint to authorize:
+  "ask the daemon's operator to authorize it". A key selected explicitly with
+  `--operator SHORT#SELECTOR` is never rotated to; neither a timeout nor a
+  `not_owner` refusal triggers a rotation, and there is no loop over the ring.
+
+A `rotated` response, and a `key_rotated` refusal of a rotated key, carry two
+signed structured fields: `successor`, the fingerprint of the key the request's
+key was rotated to, and `chain_tip`, the fingerprint of the accepted key at the
+end of its chain (absent when the chain has none). The client decides that a
+rotation happened as intended from `successor` alone, never from the free-text
+detail: a `key_rotated` refusal whose `successor` is the key the client meant to
+rotate to counts as the rotation having happened, also when that key was
+rotated further since; the daemon had recorded that rotation before, for a
+request whose response or advertisement was lost. The automatic rotation of a
+signed command then also requires `chain_tip` to be that key: when its chain
+goes on (a stale advertisement, and another client rotated it further), the
+command fails at once, naming the tip to sign with, and nothing is signed by
+the retired key.
+
+`httk manager rotate-key -w REMOTE:WS [--operator SELECTOR]` rotates
+explicitly: from the key `--operator SHORT#SELECTOR` names, or the one other
+accepted key of the identity's ring, to the identity's default key. It refuses
+before sending anything when the daemon already accepts the default key.
+`--request-id` retries a rotation exactly: a rotation this host cached under
+that ID is sent again as it was signed, before any key is selected or checked
+against `accepted_keys`, so a retry after a lost response is answered with the
+recorded `rotated` although the daemon no longer accepts the old key. A failure
+to prepare the request locally (to sign or cache it) reports that nothing was
+sent; only a failure after the request was published advises a retry with
+`--request-id`.
+
+The `rotate_key` request is signed by the old key and carries a statement the
+new key signed with its identity signature: the kind
+`httk-daemon-key-rotation`, the old and new keys, and the workspace,
+enrollment and request IDs, so it rotates only this key, at this daemon, by
+this request. It passes the time window, ledger and replay protection of every
+request; a retried identical rotation replays its recorded `rotated`, because
+the ledger lookup comes before the refusal of a rotated key. A replay is served
+only from what was completed or decided: an admitted request that an instance
+crashed before deciding is authorized again first, so a key rotated since
+then executes nothing new (`key_rotated`). The daemon rotates only when
+`key_rotation` is enabled, the old key is accepted, neither key has a live
+succession already, every chain through the new succession stays sound (see
+below), and the daemon's interpreter verifies the new key's statement; a new
+key that is listed itself, or owns jobs, is acceptable.
+
+A succession is a record in the daemon state,
+`.httk-workspace/daemon/broker/successions/<hex>.<digest>/record`, named by the
+SHA-256 fingerprint of the old key and a digest of its listing epochs, and
+holding both keys, the epochs and the signed statement. Its epochs are those
+of every listed key whose chain reaches the old key when it is recorded, the
+old key's own listing included. It is published once, by renaming a staged
+directory onto a name that must not exist, without locks or hard links: of two
+rotations of one key racing on any number of daemon instances, one is recorded
+and the other refused. The records are then read again, and the whole chain
+through the new succession is checked from every listed key that reaches it:
+a rotation that a concurrent one made unsound (a cycle, a conflict, or a chain
+beyond the bound without an accepted tip) is withdrawn and refused. A sound one
+is then healed with all the others: every live succession that lacks the epoch
+of a listed key whose chain now reaches it is recorded again, as a twin record
+with the same keys and statement under the larger set of epochs (twins name one
+successor, so they never conflict). Of two rotations recorded at once from one
+snapshot, A → B and B → C with both A and B listed, the one published last
+reads both, so B → C carries A's listing too. A rotation that an instance
+still serving an earlier policy records while an activation publishes a new
+one is withdrawn by that instance, which sees the change after recording, and
+refused as `rotation_unavailable` ("retry"): the retry is decided under the new
+policy (finding the rotation recorded already when the activation carried it
+over first). The records outlive the ledger history; only the operator, and
+the pruning of an activation, remove them.
+
+- **Listings.** The runtime policy gives every key of `authorized_keys` a
+  listing epoch: an activation keeps a key's epoch while the key stays listed,
+  and draws a fresh one when a key is listed, also again after its removal. A
+  succession is live, and honoured, while any of its epochs is listed. Editing
+  `authorized_keys` therefore never un-retires a key or loses a tip: removing,
+  reordering or adding a key keeps every succession whose other listings
+  continue, and a rotated key listed directly stays retired until the operator
+  clears its succession. Before an activation publishes a changed policy, it
+  heals every honoured succession so that it also carries the epoch of each key
+  the new policy lists that is its old key or whose chain reaches it, and it
+  does so again right after publishing, for a rotation recorded in between by
+  an instance still serving the earlier policy; listing a
+  retired key and later removing its chain's root therefore keeps the key
+  retired and the tip accepted. A succession that no listed key reaches any
+  more ends with that activation, and the activation logs it as a WARNING.
+  Removing a key and listing it again (a new epoch)
+  leaves its old chain inert, whether or not that activation got as far as
+  pruning it, and also a rotation an instance still serving the earlier policy
+  recorded afterwards.
+- **Authorization.** A key is accepted when it is listed and was not rotated,
+  or is the tip of a chain rooted in a listed key, at most 8 successions long.
+  A request signed by a rotated key is refused with `key_rotated`, "this key
+  was rotated to sha256:…", and the structured `successor` and `chain_tip`. A
+  key in a cycle of successions is accepted nowhere until the operator clears
+  one of them. Two live successions of one key naming different successors
+  (recorded at once under different listings) are a conflict, treated like a
+  cycle: neither is honoured and the chain through the key authorizes nothing
+  until the operator clears them; the daemon logs `daemon_succession_conflict`
+  once, `daemon check` reports it, and `httk daemon show` marks both records.
+- **Ownership.** One rule decides at every place that checks ownership (the
+  control of a manager, the resolution of a job command and its recheck before
+  execution, the observation of job commands, and the client's acceptance of a
+  cached request it retries): a key owns what it signed, and what every key
+  before it on its chain signed. Attribution stays exact: commands record the
+  key that signed them, and adopted jobs keep their `owner_key`.
+- **Pools.** A manager runs with the `--pool` of its starting key and of every
+  key before it, so jobs queued under the old key keep running after a
+  rotation.
+- **Policy.** Runtime policy version 7 carries `key_rotation` and the listing
+  epochs (`key_epochs`). `key_rotation = false` refuses new `rotate_key`
+  requests (`key_rotation_disabled`) and keeps honouring the recorded
+  successions, also for ownership and the advertised keys. A version 6
+  snapshot, written by an earlier version, keeps working byte for byte: it
+  honours no succession (it predates them), `daemon.json` advertises
+  `key_rotation: false`, and `succession add` is refused, until the operator
+  activates the configuration with this version (`httk daemon reload`); the
+  saved configuration then reads `key_rotation` as `true` unless set.
+- **Algorithms.** Activation, `daemon check` and the daemon's start check that
+  the daemon's interpreter verifies the keys of `authorized_keys` and the tips
+  of their chains, naming the remedy otherwise; an activation checks the tips
+  the new policy will accept once the successions are carried over to it,
+  before it publishes anything.
+- **Operator tools.** `httk daemon show` lists the successions, marking inert
+  and conflicting ones. `httk daemon succession add OLD NEW WORKSPACE` declares
+  one, under the same preconditions, also while `key_rotation` is `false`, and
+  `httk daemon succession clear OLD WORKSPACE` removes the records of OLD,
+  every set of epochs and twins included; both take effect at once and
+  publish `daemon.json` again, built from the policy active when it is written
+  (never one read before a concurrent activation). A declaration recorded while
+  an activation published a policy that does not honour it is withdrawn and
+  refused, to be declared again. A clearing is never undone by healing that
+  read the records before it: it publishes a `clearing.<hex>.<nonce>` marker
+  first, removes the records, lists them again to remove a twin published
+  meanwhile, and publishes `cleared.<hex>.<nonce>` once done; a healer reads
+  the markers before the records, records no twin of a key being cleared, and
+  withdraws a twin it recorded while a clearing of its key started. Pruning is
+  no clearing: it never makes a healer withdraw. The markers are removed after
+  a week, and a healer delayed longer than half of that withdraws its twins
+  and fails. A clearing interrupted before its `cleared` marker stays pending:
+  `httk daemon show` lists it (`pending_clearings`), `daemon check` warns
+  (`daemon_succession_clearing_pending`), and running `succession clear` again
+  completes it, also by the key's `sha256:` fingerprint when no record names
+  the key any more ("completed the interrupted clear of sha256:…"). While a
+  clearing of a key is under way or pending, no succession of it is recorded,
+  since no healing would carry it: a `rotate_key` of the key is refused as
+  `rotation_unavailable` and `succession add` is refused, both naming the
+  remedy "a clearing of this key is under way; rerun httk daemon succession
+  clear sha256:… WORKSPACE"; a rotation or declaration recorded while a
+  clearing of its old key started is withdrawn and refused. A manager that a
+  successor of OLD started keeps claiming OLD's jobs until it ends, because
+  its pools were fixed at submission: `succession clear` names each one still
+  queued or running as a warning, to cancel when the clearing should take
+  effect at once; managers started afterwards no longer claim them. Every
+  activation, also one that changes nothing (and so every daemon start),
+  removes the inert records: housekeeping, since they authorize nothing
+  either way. It reads the records first and the policy active at that moment
+  after them, so an activation delayed behind a later one never removes a
+  record the later policy honours.
+
+The daemon's own response key keeps its algorithm: rotating it is not part of
+this; re-enroll for a new one.
+
+```{admonition} Threat note
+The old key authorizes its own rotation. Rotate before forging its signatures
+becomes practical, for example before Ed25519 is broken: a forger of the old
+key who rotates first can rotate it to their own key. The operator recovers
+with `httk daemon succession clear OLD WORKSPACE`, which makes the forger's key
+unknown again unless it is listed itself (then also remove it from
+`authorized_keys`), and with `httk manager cancel` for the managers the clear
+names; the legitimate client then rotates again. Turning `key_rotation` off
+is no recovery: it refuses new rotations and keeps honouring the recorded
+ones.
+```
+
 ### Upgrading an enrollment
 
 Clients and daemons must upgrade together: protocol 5 and ledger 4 are
-required; daemons write `daemon.json` 4 and clients read versions 3 and 4. Workspace format 3, internal request format 3
+required; daemons write `daemon.json` 4 and clients read versions 3 and 4. A
+version 3 `daemon.json` advertises neither key rotation nor the accepted keys:
+a client then signs with the selected key and never rotates. Workspace format 3, internal request format 3
 and configuration schemas are unchanged. Old enrollments are refused;
 there is no automatic migration, history reset or old-protocol adapter.
 
@@ -857,6 +1068,7 @@ operation fields are rejected. The operations are `health`, and:
 | `cancel_manager` | `handle`: the returned manager handle |
 | `job_request` | `selector`, `action`, `reason`, `configuration_digest`; `priority`, `step` or outbox-relative `destination` only for the corresponding action |
 | `job_request_status` | `command_id`: the original daemon command ID |
+| `rotate_key` | `rotation`: the rotation statement the new key signed (see [Key rotation](#key-rotation)) |
 
 Job target resolution is frozen in the protected ledger with the exact internal
 request document and digest. An exchange-origin target also pins its observed
@@ -918,6 +1130,11 @@ allowance. The filesystem rules of the mailbox are specified in
   termination is confirmed; a job that Slurm reports as already completing,
   completed or purged also counts as cancelled. Cancellation filters on controller-side job name
   and user to avoid acting on a reused numeric scheduler ID.
+- `rotated` means the daemon recorded the rotation of the request's key to the
+  new key, or had recorded exactly this rotation before; its `successor` names
+  the new key and its `chain_tip` the key to sign with. A `key_rotated` refusal
+  whose `successor` is the requested new key means the same to the client; the
+  automatic rotation of a signed command also needs `chain_tip` to be that key.
 - `uncertain`, `refused` and `busy` responses may carry a signed `detail`
   string with the scheduler's own error, for example
   `sbatch exited 1: sbatch: error: Batch job submission failed: Invalid account …`.

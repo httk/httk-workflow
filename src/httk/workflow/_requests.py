@@ -10,6 +10,7 @@ verify is malformed.
 
 import json
 import logging
+import re
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -45,6 +46,7 @@ __all__ = [
     "Drop",
     "Effect",
     "Eject",
+    "Layer",
     "Request",
     "Seal",
     "Unlock",
@@ -80,6 +82,7 @@ ACTIONS = (
     "seal",
     "unseal",
     "unlock",
+    "layer",
 )
 
 _REQUIRED = frozenset(
@@ -96,10 +99,17 @@ _OPTIONS = {
     "keep_budget": ("continue", "restart", "override_step"),
     "tree": ("eject",),
     "no_copy": ("unlock",),
+    "document": ("layer",),
+    "expected_sha256": ("layer",),
+    "layer": ("layer",),
 }
 #: Optional flags: present only as ``true``.
 _FLAGS = frozenset({"force", "keep_budget", "tree", "no_copy"})
 _SIGNATURE = frozenset({"operator_key", "signature"})
+#: The job documents a ``layer`` request may name, relative to the payload's ``.httk-job``: its seal or one release
+#: record.
+_LAYER_DOCUMENT = re.compile(r"seal\.json|releases/[0-9a-f]{64}\.json")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 #: The actions that revive a failed or paused job (and may carry ``force`` and ``keep_budget``).
 _REVIVALS = ("continue", "restart", "override_step")
 #: The exact bytes of each request this process verified when it posted it, by request id: a request file holding
@@ -195,8 +205,28 @@ class Unlock:
     copy: bool = True
 
 
+@dataclass(frozen=True)
+class Layer:
+    """Append the signature layer the request carries to one of the job's signed documents, then release.
+
+    The owner appends it only while the document still holds the exact bytes the layer was signed over
+    (``expected_sha256``), and only when the job's seal is still the one ``state.json`` binds.
+
+    :param release: Where the job goes afterwards (back to ``succeeded``), with the request id.
+    :param document: The document, relative to the payload's ``.httk-job``: ``seal.json`` or
+        ``releases/<name>.json``.
+    :param layer: The canonical signature layer line, without its newline.
+    :param expected_sha256: The SHA-256 of the exact file bytes the layer countersigns.
+    """
+
+    release: Release
+    document: str
+    layer: str
+    expected_sha256: str
+
+
 #: What :func:`apply` decides; :class:`~httk.workflow._state.Release` carries the applied request id.
-type Effect = Release | Discard | Eject | Defer | Drop | Seal | Unseal | Unlock
+type Effect = Release | Discard | Eject | Defer | Drop | Seal | Unseal | Unlock | Layer
 
 
 def unsealed(doc: StateDoc | None) -> bool:
@@ -249,6 +279,13 @@ def validate_envelope(document: Mapping[str, object]) -> None:
     ):
         # A request names its workflow by installed id only, never by a short name or a job's embedded id.
         raise FormatError(f"request workflow must be an installed workflow id, not {document['workflow']!r}")
+    if action == "layer":
+        document_name = require_string(document["document"], "request document")
+        if not _LAYER_DOCUMENT.fullmatch(document_name):
+            raise FormatError(f"request document must be seal.json or releases/<name>.json, not {document_name!r}")
+        if not _HEX64.fullmatch(require_string(document["expected_sha256"], "request expected_sha256")):
+            raise FormatError("request expected_sha256 must be a lowercase hex SHA-256")
+        require_string(document["layer"], "request layer")
     for flag in sorted(_FLAGS & members):
         if document[flag] is not True:
             raise FormatError(f"request {flag} must be true")
@@ -357,7 +394,8 @@ def post(
     :param reason: The operator's explanation.
     :param seed_path: Sign with this identity seed; ``None`` posts unsigned.
     :param **extra: ``priority``, ``step``, ``budget``, ``workflow``, ``force``, ``keep_budget``, ``destination``,
-        ``tree``, ``no_copy`` (``None`` or ``False`` are left out), or a deterministic ``request_id`` and ``created_at``.
+        ``tree``, ``no_copy``, ``document``, ``expected_sha256``, ``layer`` (``None`` or ``False`` are left out), or a
+        deterministic ``request_id`` and ``created_at``.
     :return: The posted request file.
     :raises httk.workflow.errors.FormatError: If the document would be invalid.
     """
@@ -514,6 +552,10 @@ def _refusal(job: JobDefinition, doc: StateDoc, from_state: str, action: str, no
         return "the job is already sealed"
     if action == "unseal" and unsealed(doc):
         return "the job is already unsealed"
+    if action == "layer" and from_state != "succeeded":
+        return f"only the documents of succeeded jobs are layered, not {from_state}"
+    if action == "layer" and (unsealed(doc) or doc.seal is None or not isinstance(doc.seal.get("sha256"), str)):
+        return "the job is not sealed"
     return None
 
 
@@ -550,7 +592,10 @@ def apply(
     previous and the new id.
     ``seal`` (a repair verb for a succeeded job without a seal) and ``unseal``
     (the operator's release of a succeeded job, after which ``delete`` applies)
-    need the payload, so their effects are executed by the owner.
+    need the payload, so their effects are executed by the owner; so does
+    ``layer`` (``httk project upgrade``), which countersigns the seal or a
+    release record of a sealed succeeded job with a signature layer, adding no
+    claim.
     ``unlock`` sets the one-way ``state.json`` ``unlocked`` marker (debug mode)
     and leaves the job where it is; without ``no_copy`` the owner first copies the
     job's runner into its payload. An unlocked job may also be revived, have
@@ -678,4 +723,6 @@ def apply(
         return new, Unseal(release)
     if action == "unlock":
         return new, Unlock(release, document.get("no_copy") is not True)
+    if action == "layer":
+        return new, Layer(release, str(document["document"]), str(document["layer"]), str(document["expected_sha256"]))
     return new, release

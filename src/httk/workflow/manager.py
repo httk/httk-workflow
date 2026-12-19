@@ -1491,6 +1491,8 @@ class TaskManager:
                     job_key=owned.job_key,
                     keys=self._seal_keys(),
                     durable=self.workspace.durable,
+                    root=self.workspace.root,
+                    best_effort=True,
                 )
             except (ValueError, FormatError, _fs.UnsafePath) as exc:
                 intent.update(
@@ -1571,12 +1573,15 @@ class TaskManager:
     def _seal_keys(self) -> tuple[seals.SealKey, ...]:
         """Return the signing keys of ``seal.keys``; none resolving means an unsigned seal.
 
-        Key problems never fail a succeeded job: a key that is unavailable, unreadable or of an algorithm this
-        installation cannot sign with is left out with a WARNING (see :func:`~httk.workflow.seals.seal_payload`).
+        Key problems never fail a succeeded job: a key that cannot sign (an explicit ref that is unavailable or
+        cannot sign, a key that is unreadable, of an algorithm this installation cannot sign with, designated
+        twice, or a project key that is no longer the pin) is left out with a WARNING, here and again immediately
+        before it signs (see :func:`~httk.workflow.seals.seal_payload`); only this best-effort sealing leaves such a
+        key out rather than failing.
         """
 
         try:
-            return seals.default_workspace_keys(self.workspace).keys
+            return seals.default_workspace_keys(self.workspace, best_effort=True).keys
         except SealError:
             return ()
         except (ValueError, OSError) as exc:

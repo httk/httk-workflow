@@ -68,7 +68,8 @@ from httk.core.report import context_logger
 from httk.core.requirements import check_requirements, parse_requirements
 
 if TYPE_CHECKING:
-    from httk.core.project.sealing import Seal, SealKey
+    from httk.core.project.layers import LayeredVerification
+    from httk.core.project.sealing import LayeredSeal, Seal, SealKey, SealVerification
 
     from .collecting import JobRecord
     from .compat import LanguageRequest
@@ -788,6 +789,9 @@ class ScaffoldedJob:
     :param workflow_name: Name the installed workflow's short name.
     :param initial_step: Name the step the job starts at.
     :param warnings: Preserve the preparation warnings raised for this workflow.
+    :param origin_seals: The signature-level verification of each signed origin job's seal an input was moved
+        out of (``move_inputs``), under the workspace's trust anchors and policy, as the move checked it; a
+        command line reports its upgrade hint from them without verifying again.
     """
 
     job_id: str
@@ -800,6 +804,7 @@ class ScaffoldedJob:
     workflow_name: str
     initial_step: str
     warnings: tuple[str, ...] = ()
+    origin_seals: tuple[SealVerification, ...] = ()
 
     def as_mapping(self) -> dict[str, object]:
         """Return the machine-readable report of this job.
@@ -1871,7 +1876,7 @@ def new_jobs(
             )
             return _Staged(job, scratch, moves, created=not moving)
 
-        def scaffolded(staged: _Staged, ref: _kernel.JobRef) -> ScaffoldedJob:
+        def scaffolded(staged: _Staged, ref: _kernel.JobRef, moved: Sequence[_InputMove]) -> ScaffoldedJob:
             job = staged.job
             return ScaffoldedJob(
                 job_id=job.id,
@@ -1884,6 +1889,7 @@ def new_jobs(
                 workflow_name=job.workflow_name,
                 initial_step=job.initial_step,
                 warnings=prepared.warnings,
+                origin_seals=tuple(move.verification for move in moved if move.verification is not None),
             )
 
         def collector() -> _fs.Commit | None:
@@ -1974,7 +1980,7 @@ def new_jobs(
                     assert staged.ref is not None
                     publication.yielded += 1
                     submitted += 1
-                    yield scaffolded(staged, staged.ref)
+                    yield scaffolded(staged, staged.ref, staged.moves)
             except BaseException as exc:
                 note = publication.note(submitted)
                 if note is not None:
@@ -2043,7 +2049,7 @@ def new_jobs(
                     _drop_markers(workspace, moved)
                     _fs.remove_empty_dir(_fs.loc(staged.scratch))
                 submitted += 1
-                yield scaffolded(staged, ref)
+                yield scaffolded(staged, ref, moved)
 
         iterator = iter(items)
         while True:
@@ -3375,6 +3381,8 @@ class _InputMove:
     :param release: The release record created for the origin's seal, or ``None`` for an unsealed origin.
     :param seal: The origin's seal the record amends, or ``None`` for an unsealed origin.
     :param marker: The scratch marker naming the move, which keeps the scratch from being discarded.
+    :param verification: The signature-level verification of a signed origin seal, under the workspace's anchors
+        and policy, that authorized the move; ``None`` for an unsigned or unsealed origin.
     """
 
     origin: Path
@@ -3385,6 +3393,24 @@ class _InputMove:
     release: Release | None
     seal: Seal | None = None
     marker: Path | None = None
+    verification: SealVerification | None = None
+
+
+def _signature_verdict(checked: LayeredVerification) -> SealVerification:
+    """Report a seal's signature-level check as :func:`httk.core.project.sealing.verify_layered_seal` reports one."""
+
+    from httk.core.project.sealing import SealVerification
+
+    return SealVerification(
+        checked.valid,
+        checked.verdict,
+        checked.reason,
+        checked.signers,
+        (),
+        (),
+        signer_algorithms=checked.signer_algorithms,
+        layered=checked if checked.layers else None,
+    )
 
 
 _MOVE_REFUSAL = "{path} is not a regular file inside a succeeded job of this workspace"
@@ -3394,13 +3420,22 @@ _MOVED_PREFIX = "moved-"
 
 
 def _release_keys(workspace: Workspace) -> tuple[SealKey, ...]:
-    """Return the workspace's seal keys, or none for unsigned release records, exactly as seals resolve them."""
+    """Return the workspace's seal keys, or none for unsigned release records, exactly as seals resolve them.
+
+    A key of ``seal.keys`` that cannot sign refuses the move
+    (:class:`~httk.core.project.sealing.SealSignerError`), rather than signing the release without it; only no
+    key at all means unsigned records. The keys are checked again immediately before each record is signed.
+    """
+
+    from httk.core.project.sealing import SealSignerError
 
     from .errors import SealError
     from .seals import default_workspace_keys
 
     try:
         return default_workspace_keys(workspace).keys
+    except SealSignerError:
+        raise
     except SealError:
         return ()
 
@@ -3423,20 +3458,24 @@ def _move_source(workspace: Workspace, path: str | os.PathLike[str]) -> tuple[_k
 
 
 def _require_release_signer(
-    source: str | os.PathLike[str], seal: Seal, keys: tuple[SealKey, ...], anchors: _Anchors
+    source: str | os.PathLike[str], seal: LayeredSeal, keys: tuple[SealKey, ...], anchors: _Anchors
 ) -> None:
     """Refuse unless one of *keys* can sign a release record of *seal* that verification authorizes.
 
-    The authorizing keys are those :func:`~httk.workflow.seals.valid_job_releases` accepts under *anchors*, the
-    owning workspace's default trust anchors and its project's accepted-algorithm policy, as ``workspace verify``,
-    ``job verify`` and collect apply them; a key counts only when it can sign here. Keys are compared as full key
-    texts of any algorithm.
+    The authorizing keys are :func:`~httk.core.project.sealing.release_authorities` of the seal (with its
+    signature layers) under *anchors*, one snapshot of the owning workspace's default trust anchors, its
+    project's accepted-algorithm policy and its project's revoked keys, as ``workspace verify``, ``job verify``
+    and collect apply them; a key counts only when it can sign here. Keys are compared as full key texts of any
+    algorithm. A seal whose base is unsigned (layers or not) has no release authority: any record, signed or not,
+    is accepted against it, so nothing is required.
     """
 
     from .projects import key_fingerprint
-    from .seals import _seal_release_keys, signature_algorithm_available, signing_key
+    from .seals import _authorities, signature_algorithm_available, signing_key
 
-    authorities = _seal_release_keys(seal, *anchors) or frozenset()
+    authorities = _authorities(seal, anchors)
+    if authorities is None:
+        return
     ours = {
         public.text
         for public in (signing_key(key).public_key for _role, key in keys)
@@ -3454,9 +3493,9 @@ def _require_release_signer(
     raise ValueError(
         f"{source}: a release record against the seal of its job must be signed by "
         f"{', '.join(sorted(map(shown, authorities))) or 'a verifying signer of the seal'}, and the workspace's "
-        "seal.keys resolves none of those keys to sign here; configure seal.keys with a (trusted) key that signed "
-        "the seal (after a rekey: the old identity, `identity:<short>-<algorithm>`, or the retired project seed "
-        "file, `httk_project/keys/project.retired-<n>.seed`)"
+        "seal.keys resolves none of those keys to sign here; after a rekey, run `httk project upgrade`, which adds "
+        "the current keys to the seal as a signature layer, or configure seal.keys with a (trusted) key that "
+        "signed the seal (an older key of an identity's ring: `identity:<short>#sha256:<fingerprint>`)"
     )
 
 
@@ -3483,7 +3522,7 @@ def _move_input(
     """
 
     from .introspection._reading import read_state
-    from .seals import _job_seal_bytes, _parse_job_seal, _seal_integrity, job_seal_path
+    from .seals import _integrity_reasons, _job_seal_bytes, _parse_job_seal, _seal_check, job_seal_path
 
     ref, member = _move_source(workspace, source)
     origin = ref.path
@@ -3513,6 +3552,7 @@ def _move_input(
         data = _job_seal_bytes(origin)
         release: Release | None = None
         seal: Seal | None = None
+        verification: SealVerification | None = None
         if data is None:
             _LOGGER.warning("%s: its job is not sealed, so the moved file is hashed", source)
             digested = _fs.digest_regular(_fs.anchored(directory, member.name), -1)
@@ -3520,16 +3560,34 @@ def _move_input(
                 raise ValueError(_MOVE_REFUSAL.format(path=source))
             size, sha256, _ = digested
         else:
-            # The authority is state.json: a seal document the job planted itself vouches for nothing.
+            try:
+                layered = _parse_job_seal(data, job_seal_path(origin))
+            except ValueError as exc:
+                raise ValueError(
+                    f"{source}: the seal of its job does not vouch for it ({exc}); verify the job"
+                ) from exc
+            # The authority is state.json, which binds the seal's base bytes (signature layers never change them):
+            # a seal document the job planted itself vouches for nothing.
             doc, damage = read_state(ref)
             authority = None if doc is None or doc.seal is None else doc.seal.get("sha256")
-            if authority != hashlib.sha256(data).hexdigest():
+            if authority != hashlib.sha256(layered.document.base).hexdigest():
                 raise ValueError(
                     f"{source}: the seal of its job is not the one its manager wrote ({damage or 'no match'})"
                 )
-            seal = _parse_job_seal(data, job_seal_path(origin))
-            # The authority is state.json, so a seal whose signatures cannot be checked here still vouches.
-            problem = _seal_integrity(seal)[0]
+            seal = layered.seal
+            # A signed seal is verified once, under the workspace's anchors and policy (resolved only then): that
+            # verification decides its integrity here, authorizes the release, and is what the command's upgrade
+            # hint reports. The authority is state.json, so a seal whose signatures cannot be checked still vouches.
+            # Signed means its base is: a layer never signs a seal nobody signed, nor gives an unsigned one a
+            # release authority; the layers of an unsigned base are still checked for integrity below.
+            signed = bool(seal.signatures or seal.signers)
+            if signed:
+                snapshot = anchors()
+                checked = _seal_check(layered, trusted_keys=snapshot.trusted, accepted_algorithms=snapshot.accepted)
+                problem = _integrity_reasons(checked)[0]
+                verification = _signature_verdict(checked)
+            else:
+                problem = _integrity_reasons(_seal_check(layered))[0]
             recorded = next(
                 (item for item in seal.records if item.get("path") == member.as_posix() and item.get("type") == "file"),
                 None,
@@ -3537,8 +3595,8 @@ def _move_input(
             if problem is not None or recorded is None or recorded.get("size") != status.st_size:
                 why = problem or ("it does not record the file" if recorded is None else "the file changed since")
                 raise ValueError(f"{source}: the seal of its job does not vouch for it ({why}); verify the job")
-            if seal.signatures:
-                _require_release_signer(source, seal, keys, anchors())
+            if signed:
+                _require_release_signer(source, layered, keys, anchors())
             size, sha256 = int(cast(int, recorded["size"])), str(recorded["sha256"])
         # The marker goes first: the scratch is then never discarded, and a mover finding this file's record sees
         # the move in flight (see _claim_release).
@@ -3575,6 +3633,7 @@ def _move_input(
             release,
             seal,
             marker,
+            verification,
         )
         try:
             _fs.move_owned(_fs.anchored(directory, member.name), _fs.loc(moved_to), durable=workspace.durable)

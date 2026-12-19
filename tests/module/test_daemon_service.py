@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
@@ -19,7 +20,7 @@ from typing import Any, cast
 
 import pytest
 from httk.core.crypto import ED25519, MLDSA87_ED448_SHAKE256, generate_private_key, signature_algorithm_available
-from httk.core.identity import add_identity, identity_public_key, rekey_identity, set_default_identity
+from httk.core.identity import add_identity, identity_public_key, rekey_identity, resolve_operator_identity
 
 from httk.workflow import _daemon_auth, _daemon_keys, _daemon_state, _kernel
 from httk.workflow import _daemon_service as service_module
@@ -71,6 +72,7 @@ class RecordingGateway(SlurmGateway):
         self.submissions: list[tuple[ApprovedLauncher, str]] = []
         self.time_limits: list[str | None] = []
         self.operator_keys: list[str] = []
+        self.predecessors: list[tuple[str, ...]] = []
         self.statuses: list[tuple[str, str, str]] = []
         self.cancellations: list[tuple[str, str, str]] = []
         self.submit_error = False
@@ -82,9 +84,16 @@ class RecordingGateway(SlurmGateway):
         pass
 
     def submit(
-        self, launcher: ApprovedLauncher, handle: str, *, operator_key: str, time_limit: str | None = None
+        self,
+        launcher: ApprovedLauncher,
+        handle: str,
+        *,
+        operator_key: str,
+        time_limit: str | None = None,
+        predecessors: Sequence[str] = (),
     ) -> Submission:
         self.submissions.append((launcher, handle))
+        self.predecessors.append(tuple(predecessors))
         self.time_limits.append(time_limit)
         self.operator_keys.append(operator_key)
         if self.stop is not None:
@@ -317,12 +326,12 @@ def test_only_the_starting_key_controls_its_manager(tmp_path: Path) -> None:
         stack.close()
 
 
-def test_after_an_identity_rekey_the_old_identity_controls_its_manager_as_the_default(tmp_path: Path) -> None:
+def test_after_an_identity_rekey_the_old_key_controls_its_manager_when_selected(tmp_path: Path) -> None:
     add_identity("alice", "Alice Operator", "alice@example.test", make_default=True, algorithm=ED25519)
     old_key = identity_public_key()
 
-    def signed(number: int, operation: str, handle: str | None = None) -> Request:
-        # Manager commands sign with the default identity (seed_path=None), as `httk manager` does.
+    def signed(number: int, operation: str, handle: str | None = None, seed_path: Path | None = None) -> Request:
+        # Manager commands sign with the default identity's default key unless --operator selects another.
         intent = Request(
             f"{number:032x}",
             WORKSPACE_ID,
@@ -332,10 +341,10 @@ def test_after_an_identity_rekey_the_old_identity_controls_its_manager_as_the_de
             enrollment_id=ENROLLMENT_ID,
             configuration_digest=_policy(tmp_path).configuration_digest("cpu") if handle is None else None,
         )
-        return sign_request(intent, seed_path=None)
+        return sign_request(intent, seed_path=seed_path)
 
     start = signed(1, "start_manager")
-    old = str(rekey_identity("alice", algorithm=ED25519)["old_short"])
+    old = resolve_operator_identity(f"alice#{rekey_identity('alice', algorithm=ED25519)['previous_fingerprint']}")
     new_key = identity_public_key()
     assert old_key is not None and new_key is not None and new_key != old_key
     policy = replace(_policy(tmp_path), authorized_keys=(old_key, new_key))
@@ -356,11 +365,10 @@ def test_after_an_identity_rekey_the_old_identity_controls_its_manager_as_the_de
         for request in foreign:
             refused = _read(broker, request)
             assert (refused.outcome, refused.reason) == ("refused", "not_owner")
-            assert refused.detail is not None and "httk identity default SHORT-ALGORITHM" in refused.detail
+            assert refused.detail is not None and "--operator SHORT#sha256:FINGERPRINT" in refused.detail
         assert gateway.statuses == [] and gateway.cancellations == []
 
-        set_default_identity(old)
-        owned = [signed(4, "manager_status", handle), signed(5, "cancel_manager", handle)]
+        owned = [signed(4, "manager_status", handle, old.seed_path), signed(5, "cancel_manager", handle, old.seed_path)]
         for request in owned:
             _publish(broker, request)
         broker.process_once(threading.Event())
@@ -1753,11 +1761,18 @@ def test_recovery_answers_a_crashed_submission_and_a_late_winner_keeps_the_sched
         original_submit = gateway.submit
 
         def slow_submit(
-            launcher: ApprovedLauncher, handle: str, *, operator_key: str, time_limit: str | None = None
+            launcher: ApprovedLauncher,
+            handle: str,
+            *,
+            operator_key: str,
+            time_limit: str | None = None,
+            predecessors: Sequence[str] = (),
         ) -> Submission:
             clock[0] += 3600
             second.process_once(threading.Event())
-            return original_submit(launcher, handle, operator_key=operator_key, time_limit=time_limit)
+            return original_submit(
+                launcher, handle, operator_key=operator_key, time_limit=time_limit, predecessors=predecessors
+            )
 
         monkeypatch.setattr(gateway, "submit", slow_submit)
         _publish(first, slow)
@@ -1892,10 +1907,17 @@ def test_an_activation_change_retires_an_instance_at_its_next_admission_without_
     original_submit = gateway.submit
 
     def submit_during_activation(
-        launcher: ApprovedLauncher, handle: str, *, operator_key: str, time_limit: str | None = None
+        launcher: ApprovedLauncher,
+        handle: str,
+        *,
+        operator_key: str,
+        time_limit: str | None = None,
+        predecessors: Sequence[str] = (),
     ) -> Submission:
         changed.append(None)  # the operator activates a new configuration while sbatch runs
-        return original_submit(launcher, handle, operator_key=operator_key, time_limit=time_limit)
+        return original_submit(
+            launcher, handle, operator_key=operator_key, time_limit=time_limit, predecessors=predecessors
+        )
 
     gateway.submit = submit_during_activation  # type: ignore[method-assign]
     broker.activation = activation
@@ -2102,10 +2124,17 @@ def test_the_decision_is_durable_before_sbatch_and_the_response_before_publicati
     original_submit, original_replace = gateway.submit, broker.responses.replace
 
     def submit(
-        launcher: ApprovedLauncher, handle: str, *, operator_key: str, time_limit: str | None = None
+        launcher: ApprovedLauncher,
+        handle: str,
+        *,
+        operator_key: str,
+        time_limit: str | None = None,
+        predecessors: Sequence[str] = (),
     ) -> Submission:
         events.append("sbatch")
-        return original_submit(launcher, handle, operator_key=operator_key, time_limit=time_limit)
+        return original_submit(
+            launcher, handle, operator_key=operator_key, time_limit=time_limit, predecessors=predecessors
+        )
 
     def replace_response(name: str, data: bytes) -> None:
         events.append("publish")

@@ -96,7 +96,7 @@ def configure_identity(
     name: str = "Local User",
     email: str = "local@example.test",
 ) -> None:
-    """Configure one named identity and create its standard key pair."""
+    """Configure one named identity and create its default key: the composite where this host supports it."""
 
     write_identity_config(
         {
@@ -104,7 +104,7 @@ def configure_identity(
             "default_identity": short,
         }
     )
-    ensure_identity_key(short)
+    ensure_identity_key(short, algorithm="default")
 
 
 @pytest.fixture(autouse=True)

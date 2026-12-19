@@ -17,8 +17,8 @@ from httk.core.crypto import MLDSA87_ED448_SHAKE256, signature_algorithm_availab
 from httk.core.identity import (
     ensure_identity_key,
     identity_config_path,
-    identity_key_paths,
     identity_public_key,
+    resolve_operator_identity,
     write_identity_config,
 )
 from test_moving import WORKFLOW, place
@@ -82,7 +82,7 @@ def test_job_request_forwards_to_remote_workspace(pair: Pair, capsys: pytest.Cap
     (document,) = applied(pair, pair.pending)
     assert document["action"] == "pause"
     assert document["operator"] == "Local User <local@example.test>" and document["reason"] == "r"
-    assert document["operator_key"] == identity_public_key(identity_key_paths("local")[0])
+    assert document["operator_key"] == identity_public_key(resolve_operator_identity("local").seed_path)
 
 
 def test_job_request_remote_uses_selected_identity(pair: Pair, capsys: pytest.CaptureFixture[str]) -> None:
@@ -100,7 +100,7 @@ def test_job_request_remote_uses_selected_identity(pair: Pair, capsys: pytest.Ca
     capsys.readouterr()
     (document,) = applied(pair, pair.pending)
     assert document["operator"] == "Build Bot <bot@example.test>"
-    assert document["operator_key"] == identity_public_key(identity_key_paths("bot")[0])
+    assert document["operator_key"] == identity_public_key(resolve_operator_identity("bot").seed_path)
 
 
 def test_job_request_remote_accepts_tag_prefix_selector(pair: Pair, capsys: pytest.CaptureFixture[str]) -> None:
@@ -147,7 +147,9 @@ def test_job_request_forwards_multiple_ids(pair: Pair, capsys: pytest.CaptureFix
     output = capsys.readouterr().out
     assert f"{pair.pending}\t" in output and "\tapplied\t" in output
     assert f"{pair.succeeded}\t" in output and "\trefused\t" in output
-    assert applied(pair, pair.pending)[0]["operator_key"] == identity_public_key(identity_key_paths("local")[0])
+    assert applied(pair, pair.pending)[0]["operator_key"] == identity_public_key(
+        resolve_operator_identity("local").seed_path
+    )
     assert requests(pair) == []
 
 
@@ -438,7 +440,7 @@ def test_an_envelope_larger_than_a_request_once_signed_sends_nothing(
 
 def test_a_signed_request_is_bounded_as_posted() -> None:
     configure_identity()
-    seed_path = identity_key_paths("local")[0]
+    seed_path = resolve_operator_identity("local").seed_path
 
     def compose(signer: Path | None = None) -> dict[str, object]:
         job_id = "6b0a5d28-6c8e-4b1e-9a49-6a3f0f7f2d10"

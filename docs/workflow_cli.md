@@ -9,7 +9,7 @@ httk setup | identity      operator identities (core-owned)
 httk config                show | set | unset | import-v1
 
 Organize
-httk project               init | show | check | repair | manifest | verify | seal | unseal | template | export | import-v1 (core-owned)
+httk project               init | show | check | repair | manifest | verify | seal | unseal | rekey | upgrade | template | export | import-v1 (core-owned)
 httk workspace             init | register | list | default | show | set | unset | status | owners | attest-dead | check | repair | gc | seal | unseal | verify | ...
 httk remote                list | add | set | unset | check | show | remove | import-v1 | take-back
 httk launcher              list | add | set | unset | check | show | remove

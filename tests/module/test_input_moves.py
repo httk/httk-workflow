@@ -12,6 +12,7 @@ from typing import Any, cast
 import pytest
 from httk.core import FileRecord
 from httk.core.cli import CLIContext
+from httk.core.project.sealing import SealSignerError
 from test_workflow_packages import _package
 
 from conftest import SOURCE_ROOT, register_ws
@@ -49,6 +50,12 @@ file = "collect"
 destination = "trajectory.dat"
 entry_type = "files"
 role = "trajectory"
+required = false
+
+[workflow.inputs.extra]
+destination = "extra.dat"
+entry_type = "files"
+role = "extra"
 required = false
 
 [workflow.outputs.frames]
@@ -131,6 +138,32 @@ def test_a_sealed_file_moves_into_the_new_job_without_hashing(tmp_path: Path, mo
     assert list((ws.control / "tmp").iterdir()) == []
 
 
+def test_an_unsigned_seal_carrying_a_layer_still_releases_unsigned(tmp_path: Path) -> None:
+    """Signed means the base is: a layer on an unsigned seal gives it no release authority to satisfy."""
+
+    from httk.core.crypto import ED25519, PrivateKey
+    from httk.core.project.layers import LayeredDocument, parse_layered, sign_layer
+
+    ws = _workspace(tmp_path)
+    origin = _origin(ws)
+    seal = job_seal_path(origin)
+    assert not read_seal(seal).signatures
+    data = seal.read_bytes()
+    layer = sign_layer(parse_layered(data), [("file", PrivateKey(ED25519, bytes(range(32))))])
+    seal.write_bytes(LayeredDocument(data, (layer,)).data)
+
+    job = new_job(
+        ws,
+        _WORKFLOW,
+        parameters={"script": {"start": "succeed"}},
+        move_inputs={"trajectory": origin / "run" / "traj.dat"},
+    )
+
+    (release,) = read_job_releases(origin)
+    assert not release.signatures and release.to_job_key == job.job_key
+    assert verify_job_seal(origin).discrepancies == ()
+
+
 def test_a_file_never_moves_out_of_an_unlocked_job(tmp_path: Path) -> None:
     from httk.workflow import removal
 
@@ -184,9 +217,9 @@ def test_an_unsealed_origin_is_hashed_with_a_warning(tmp_path: Path, caplog: pyt
     assert not job_releases_path(origin).exists()
 
 
-def _refused(ws: Workspace, source: Path, match: str) -> None:
+def _refused(ws: Workspace, source: Path, match: str, error: type[Exception] = ValueError) -> None:
     jobs = len(list((ws.root / "jobs").rglob("job.json")))
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(error, match=match):
         new_job(ws, _WORKFLOW, parameters={"script": {"start": "succeed"}}, move_inputs={"trajectory": source})
     assert len(list((ws.root / "jobs").rglob("job.json"))) == jobs
 
@@ -627,7 +660,12 @@ def test_a_signed_origin_moves_only_with_a_signing_key(tmp_path: Path) -> None:
     assert release.signatures and release.to_job_key == job.job_key
     assert verify_job_seal(origin).discrepancies == ()
 
+    # A seed-file ref that cannot sign refuses the move, rather than releasing without the signer it names.
     seed.unlink()
+    _refused(ws, origin / "run" / "other.dat", "cannot sign", SealSignerError)
+    assert (origin / "run" / "other.dat").exists() and len(read_job_releases(origin)) == 1
+    # No key at all: an unsigned record cannot release a file of a signed seal.
+    ws.set_setting("seal.keys", "identity")
     _refused(ws, origin / "run" / "other.dat", "seal.keys")
     assert (origin / "run" / "other.dat").exists() and len(read_job_releases(origin)) == 1
 
@@ -757,3 +795,95 @@ def test_an_unreadable_record_does_not_block_the_move(tmp_path: Path) -> None:
 
     (release,) = read_job_releases(origin)
     assert release.to_job_key == job.job_key and verify_job_seal(origin).discrepancies == ()
+
+
+def test_moving_and_collecting_hint_the_upgrade_once(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A move out of, and a collection over, a seal the current keys did not sign hint ``httk project upgrade``."""
+
+    from httk.core.crypto import ED25519
+    from httk.core.identity import ensure_identity_key, rekey_identity, write_identity_config
+    from httk.core.project.upgrade import upgrade_hint
+
+    from httk.workflow.projects import initialize_project
+
+    initialize_project(tmp_path, name="moves")
+    write_identity_config(
+        {"identities": {"local": {"name": "Local User", "email": "local@example.test"}}, "default_identity": "local"}
+    )
+    ensure_identity_key("local", algorithm=ED25519)
+    ws = _workspace(tmp_path)
+    context = CLIContext("httk", tmp_path)
+    name = register_ws(context, ws.root, "moves")
+    first, second = _origin(ws), _origin(ws, tag="second")
+    assert [item["role"] for item in read_seal(job_seal_path(first)).signers] == ["project", "identity"]
+    argv = ["job", "new", "--workspace", name, _WORKFLOW, "--parameter", 'script={"start":"succeed"}']
+    hint = upgrade_hint("httk")
+    capsys.readouterr()
+
+    assert command([*argv, "--input-move-from-job", f"trajectory={first / 'run' / 'traj.dat'}"], context) == 0
+    assert hint not in capsys.readouterr().err  # the current keys signed the origin's seal
+
+    rekey_identity("local", algorithm=ED25519)
+    assert command([*argv, "--input-move-from-job", f"trajectory={second / 'run' / 'traj.dat'}"], context) == 0
+    captured = capsys.readouterr()
+    assert captured.err.count(hint) == 1 and hint not in captured.out
+    run(ws)
+    assert command(["collect", "--workspace", name, "--allow-job-collector"], context) == 0
+    captured = capsys.readouterr()
+    assert captured.err.count(hint) == 1 and hint not in captured.out
+    for line in captured.out.splitlines():
+        json.loads(line)
+
+
+def test_the_move_hint_comes_from_the_moves_own_verifications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Moves out of two origins whose seals an older key signed hint the upgrade once, without verifying again."""
+
+    from httk.core.crypto import ED25519
+    from httk.core.identity import ensure_identity_key, rekey_identity, write_identity_config
+    from httk.core.project.upgrade import upgrade_hint
+
+    from httk.workflow import seals
+    from httk.workflow.projects import initialize_project
+
+    initialize_project(tmp_path, name="moves")
+    write_identity_config(
+        {"identities": {"local": {"name": "Local User", "email": "local@example.test"}}, "default_identity": "local"}
+    )
+    ensure_identity_key("local", algorithm=ED25519)
+    ws = _workspace(tmp_path)
+    context = CLIContext("httk", tmp_path)
+    name = register_ws(context, ws.root, "moves")
+    first, second, third = _origin(ws), _origin(ws, tag="second"), _origin(ws, tag="third")
+    rekey_identity("local", algorithm=ED25519)
+    # The library reports each signed origin seal as the move verified it.
+    job = new_job(
+        ws,
+        _WORKFLOW,
+        parameters={"script": {"start": "succeed"}},
+        move_inputs={"trajectory": third / "run" / "traj.dat"},
+    )
+    assert [(seal.verdict, len(seal.signers)) for seal in job.origin_seals] == [("valid_trusted", 2)]
+    calls: list[object] = []
+    check, verify = seals._seal_check, seals.verify_job_seal
+
+    def counting(function: Any) -> Any:
+        def counted(*args: Any, **options: Any) -> Any:
+            calls.append(function)
+            return function(*args, **options)
+
+        return counted
+
+    monkeypatch.setattr(seals, "_seal_check", counting(check))
+    monkeypatch.setattr(seals, "verify_job_seal", counting(verify))
+    argv = ["job", "new", "--workspace", name, _WORKFLOW, "--parameter", 'script={"start":"succeed"}']
+    hint = upgrade_hint("httk")
+    capsys.readouterr()
+
+    moves = [f"trajectory={first / 'run' / 'traj.dat'}", f"extra={second / 'run' / 'traj.dat'}"]
+    assert command([*argv, *(f"--input-move-from-job={move}" for move in moves)], context) == 0
+
+    captured = capsys.readouterr()
+    assert captured.err.count(hint) == 1 and hint not in captured.out
+    assert calls == [check, check]  # one check per moved file, which the hint reuses

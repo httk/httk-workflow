@@ -55,6 +55,8 @@ def _document(public_key: str, **changes: object) -> dict[str, object]:
         "configurations": {"cpu": {"digest": CONFIGURATION_DIGEST, "settings": {}}},
         "request_max_age": 3600,
         "signature_algorithms": ["ed25519", "mldsa87-ed448-shake256"],
+        "key_rotation": True,
+        "accepted_keys": [],
     }
     document.update(changes)
     return document
@@ -297,9 +299,12 @@ def test_read_daemon_reads_published_and_legacy_signature_algorithms(tmp_path: P
     _write_endpoint(endpoint.exchange, _document(public_key, signature_algorithms=["ed25519", "future-alg"]))
     assert client_module.read_daemon(endpoint.exchange)["signature_algorithms"] == ("ed25519", "future-alg")
     legacy = _document(public_key, format_version=3)
-    del legacy["signature_algorithms"]
+    for name in ("signature_algorithms", "key_rotation", "accepted_keys"):
+        del legacy[name]
     _write_endpoint(endpoint.exchange, legacy)
-    assert client_module.read_daemon(endpoint.exchange)["signature_algorithms"] == ("ed25519",)
+    read = client_module.read_daemon(endpoint.exchange)
+    # Version 3 predates the algorithms and key rotation: Ed25519 only, and no rotation nor accepted keys advertised.
+    assert (read["signature_algorithms"], read["key_rotation"], read["accepted_keys"]) == (("ed25519",), False, None)
     _write_endpoint(endpoint.exchange, _document(public_key, format_version=5))
     with pytest.raises(ValueError, match=r"daemon.json is an httk-workspace-daemon version 5 document; .*upgrade httk"):
         client_module.read_daemon(endpoint.exchange)

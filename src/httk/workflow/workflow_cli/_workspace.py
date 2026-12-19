@@ -16,7 +16,6 @@ from typing import Any, cast
 
 from httk.core.cli import CLIContext
 from httk.core.identity import configured_operator_identity
-from httk.core.project.manifests import resolve_trusted_keys
 
 from .. import _death, _kernel, _moving
 from .._bundles import BundleError
@@ -76,7 +75,6 @@ from ..seals import (
     require_cli_modifiable,
     seal_workspace,
     unseal_workspace,
-    upgrade_workspace_seal,
     verify_tree,
     verify_workspace_seal,
 )
@@ -104,7 +102,14 @@ from ._common import (
     add_workspace_argument,
     confirm,
 )
-from ._seal import _default_trusted_keys, render_seal_entries
+from ._seal import (
+    HintDocument,
+    _default_trusted_keys,
+    enclosing_project,
+    entry_documents,
+    print_upgrade_hint,
+    render_seal_entries,
+)
 
 # ---------------------------------------------------------------------------
 # workspace
@@ -115,7 +120,8 @@ def _workspace_batch(arguments: argparse.Namespace, context: CLIContext, handler
     """Run a workspace leaf for each parsed target, retaining the leaf's logic.
 
     One target exits with the leaf's own status (``workspace verify`` exits 3 or 4 for an untrusted or
-    unverifiable seal); several exit one when any of them did not exit zero.
+    unverifiable seal); several exit one when any of them did not exit zero. A leaf that verifies collects its
+    documents for the one ``httk project upgrade`` hint, printed once after every target.
     """
 
     targets = arguments.workspace
@@ -125,9 +131,11 @@ def _workspace_batch(arguments: argparse.Namespace, context: CLIContext, handler
     results: list[object] = []
     failed = False
     code = 0
+    hints: list[HintDocument] = []
     for target in targets:
         item = copy(arguments)
         item.workspace = target
+        item.hint_documents = hints
         label = target or "default"
         try:
             if getattr(arguments, "json", False):
@@ -146,6 +154,7 @@ def _workspace_batch(arguments: argparse.Namespace, context: CLIContext, handler
             code = 1
     if getattr(arguments, "json", False):
         print(json.dumps(results, indent=2, sort_keys=True))
+    print_upgrade_hint(hints, context)
     if not multiple:
         return code
     return 1 if failed else 0
@@ -487,17 +496,13 @@ def handle_workspace_seal(arguments: argparse.Namespace, context: CLIContext) ->
 
     Jobs without a seal (unfinished, failed, cancelled, opted out) are recorded
     as unsealed and listed, for information only. An already sealed workspace is
-    an error. With ``--upgrade``, a trusted version 1 workspace seal is rebuilt
-    as version 2 instead (:func:`~httk.workflow.seals.upgrade_workspace_seal`).
+    an error. An older seal takes current signatures through ``httk project
+    upgrade``, never by being rebuilt.
     """
 
     if isinstance(arguments.workspace, list):
         return _workspace_batch(arguments, context, handle_workspace_seal)
     workspace = Workspace(_local_root(arguments, context, action="seal it"))
-    if arguments.upgrade:
-        return _upgrade_workspace_seal(arguments, context, workspace)
-    if arguments.trusted_key:
-        raise ValueError("--trusted-key applies only to --upgrade")
     refs = [ref.strip() for ref in arguments.keys.split(",") if ref.strip()] if arguments.keys else None
     resolved = default_workspace_keys(workspace, refs)
     path, unsealed = seal_workspace(workspace, keys=resolved)
@@ -510,49 +515,28 @@ def handle_workspace_seal(arguments: argparse.Namespace, context: CLIContext) ->
     return 0
 
 
-def _upgrade_workspace_seal(arguments: argparse.Namespace, context: CLIContext, workspace: Workspace) -> int:
-    """Upgrade a workspace's version 1 seal, refusing while its project is sealed (the project upgrade does both)."""
-
-    if arguments.keys:
-        raise ValueError("--keys does not apply to --upgrade, which keeps the old seal's signers")
-    project = discover_project(workspace.root)
-    if project is not None and is_project_sealed(project):
-        raise ValueError(
-            f"the project at {project} is sealed, and upgrading this workspace's seal alone would break the project "
-            f"seal: run `{context.program} project seal --upgrade`, which upgrades every workspace seal first, or "
-            "unseal the project first"
-        )
-    trusted = resolve_trusted_keys(project, trusted_keys=arguments.trusted_key)
-    if upgrade_workspace_seal(workspace, trusted_keys=trusted):
-        print(f"{workspace.root}\tupgraded the workspace seal to version 2")
-    else:
-        print(f"{workspace.root}\tthe workspace seal is already version 2")
-    if project_signature_policy(workspace.root) is None and project is not None:
-        print(
-            "to stop trusting signatures by older algorithms once everything is upgraded: "
-            f"{context.program} project set-signature-policy ALGORITHM..."
-        )
-    return 0
-
-
 def handle_workspace_verify(arguments: argparse.Namespace, context: CLIContext) -> int:
     """Verify a workspace seal and report every job that drifted since the snapshot; drift exits one.
 
     With ``--deep`` every job seal the workspace seal records is verified too, and the verdicts and exit status are
     those of ``job verify``; ``--content`` implies it and also checks each file against its sealed uncompressed
-    digest.
+    digest. When a verified seal can take current signatures, ``httk project upgrade`` is hinted once on stderr.
     """
 
     if isinstance(arguments.workspace, list):
         return _workspace_batch(arguments, context, handle_workspace_verify)
     workspace = Workspace(_local_root(arguments, context, action="verify its seal"))
     trusted = _default_trusted_keys(workspace.root, list(arguments.trusted_key))
+    hints: list[HintDocument] = getattr(arguments, "hint_documents", [])
+    project = enclosing_project(workspace.root)
     if arguments.deep or arguments.content:
         report = verify_tree(workspace.root, trusted_keys=trusted, content=arguments.content)
+        hints.extend(entry_documents(project, report.entries))
         return render_seal_entries(report.entries, as_json=arguments.json)
     verification = verify_workspace_seal(
         workspace, trusted_keys=trusted, accepted_algorithms=project_signature_policy(workspace.root)
     )
+    hints.append((project, verification.verdict, verification.signers, verification.signer_algorithms))
     if arguments.json:
         print(json.dumps(verification.as_entry("workspace", workspace.workspace_id), indent=2, sort_keys=True))
     else:
@@ -1463,8 +1447,8 @@ def build_workspace_parser(
         summary="seal a snapshot of the job seals a workspace holds",
         description=(
             "Record the seal digest of every job in a workspace under one signed workspace seal; jobs without a "
-            "seal are recorded and listed as unsealed. With --upgrade, rebuild a trusted version 1 workspace seal "
-            "as version 2 over the unchanged job seals instead"
+            "seal are recorded and listed as unsealed. An older seal takes current signatures through "
+            "`httk project upgrade`"
         ),
         handler=handle_workspace_seal,
     )
@@ -1473,25 +1457,6 @@ def build_workspace_parser(
         "--keys",
         metavar="REFS",
         help="comma-separated seal-key refs to sign with (default: the workspace seal.keys setting)",
-    )
-    seal.add_argument(
-        "--upgrade",
-        action="store_true",
-        help=(
-            "rebuild a trusted version 1 workspace seal as version 2 from its own verified content and re-sign it "
-            "with the keys that continue its signers; job seals are never rewritten"
-        ),
-    )
-    seal.add_argument(
-        "--trusted-key",
-        action="append",
-        default=[],
-        metavar="KEY",
-        help=(
-            "with --upgrade: also trust this key when checking the old workspace seal (repeatable): an "
-            "ALGORITHM:BASE64 public key, a sha256: fingerprint, or the path of a *.pub file; the project's pinned "
-            "keys are always trusted"
-        ),
     )
 
     unseal = _leaf(

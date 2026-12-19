@@ -19,6 +19,16 @@ def _canonical_policy(policy: Policy) -> bytes:
     return json.dumps(policy_document(policy), sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
 
+def policy_digest(policy: Policy) -> str:
+    """Return the digest of a policy's canonical document: the active configuration digest clients sign.
+
+    :param policy: Validated policy.
+    :return: Lowercase SHA-256 hexadecimal digest.
+    """
+
+    return hashlib.sha256(_canonical_policy(policy)).hexdigest()
+
+
 def activation_document(snapshot: Path, policy: Policy) -> dict[str, object]:
     """Return the protected pointer document for one runtime snapshot.
 
@@ -34,7 +44,7 @@ def activation_document(snapshot: Path, policy: Policy) -> dict[str, object]:
         "format": _FORMAT,
         "format_version": _FORMAT_VERSION,
         "snapshot": str(snapshot),
-        "digest": hashlib.sha256(_canonical_policy(policy)).hexdigest(),
+        "digest": policy_digest(policy),
     }
 
 
@@ -112,4 +122,4 @@ def verify_active_snapshot(state: Path, snapshot: Path, policy: Policy) -> None:
         raise ValueError("daemon startup selected a stale or mismatched active policy snapshot")
 
 
-__all__ = ["activation_document", "read_active_snapshot", "verify_active_snapshot"]
+__all__ = ["activation_document", "policy_digest", "read_active_snapshot", "verify_active_snapshot"]

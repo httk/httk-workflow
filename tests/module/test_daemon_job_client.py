@@ -11,6 +11,7 @@ from typing import Any, cast
 
 import pytest
 from httk.core.cli import CLIContext
+from httk.core.crypto import PublicKey
 from httk.core.identity import OperatorIdentity, add_identity, identity_public_key
 
 from httk.workflow._daemon_auth import sign_response
@@ -28,6 +29,14 @@ ENROLLMENT_ID = "fedcba9876543210fedcba9876543210"
 ACTIVE_DIGEST = "a" * 64
 JOB_ID = "12345678-1234-1234-1234-123456789abc"
 INTERNAL_ID = "12345678-1234-1234-1234-123456789abd"
+
+
+def _default_fingerprint() -> str:
+    """The fingerprint of the default identity's default key: the key the daemon fixture accepts."""
+
+    key = identity_public_key()
+    assert key is not None
+    return PublicKey.from_text(key).fingerprint
 
 
 def _seed(path: Path, byte: int) -> Path:
@@ -64,6 +73,8 @@ def remote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Endpo
                 "configurations": {},
                 "request_max_age": 3600,
                 "signature_algorithms": ["ed25519", "mldsa87-ed448-shake256"],
+                "key_rotation": True,
+                "accepted_keys": [_default_fingerprint()],
             },
             sort_keys=True,
             separators=(",", ":"),

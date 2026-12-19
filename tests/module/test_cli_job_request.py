@@ -463,8 +463,8 @@ def test_configured_identity_without_key_fails_loudly(tmp_path: Path, capsys) ->
 
     assert command(_request_args(workspace_name, job_id), _context(tmp_path)) == 2
     error = capsys.readouterr().err
-    assert f"identity 'tester' has no key file at {key_path}" in error
-    assert "identity remove tester" in error and "identity add tester" in error
+    assert f"identity 'tester' has no signing key at {key_path}" in error
+    assert "httk identity add-key tester FILE" in error and "httk identity use-key tester#sha256:" in error
     assert not _requests(workspace)
 
 

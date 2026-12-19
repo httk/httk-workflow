@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 from httk.core.cli import CLIContext
-from httk.core.identity import identity_key_paths, read_identity_config
+from httk.core.identity import identity_ring, read_identity_config, resolve_operator_identity
 from httk.core.project.manifests import create_manifest
 
 from httk.workflow import TaskManager, Workspace
@@ -42,13 +42,22 @@ def test_config_import_v1_writes_identity_and_config(tmp_path: Path, monkeypatch
 
     # The identity part is written to identity.json by the core function.
     identity = read_identity_config()
-    assert identity["identities"] == {"legacy": {"name": "Legacy User", "email": "legacy@example.test"}}
+    items = identity["identities"]
+    assert isinstance(items, dict) and set(items) == {"legacy"}
+    assert {name: items["legacy"][name] for name in ("name", "email")} == {
+        "name": "Legacy User",
+        "email": "legacy@example.test",
+    }
+    # The ring's default-key pointer is its own file, keys/identity-<short>.default, never a member of identity.json.
+    assert "default_key" not in items["legacy"]
+    assert [key.fingerprint.startswith("sha256:") for key in identity_ring("legacy") if key.default] == [True]
     assert identity["default_identity"] == "legacy"
     assert Path(str(identity["legacy_public_key"])).read_bytes() == b"legacy-public-key"
     # The workflow config records only where the import came from.
     assert read_config()["imported_from"] == str(legacy.resolve())
     # The new named key is generated; legacy private material remains untouched.
-    assert identity_key_paths("legacy")[0].is_file()
+    seed_path = resolve_operator_identity("legacy").seed_path
+    assert seed_path is not None and seed_path.is_file()
     assert (legacy / "keys" / "key1.seed").read_bytes() == b"legacy-private-key"
 
 

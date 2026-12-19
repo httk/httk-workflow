@@ -1,9 +1,11 @@
-"""Seal and release record formats: version 2 writers, version 1 golden fixtures, upgrades and unverifiable seals.
+"""Seal and release record formats: version 2 writers, version 1 golden fixtures, layers and unverifiable seals.
 
 The legacy fixtures were made by the last pre-post-quantum commits (see
-``tests/data/legacy_seals/README.md``) and must verify unchanged. The pinned
-version 2 documents (``tests/data/pq_seals``) are Ed25519-signed, hence
-byte-deterministic, and catch a writer and reader that change together.
+``tests/data/legacy_seals/README.md``) and must verify unchanged; ``httk
+project upgrade`` brings them up to date with signature layers, never by
+rewriting them. The pinned version 2 and layered documents
+(``tests/data/pq_seals``) are Ed25519-signed, hence byte-deterministic, and
+catch a writer and reader that change together.
 """
 
 import base64
@@ -14,9 +16,10 @@ import logging
 import subprocess
 import sys
 import zipfile
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from httk.core import crypto
@@ -31,32 +34,42 @@ from httk.core.crypto import (
     signature_algorithm_available,
 )
 from httk.core.identity import (
+    add_identity_key,
     ensure_identity_key,
     identity_key_paths,
-    read_identity_config,
+    identity_ring,
+    local_public_keys,
     rekey_identity,
     write_identity_config,
 )
+from httk.core.project import layers as core_layers
 from httk.core.project import set_signature_policy
+from httk.core.project import upgrade as core_upgrade
 from httk.core.project.cli import command as project_command
+from httk.core.project.layers import append_layer, is_layered, parse_layered, read_base_bytes, sign_layer
 from httk.core.project.manifests import create_manifest
+from httk.core.project.members import register_project_member, unregister_project_member
 from httk.core.project.rekey import rekey_project
 from httk.core.project.sealing import (
     SealKey,
+    SealSelectorError,
+    SealSignerError,
     build_seal_body,
     parse_seal,
+    read_layered_seal,
     resolve_signing_keys,
     sign_seal_body,
     signing_key,
+    verify_layered_seal,
     write_seal,
 )
+from httk.core.project.upgrade import BLOCKED, CURRENT, NOT_APPLICABLE, upgrade_hint, upgrade_project
 
 from conftest import TESTS_DIR, configure_identity
-from httk.workflow import Workspace, _kernel, collecting, scaffold, seals, storing
+from httk.workflow import Workspace, _kernel, _requests, collecting, scaffold, seals, storing
 from httk.workflow._state import Release, StateDoc
-from httk.workflow.errors import SealError
+from httk.workflow.errors import FormatError
 from httk.workflow.manifests import is_legacy_manifest, verify_manifest
-from httk.workflow.project_member import WorkspaceMemberHandler
 from httk.workflow.projects import initialize_project, write_project_section
 from httk.workflow.registry import create_workspace
 from httk.workflow.seals import (
@@ -64,16 +77,18 @@ from httk.workflow.seals import (
     UNVERIFIABLE,
     VALID_TRUSTED,
     VALID_UNKNOWN_KEY,
+    SealKeys,
     job_releases_path,
     job_seal_path,
     read_job_release,
     read_job_releases,
     read_seal,
+    read_workspace_seal,
     record_job_release,
     seal_job,
     seal_payload,
     seal_workspace,
-    upgrade_workspace_seal,
+    unseal_workspace,
     valid_job_releases,
     verify_job_seal,
     verify_tree,
@@ -83,6 +98,9 @@ from httk.workflow.seals import (
 from httk.workflow.workflow_cli import command
 from httk.workflow.workflow_cli._seal import render_seal_entries
 from v3_helpers import cli_owner, find, install, run, state_of, submit, workspace
+
+if TYPE_CHECKING:
+    from httk.core.project.upgrade import UpgradeItem
 
 _LEGACY = TESTS_DIR / "data" / "legacy_seals" / "legacy_workflow_project.zip"
 _PINNED = TESTS_DIR / "data" / "pq_seals"
@@ -96,7 +114,18 @@ _FIXED_NOW = "2026-12-19T00:00:00Z"
 _FIXED_AT = "2026-12-19T00:00:00.000000Z"
 _TARGET = {"job_key": "next--00000000-0000-4000-8000-000000000000", "path": "files/runner"}
 _FIXED_KEYS: tuple[SealKey, ...] = (("project", _PROJECT_SEED), ("identity", _IDENTITY_SEED))
+#: The fixed keys as a project whose pin they are not accepts them: there, a project-role key must be its pin.
+_FOREIGN_KEYS: tuple[SealKey, ...] = (("file", _PROJECT_SEED), ("identity", _IDENTITY_SEED))
 _ROGUE_SEED = bytes(range(64, 96))
+#: The legacy job, its moved file's release record, and the signed documents ``httk project upgrade`` layers.
+_SEALED_ID = "518d7c42-c36e-481d-bb47-caf3a0677ebd"
+_MOVED_RELEASE = f"releases/{hashlib.sha256(b'files/moved.txt').hexdigest()}.json"
+_DOCUMENTS = {
+    "job-seal": f"{_SEALED_PAYLOAD}/.httk-job/seal.json",
+    "job-release": f"{_SEALED_PAYLOAD}/.httk-job/{_MOVED_RELEASE}",
+    "workspace-seal": "work/.httk-workspace/seal.json",
+    "project-seal": "httk_project/seal.json",
+}
 #: Tests that make composite keys need the composite backend; the backend-unavailable tests patch it away after that.
 requires_composite = pytest.mark.skipif(
     not signature_algorithm_available(MLDSA87_ED448_SHAKE256),
@@ -137,10 +166,13 @@ def _install_identity(short: str, seed: bytes) -> None:
     ensure_identity_key(short)
 
 
-def _durable(durable: bool = False) -> Workspace:
-    """A stand-in for the workspace :func:`record_job_release` reads only the durability setting of."""
+def _durable(durable: bool = False, root: Path = Path("/")) -> Workspace:
+    """A stand-in for the workspace :func:`record_job_release` reads only the durability setting and root of.
 
-    return cast(Workspace, SimpleNamespace(durable=durable))
+    The root is where the signing keys are checked again before they sign: by default outside any project.
+    """
+
+    return cast(Workspace, SimpleNamespace(durable=durable, root=root))
 
 
 def _payload(tmp_path: Path) -> Path:
@@ -169,7 +201,7 @@ def _seal(payload: Path, keys: tuple[SealKey, ...] = _FIXED_KEYS) -> None:
 def _release(payload: Path, keys: tuple[SealKey, ...] = _FIXED_KEYS, *, path: str = "files/runner") -> None:
     """Move *path* out of the payload and record its release."""
 
-    (record,) = [item for item in read_seal(job_seal_path(payload)).records if item["path"] == path]
+    (record,) = [item for item in read_layered_seal(job_seal_path(payload)).seal.records if item["path"] == path]
     (payload / path).unlink()
     record_job_release(
         _durable(),
@@ -386,124 +418,656 @@ def test_the_pinned_v2_documents_verify_as_written() -> None:
     assert release["body"]["amends"] == seal.body_shake256
 
 
-# -- the workspace seal upgrade ----------------------------------------------
+# -- httk project upgrade: signature layers over the legacy documents --------------
 
 
-def test_the_workspace_seal_upgrade_rebuilds_the_v1_seal(legacy: Path, fixed_clock: None) -> None:
+class _Crash(BaseException):
+    """A crash right after one document's layer was written (not an error any planner step catches)."""
+
+
+def _rotate_identity(algorithm: str = ED25519) -> str:
+    """Make the fixture identity local, then rotate it to a new default key; return that key."""
+
     _install_identity("fixture", _IDENTITY_SEED)
+    rekey_identity("fixture", algorithm=algorithm)
+    (default,) = [key.public_key for key in identity_ring("fixture") if key.default]
+    return default
+
+
+def _documents(legacy: Path) -> dict[str, Path]:
+    """Where the legacy signed documents are now: every request an owner applies renames the job's directory."""
+
+    sealed = legacy / _SEALED_PAYLOAD
+    (payload,) = sealed.parent.glob(f"golden--{_SEALED_ID}~*")
+    moved = payload.relative_to(legacy).as_posix()
+    return {kind: legacy / relative.replace(_SEALED_PAYLOAD, moved) for kind, relative in _DOCUMENTS.items()}
+
+
+def _originals() -> dict[str, bytes]:
+    """The legacy signed documents as the fixture holds them."""
+
+    with zipfile.ZipFile(_LEGACY) as archive:
+        return {kind: archive.read(relative) for kind, relative in _DOCUMENTS.items()}
+
+
+def _layer_keys(path: Path) -> list[list[str]]:
+    """The signer keys of each signature layer of a document, innermost first."""
+
+    return [[str(signer["key"]) for signer in layer.signers] for layer in parse_layered(path.read_bytes()).layers]
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+def _by_kind(items: "Sequence[UpgradeItem]") -> dict[str, "UpgradeItem"]:
+    found = {item.kind: item for item in items}
+    assert len(found) == len(items), items
+    return found
+
+
+def _statuses(items: "Sequence[UpgradeItem]") -> dict[str, str]:
+    return {kind: item.status for kind, item in _by_kind(items).items()}
+
+
+def test_project_upgrade_makes_every_document_current_with_its_old_signatures_intact(
+    legacy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    new_key = _rotate_identity()
+    context = CLIContext("httk", legacy)
+    before = _tree(legacy)
+    assert project_command(["upgrade", "--check"], context) == 5
+    assert _tree(legacy) == before
+    capsys.readouterr()
+
+    assert project_command(["upgrade"], context) == 0
+
+    assert capsys.readouterr().out.count("added a layer by identity sha256:") == 4
+    original = _originals()
+    for kind, path in _documents(legacy).items():
+        assert is_layered(path.read_bytes()) and read_base_bytes(path) == original[kind], kind
+        assert _layer_keys(path) == [[new_key]], kind
     ws = Workspace(legacy / "work")
-    old = workspace_seal_path(ws).read_bytes()
-    job_seal = job_seal_path(legacy / _SEALED_PAYLOAD).read_bytes()
+    payload = find(ws, _SEALED_ID).path
+    # Every binding digests the base: state.json and the workspace seal still bind the original job seal.
+    binding = hashlib.sha256(original["job-seal"]).hexdigest()
+    assert cast(dict[str, object], state_of(find(ws, _SEALED_ID)).seal)["sha256"] == binding
+    report = verify_tree(legacy, trusted_keys=[_PROJECT_KEY], deep=True)
+    assert report.ok and [entry["verdict"] for entry in report.entries] == [VALID_TRUSTED] * 3, report.entries
+    assert _missing(payload, trusted_keys=[_PROJECT_KEY]) == set()  # the layered release still covers its file
+    # The old signatures still vouch alone: an installation trusting only the old identity key trusts the seal.
+    assert verify_job_seal(payload, trusted_keys=[_IDENTITY_KEY]).verdict == VALID_TRUSTED
+    assert project_command(["verify"], context) == 0
 
-    assert upgrade_workspace_seal(ws, trusted_keys=[_PROJECT_KEY]) is True
 
-    data = workspace_seal_path(ws).read_bytes()
-    assert data == (_PINNED / "workspace_seal_v2_upgraded.json").read_bytes()
-    seal = parse_seal(data, location="upgraded")
-    previous = parse_seal(old, location="old")
-    assert seal.upgraded_from == {
-        "format_version": 1,
-        "digest_algorithm": "sha256",
-        "digest": hashlib.sha256(old).hexdigest(),
-        "created_at": previous.created_at,
-        "signers": [{"role": "project", "key": _PROJECT_KEY}, {"role": "identity", "key": _IDENTITY_KEY}],
-    }
-    assert seal.subject == previous.subject
-    assert [{**record, "seal_shake256": None} for record in seal.records] == [
-        {**record, "seal_shake256": None} for record in previous.records
-    ]
-    assert seal.records[0]["seal_shake256"] == hashlib.shake_256(job_seal).hexdigest(64)
-    assert job_seal_path(legacy / _SEALED_PAYLOAD).read_bytes() == job_seal  # a job seal is never rewritten
-    assert verify_workspace_seal(ws, trusted_keys=[_PROJECT_KEY]).verdict == VALID_TRUSTED
-    assert upgrade_workspace_seal(ws, trusted_keys=[_PROJECT_KEY]) is False
+@pytest.mark.parametrize("rotate", [False, True], ids=["ed25519-defaults", "rotated"])
+def test_project_upgrade_is_idempotent(legacy: Path, rotate: bool) -> None:
+    if rotate:
+        _rotate_identity()
+        assert upgrade_project(legacy).exit_code == 0
+    else:
+        _install_identity("fixture", _IDENTITY_SEED)  # the Ed25519 keys that signed everything are the defaults
+    before = _tree(legacy)
+
+    report = upgrade_project(legacy)
+
+    assert report.exit_code == 0 and _statuses(report.items) == dict.fromkeys(_DOCUMENTS, CURRENT)
+    assert _tree(legacy) == before
+
+
+@pytest.mark.parametrize("crash_at", [1, 2, 3, 4], ids=list(_DOCUMENTS))
+def test_project_upgrade_continues_after_a_crash_at_each_document(
+    legacy: Path, monkeypatch: pytest.MonkeyPatch, crash_at: int
+) -> None:
+    new_key = _rotate_identity()
+    written = [0]
+
+    def crashing(function: Callable[..., Any]) -> Callable[..., Any]:
+        def wrapped(*args: Any, **options: Any) -> Any:
+            result = function(*args, **options)
+            written[0] += 1
+            if written[0] == crash_at:
+                raise _Crash
+            return result
+
+        return wrapped
+
+    with monkeypatch.context() as patch:
+        patch.setattr(seals, "request_job_layer", crashing(seals.request_job_layer))
+        patch.setattr(core_upgrade, "append_layer", crashing(append_layer))
+        with pytest.raises(_Crash):
+            upgrade_project(legacy)
+    layered = [kind for kind, path in _documents(legacy).items() if is_layered(path.read_bytes())]
+    assert layered == list(_DOCUMENTS)[:crash_at]
+
+    report = upgrade_project(legacy)
+
+    assert report.exit_code == 0 and _statuses(report.items) == dict.fromkeys(_DOCUMENTS, CURRENT)
+    original = _originals()
+    for kind, path in _documents(legacy).items():
+        assert read_base_bytes(path) == original[kind] and _layer_keys(path) == [[new_key]], kind
+    assert verify_tree(legacy, trusted_keys=[_PROJECT_KEY], deep=True).ok
+
+
+def _unseal_project_and_workspace(legacy: Path) -> None:
+    assert project_command(["unseal", "--yes"], CLIContext("httk", legacy)) == 0
+    assert command(["workspace", "unseal", "--yes"], CLIContext("httk", legacy / "work")) == 0
+
+
+def test_a_job_seal_layer_racing_unseal_and_seal_loses_nothing(legacy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _unseal_project_and_workspace(legacy)
+    _rotate_identity()
+    ws = Workspace(legacy / "work")
+    requested = seals.request_job_layer
+
+    def racing(workspace: Workspace, ref: _kernel.JobRef, *, document: str, layer: bytes, expected: bytes) -> object:
+        if document == seals.LAYER_SEAL_DOCUMENT:
+            # Between the plan and the owner's append, the operator unseals the job and seals it anew.
+            assert seals.unseal_job(workspace, find(workspace, ref.job_id)) is None
+            assert seal_job(workspace, find(workspace, ref.job_id)) is None
+        return requested(workspace, ref, document=document, layer=layer, expected=expected)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(seals, "request_job_layer", racing)
+        report = upgrade_project(legacy)
+
+    items = _by_kind(report.items)
+    assert items["job-seal"].status == BLOCKED and "changed since the layer was signed" in items["job-seal"].reason
+    assert items["job-release"].status == BLOCKED  # the release no longer amends the job's seal
+    assert report.exit_code == 1
+    resealed = find(ws, _SEALED_ID)
+    data = job_seal_path(resealed.path).read_bytes()
+    assert not is_layered(data) and read_seal(job_seal_path(resealed.path)).format_version == 2
+    assert cast(dict[str, object], state_of(resealed).seal)["sha256"] == hashlib.sha256(data).hexdigest()
+    release = job_releases_path(resealed.path) / _MOVED_RELEASE.partition("/")[2]
+    assert not release.exists() or not is_layered(release.read_bytes())
+    assert verify_job_seal(resealed.path, trusted_keys=[_PROJECT_KEY]).verdict == VALID_TRUSTED
+
+    rerun = upgrade_project(legacy)
+
+    assert rerun.exit_code == 0 and _by_kind(rerun.items)["job-seal"].status == CURRENT
+    assert job_seal_path(find(ws, _SEALED_ID).path).read_bytes() == data
+
+
+@pytest.mark.parametrize("state", ["away", "failed"])
+def test_project_upgrade_skips_the_seals_of_away_and_unsucceeded_jobs(legacy: Path, state: str) -> None:
+    _rotate_identity()
+    payload = legacy / _SEALED_PAYLOAD
+    moved = legacy / _SEALED_PAYLOAD.replace("/succeeded/", f"/{state}/")
+    moved.parent.mkdir(parents=True)
+    payload.rename(moved)
+    documents = _tree(moved)
+
+    report = upgrade_project(legacy)
+
+    items = _by_kind(report.items)
+    assert items["job-seal"].status == NOT_APPLICABLE and "skipped" in items["job-seal"].reason
+    assert "job-release" not in items
+    assert _tree(moved) == documents
+    assert items["workspace-seal"].status == CURRENT and report.exit_code == 0
+
+
+def test_a_document_a_project_manifest_covers_as_a_plain_file_is_reported(legacy: Path) -> None:
+    _install_identity("fixture", _IDENTITY_SEED)
+    assert project_command(["unseal", "--yes"], CLIContext("httk", legacy)) == 0
+    # The manifest was written while the workspace was no member: it records the workspace's files as plain files.
+    unregister_project_member(legacy, "work")
+    create_manifest(legacy)
+    register_project_member(legacy, "work", "workspace")
+    rekey_identity("fixture", algorithm=ED25519)
+    documents = _documents(legacy)
+    before = {kind: path.read_bytes() for kind, path in documents.items() if kind != "project-seal"}
+
+    report = upgrade_project(legacy)
+
+    items = _by_kind(report.items)
+    for kind, data in before.items():
+        assert items[kind].status == BLOCKED, items[kind]
+        assert "covers it as a plain file" in items[kind].reason and "`httk project manifest`" in items[kind].reason
+        assert documents[kind].read_bytes() == data
+    assert items["manifest"].status == CURRENT and report.exit_code == 1
+
+
+def test_a_standalone_workspace_is_upgraded_alone(legacy: Path, tmp_path: Path) -> None:
+    new_key = _rotate_identity()
+    alone = tmp_path / "alone"
+    (legacy / "work").rename(alone)
+    original = _originals()
+
+    report = upgrade_project(alone / "jobs")
+
+    assert report.standalone and report.root == alone and report.exit_code == 0
+    assert _statuses(report.items) == {"job-seal": CURRENT, "job-release": CURRENT, "workspace-seal": CURRENT}
+    seal = seals.workspace_seal_path(Workspace(alone))
+    assert read_base_bytes(seal) == original["workspace-seal"] and _layer_keys(seal) == [[new_key]]
+    assert verify_workspace_seal(Workspace(alone), trusted_keys=[_PROJECT_KEY]).verdict == VALID_TRUSTED
+
+
+def test_a_project_upgrade_on_a_host_without_the_composite_backend(
+    legacy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _unavailable(monkeypatch)
+    new_key = _rotate_identity()
+
+    report = upgrade_project(legacy)
+
+    assert report.exit_code == 0 and _statuses(report.items) == dict.fromkeys(_DOCUMENTS, CURRENT)
+    assert all(_layer_keys(path) == [[new_key]] for path in _documents(legacy).values())
+    assert verify_tree(legacy, trusted_keys=[_PROJECT_KEY], deep=True).ok
 
 
 @requires_composite
-def test_the_upgrade_continues_only_the_signers_present_here(legacy: Path) -> None:
-    """The fixture identity is not local: only the project key re-signs, and a rekeyed identity signs anew."""
+def test_composite_layers_on_a_host_without_the_backend(legacy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _rotate_identity(MLDSA87_ED448_SHAKE256)
+    assert upgrade_project(legacy).exit_code == 0
+    payload = find(Workspace(legacy / "work"), _SEALED_ID).path
+    _unavailable(monkeypatch)
+    before = _tree(legacy)
+
+    # The Ed25519 base signatures still verify and keep the seal trusted; the composite layers cannot be checked here.
+    verification = verify_job_seal(payload, trusted_keys=[_PROJECT_KEY])
+    assert verification.verdict == VALID_TRUSTED and verification.discrepancies == ()
+    assert "cannot be checked here" in verification.reason
+    assert _missing(payload, trusted_keys=[_PROJECT_KEY]) == set()
+    record = cast(collecting.JobRecord, SimpleNamespace(payload=payload, job_key=_SEALED, workspace_root=legacy))
+    assert collecting._usable_seal(record, "test") is not None
+    # Every document already carries the current keys' signatures, checkable here or not: nothing to layer.
+    assert upgrade_project(legacy, check=True).exit_code == 0
+    assert _tree(legacy) == before
+
+
+@requires_composite
+def test_a_project_rekey_layers_the_workspace_documents(legacy: Path) -> None:
+    original = _originals()
+
+    assert project_command(["rekey"], CLIContext("httk", legacy)) == 0
+
+    for kind, path in _documents(legacy).items():
+        assert read_base_bytes(path) == original[kind], kind
+        [[key]] = _layer_keys(path)
+        assert key.startswith(f"{MLDSA87_ED448_SHAKE256}:"), kind
+    report = verify_tree(legacy, trusted_keys=seals._trust_anchors(legacy), deep=True)
+    assert [entry["verdict"] for entry in report.entries] == [VALID_TRUSTED] * 3, report.entries
+    assert project_command(["verify"], CLIContext("httk", legacy)) == 0
+    assert command(["workspace", "verify", "--deep"], CLIContext("httk", legacy / "work")) == 0
+
+
+def test_verify_hints_the_upgrade_once_on_stderr(legacy: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _rotate_identity()
+    work = CLIContext("httk", legacy / "work")
+    hint = upgrade_hint("httk")
+    capsys.readouterr()
+    for arguments in (
+        ["workspace", "verify"],
+        ["workspace", "verify", "--deep"],
+        ["workspace", "verify", "--json"],
+        ["job", "verify", _SEALED_ID],
+        ["job", "verify", "--json", _SEALED_ID],
+    ):
+        assert command(arguments, work) == 0, arguments
+        captured = capsys.readouterr()
+        assert captured.err.count(hint) == 1 and hint not in captured.out, arguments
+        if "--json" in arguments:
+            json.loads(captured.out)
+
+    assert upgrade_project(legacy).exit_code == 0
+
+    for arguments in (["workspace", "verify", "--deep"], ["job", "verify", _SEALED_ID]):
+        assert command(arguments, work) == 0
+        assert hint not in capsys.readouterr().err
+
+
+def test_the_layer_request(legacy: Path) -> None:
+    """The owner appends a layer only over the exact bytes it was signed over, to a sealed succeeded job."""
 
     ws = Workspace(legacy / "work")
-    assert upgrade_workspace_seal(ws, trusted_keys=[_PROJECT_KEY])
-    assert [item["role"] for item in read_seal(workspace_seal_path(ws)).signers] == ["project"]
+    ref = find(ws, _SEALED_ID)
+    data = job_seal_path(ref.path).read_bytes()
+    layer = sign_layer(parse_layered(data), [("identity", signing_key(_ROGUE_SEED))]).line
+    expected = hashlib.sha256(data).hexdigest()
+    for document, digest in (("../seal.json", expected), ("seal.json", "0" * 63), ("releases/x.json", expected)):
+        with pytest.raises(FormatError):
+            _requests.compose(
+                action="layer",
+                job_id=ref.job_id,
+                placement="jobs/sealed",
+                operator="op",
+                reason="r",
+                document=document,
+                layer=layer.decode().rstrip("\n"),
+                expected_sha256=digest,
+            )
 
-    other = legacy.parent / "rekeyed"
-    with zipfile.ZipFile(_LEGACY) as archive:
-        archive.extractall(other)
+    changed = seals.request_job_layer(ws, ref, document=seals.LAYER_SEAL_DOCUMENT, layer=layer, expected=data + b" ")
+    assert changed is not None and "changed since the layer was signed" in changed
+    forged = layer.replace(b'"signature":"', b'"signature":"AAAA', 1)
+    refused = seals.request_job_layer(
+        ws, find(ws, _SEALED_ID), document=seals.LAYER_SEAL_DOCUMENT, layer=forged, expected=data
+    )
+    assert refused is not None
+    unsealed = find(ws, "7ec87c86-396e-4061-84ba-34855ea9f1ad")
+    refused = seals.request_job_layer(ws, unsealed, document=seals.LAYER_SEAL_DOCUMENT, layer=layer, expected=data)
+    assert refused is not None and "not sealed" in refused
+    assert job_seal_path(find(ws, _SEALED_ID).path).read_bytes() == data
+
+    ref = find(ws, _SEALED_ID)
+    assert seals.request_job_layer(ws, ref, document=seals.LAYER_SEAL_DOCUMENT, layer=layer, expected=data) is None
+
+    path = job_seal_path(find(ws, _SEALED_ID).path)
+    assert is_layered(path.read_bytes()) and read_base_bytes(path) == data
+    assert verify_job_seal(find(ws, _SEALED_ID).path, trusted_keys=[_PROJECT_KEY]).verdict == VALID_TRUSTED
+
+
+def test_pinned_layered_legacy_job_seal_and_release(legacy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A layer by a fixed Ed25519 key, at a fixed time, over the legacy job seal and its release record."""
+
+    monkeypatch.setattr(core_layers, "_utc_now", lambda: _FIXED_NOW)
+    ws = Workspace(legacy / "work")
+    for document, name in (
+        (seals.LAYER_SEAL_DOCUMENT, "job_seal_v1_layered.json"),
+        (_MOVED_RELEASE, "release_v1_layered.json"),
+    ):
+        data = seals.job_document_bytes(find(ws, _SEALED_ID).path, document)
+        assert data is not None
+        layer = sign_layer(parse_layered(data), [("identity", signing_key(_ROGUE_SEED))])
+        assert (
+            seals.request_job_layer(ws, find(ws, _SEALED_ID), document=document, layer=layer.line, expected=data)
+            is None
+        )
+        assert seals.job_document_bytes(find(ws, _SEALED_ID).path, document) == (_PINNED / name).read_bytes(), name
+
+    payload = find(ws, _SEALED_ID).path
+    verification = verify_job_seal(payload, trusted_keys=[_PROJECT_KEY])
+    assert verification.verdict == VALID_TRUSTED and verification.discrepancies == ()
+
+
+def test_a_queued_release_layer_is_refused_once_the_record_covers_nothing(legacy: Path) -> None:
+    """The owner checks the record is still effective immediately before it publishes a layer queued for it."""
+
+    ws = Workspace(legacy / "work")
+    ref = find(ws, _SEALED_ID)
+    data = seals.job_document_bytes(ref.path, _MOVED_RELEASE)
+    assert data is not None
+    layer = sign_layer(parse_layered(data), [("identity", signing_key(_ROGUE_SEED))]).line
+    binding = str(cast(dict[str, object], state_of(ref).seal)["sha256"])
+
+    def owner_applies() -> str | None:
+        return seals.apply_job_layer(
+            ref.path,
+            root=ws.root,
+            binding=binding,
+            document=_MOVED_RELEASE,
+            layer=layer.decode("utf-8").removesuffix("\n"),
+            expected_sha256=hashlib.sha256(data).hexdigest(),
+            durable=False,
+        )
+
+    # While the request waited, the moved file came back: the record covers nothing now, and is not layered.
+    returned = ref.path / "files" / "moved.txt"
+    returned.write_text("back\n", encoding="utf-8")
+    problem = owner_applies()
+    assert problem is not None and "present in the job again" in problem
+    assert seals.job_document_bytes(ref.path, _MOVED_RELEASE) == data
+    # Once it is gone again, the record is effective, and the owner layers it.
+    returned.unlink()
+    assert owner_applies() is None
+    layered = seals.job_document_bytes(ref.path, _MOVED_RELEASE)
+    assert layered is not None and is_layered(layered) and parse_layered(layered).base == data
+
+
+def test_the_owner_never_layers_through_a_symlinked_directory(legacy: Path, tmp_path: Path) -> None:
+    ws = Workspace(legacy / "work")
+    ref = find(ws, _SEALED_ID)
+    data = job_seal_path(ref.path).read_bytes()
+    layer = sign_layer(parse_layered(data), [("identity", signing_key(_ROGUE_SEED))]).line
+    binding = str(cast(dict[str, object], state_of(ref).seal)["sha256"])
+    elsewhere = tmp_path / "elsewhere"
+    ref.path.parent.rename(elsewhere)
+    ref.path.parent.symlink_to(elsewhere)
+
+    problem = seals.apply_job_layer(
+        ref.path,
+        root=ws.root,
+        binding=binding,
+        document=seals.LAYER_SEAL_DOCUMENT,
+        layer=layer.decode("utf-8").removesuffix("\n"),
+        expected_sha256=hashlib.sha256(data).hexdigest(),
+        durable=False,
+    )
+
+    assert problem is not None and "without following a link" in problem
+    assert job_seal_path(ref.path).read_bytes() == data
+
+
+def test_seal_and_release_writers_refuse_what_their_readers_refuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fixed_clock: None
+) -> None:
+    """A job seal, a workspace seal and a release record are refused one byte over the limit, kept at it."""
+
+    payload = _payload(tmp_path)
+    _seal(payload)
+    size = len(job_seal_path(payload).read_bytes())
+    monkeypatch.setattr(seals, "_SEAL_LIMIT", size)
+    _seal(payload)
+    assert seals.job_seal_digest(payload) is not None  # exactly at the limit: written, and its reader accepts it
+    monkeypatch.setattr(seals, "_SEAL_LIMIT", size - 1)
+    before = job_seal_path(payload).read_bytes()
+    with pytest.raises(FormatError, match=f"more than the {size - 1}"):
+        _seal(payload)
+    assert job_seal_path(payload).read_bytes() == before
+
+    monkeypatch.setattr(seals, "_SEAL_LIMIT", 32 * 1024 * 1024)
+    ws = workspace(tmp_path / "work")
+    keys = SealKeys(_FIXED_KEYS, ())
+    path, _unsealed = seal_workspace(ws, keys=keys)
+    size = len(path.read_bytes())
+    unseal_workspace(ws)
+    monkeypatch.setattr(seals, "_SEAL_LIMIT", size - 1)
+    with pytest.raises(FormatError, match="more than"):
+        seal_workspace(ws, keys=keys)
+    assert not path.exists()
+    monkeypatch.setattr(seals, "_SEAL_LIMIT", size)
+    seal_workspace(ws, keys=keys)
+    assert read_workspace_seal(ws).seal.kind == "workspace"
+
+    monkeypatch.setattr(seals, "_SEAL_LIMIT", 32 * 1024 * 1024)
+    seal = read_layered_seal(job_seal_path(payload)).seal
+    (record,) = [item for item in seal.records if item["path"] == "files/runner"]
+    options: dict[str, Any] = {
+        "path": "files/runner",
+        "size": int(cast(int, record["size"])),
+        "sha256": str(record["sha256"]),
+        "released_to": _TARGET,
+        "keys": _FIXED_KEYS,
+    }
+    _release_record, data = seals._release_document(seal, **options, root=tmp_path)
+    monkeypatch.setattr(seals, "_RELEASE_LIMIT", len(data) - 1)
+    with pytest.raises(FormatError, match="more than"):
+        record_job_release(_durable(), payload, **options)
+    assert read_job_release(payload, "files/runner") is None
+    monkeypatch.setattr(seals, "_RELEASE_LIMIT", len(data))
+    record_job_release(_durable(), payload, **options)
+    assert read_job_release(payload, "files/runner") is not None
+
+
+def test_layering_every_release_of_a_job_replans_each_document_once(
+    legacy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from httk.workflow import project_member
+
+    ws = Workspace(legacy / "work")
+    payload = find(ws, _SEALED_ID).path
+    seal = read_layered_seal(job_seal_path(payload)).seal
+    (record,) = [item for item in seal.records if item["path"] == "files/runner"]
+    (payload / "files" / "runner").unlink()
+    record_job_release(
+        _durable(),
+        payload,
+        path="files/runner",
+        size=int(cast(int, record["size"])),
+        sha256=str(record["sha256"]),
+        released_to=_TARGET,
+        keys=_FIXED_KEYS,
+    )
+    _rotate_identity()
+    classified: list[str] = []
+    classify = project_member._classify_release
+
+    def counting(release: seals.Release, *args: Any, **options: Any) -> "UpgradeItem":
+        classified.append(release.path)
+        return classify(release, *args, **options)
+
+    monkeypatch.setattr(project_member, "_classify_release", counting)
+
+    report = upgrade_project(legacy)
+
+    releases = [item for item in report.items if item.kind == "job-release"]
+    assert len(releases) == 2 and {item.status for item in releases} == {CURRENT}, releases
+    # Planned once each, and classified again once each after its layer: never every release per layer.
+    assert sorted(classified) == sorted(["files/moved.txt", "files/runner"] * 2)
+
+
+def test_a_document_needing_several_layers_takes_them_through_one_request_each(
+    legacy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each layer is its own ``layer`` request, expecting the document with every earlier layer appended."""
+
+    new_key = _rotate_identity()
+
+    def two_layers(document: Any, keys: Any, **_options: Any) -> tuple[Any, ...]:
+        first = sign_layer(document, keys)
+        return first, sign_layer(core_layers.LayeredDocument(document.base, (*document.layers, first)), keys)
+
+    monkeypatch.setattr(seals, "sign_layers", two_layers)
+    requests: list[str] = []
+    request = seals.request_job_layer
+
+    def counting(*args: Any, **options: Any) -> str | None:
+        requests.append(str(options["document"]))
+        return request(*args, **options)
+
+    monkeypatch.setattr(seals, "request_job_layer", counting)
+
+    report = upgrade_project(legacy)
+
+    assert _statuses(report.items)["job-seal"] == CURRENT and report.exit_code == 0
+    assert requests.count(seals.LAYER_SEAL_DOCUMENT) == 2
+    seal_file = _documents(legacy)["job-seal"]
+    assert _layer_keys(seal_file) == [[new_key], [new_key]]
+    assert verify_job_seal(seal_file.parent.parent, trusted_keys=[_PROJECT_KEY]).verdict == VALID_TRUSTED
+
+
+def test_a_workspace_seal_of_another_workspace_or_unsigned_is_never_layered(legacy: Path) -> None:
+    _rotate_identity()
+    ws = Workspace(legacy / "work")
+    path = seals.workspace_seal_path(ws)
+    foreign, _signed = seals._signed_seal_bytes(
+        "workspace",
+        {"workspace_id": "another", "unsealed_jobs": 0},
+        [],
+        _FIXED_KEYS,
+        what="a foreign seal",
+        root=legacy,
+        best_effort=False,
+    )
+    path.write_bytes(foreign)
+
+    item = _by_kind(upgrade_project(legacy, check=True).items)["workspace-seal"]
+    assert item.status == BLOCKED and "does not name this workspace" in item.reason
+
+    unsigned, _signed = seals._signed_seal_bytes(
+        "workspace",
+        {"workspace_id": ws.workspace_id, "unsealed_jobs": 0},
+        [],
+        (),
+        what="an unsigned seal",
+        root=legacy,
+        best_effort=False,
+    )
+    path.write_bytes(unsigned)
+    item = _by_kind(upgrade_project(legacy, check=True).items)["workspace-seal"]
+    assert item.status == NOT_APPLICABLE and "unsigned" in item.reason
+
+
+def test_an_unregistered_workspace_below_the_project_is_reported(legacy: Path) -> None:
     _install_identity("fixture", _IDENTITY_SEED)
-    rekey_identity("fixture", algorithm=MLDSA87_ED448_SHAKE256)
-    assert "fixture-ed25519" in cast(dict[str, object], read_identity_config()["identities"])
-    rekeyed = Workspace(other / "work")
-    assert upgrade_workspace_seal(rekeyed, trusted_keys=[_PROJECT_KEY])
-    signers = read_seal(workspace_seal_path(rekeyed)).signers
-    assert [item["role"] for item in signers] == ["project", "identity"]
-    assert str(signers[1]["key"]).startswith(f"{MLDSA87_ED448_SHAKE256}:")
+    assert project_command(["unseal", "--yes"], CLIContext("httk", legacy)) == 0
+    unregister_project_member(legacy, "work")
+
+    report = upgrade_project(legacy, check=True)
+
+    (item,) = [item for item in report.items if item.kind == "workspace"]
+    assert item.status == BLOCKED and item.member == "work" and "register the workspace" in item.reason
+    assert report.exit_code == 1
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        "untrusted",
-        pytest.param("policy", marks=requires_composite),
-        "job_seal",
-        "extra_job",
-        "no_continuity",
-        "malformed",
-        "subject",
-        "unsigned",
-        "anchored_project_role",
-        "linked_seed",
-    ],
-)
-def test_the_workspace_seal_upgrade_refuses(legacy: Path, case: str) -> None:
-    ws = Workspace(legacy / "work")
-    trusted = [_PROJECT_KEY]
-    match = {
-        "untrusted": "does not verify as trusted .* --trusted-key",
-        "policy": "does not verify as trusted",
-        "job_seal": "no longer matches",
-        "extra_job": "jobs its seal does not record",
-        "no_continuity": "nothing here may re-sign it",
-        "malformed": "malformed or duplicate",
-        "subject": "does not name this workspace",
-        "unsigned": "unsigned, so it cannot be upgraded: .*`httk workspace unseal` and then `httk workspace seal`",
-        "anchored_project_role": "nothing here may re-sign it",
-        "linked_seed": "cannot resolve the project key",
-    }[case]
-    if case == "untrusted":
-        trusted = []
-    elif case == "subject":
-        _resign(ws, _FIXED_KEYS, subject={"workspace_id": "another", "unsealed_jobs": 1})
-    elif case == "unsigned":
-        _resign(ws, ())
-    elif case == "anchored_project_role":
-        # An explicit anchor makes the seal valid, never a key that continues it: it is no key of this project.
-        _resign(ws, (("project", _ROGUE_SEED),))
-        trusted = ["ed25519:" + base64.b64encode(ed25519_public_key(_ROGUE_SEED)).decode("ascii")]
-    elif case == "linked_seed":
-        # The project seed is read without following links, so a linked one never signs.
-        seed = legacy / "httk_project" / "keys" / "project.seed"
-        elsewhere = legacy.parent / "elsewhere.seed"
-        seed.rename(elsewhere)
-        seed.symlink_to(elsewhere)
-    elif case == "policy":
-        _composite_only(legacy)
-    elif case == "job_seal":
-        _rewrite(job_seal_path(legacy / _SEALED_PAYLOAD), lambda document: document.update(created_at=_FIXED_NOW))
-    elif case == "extra_job":
-        submit(ws, ("demo--0123456789abcdef", "demo"), {"start": "succeed"}, placement="jobs/extra")
-    elif case == "no_continuity":
-        # Signed only by the identity, trusted explicitly, but not local here: nobody here may re-sign it.
-        _resign(ws, _FIXED_KEYS[1:])
-        trusted = [_IDENTITY_KEY]
-    else:
-        seal = read_seal(workspace_seal_path(ws))
-        _resign(ws, _FIXED_KEYS, records=[*seal.records, seal.records[0]])
-    before = workspace_seal_path(ws).read_bytes()
+def test_an_upgrade_removes_the_temporaries_a_killed_layer_left(legacy: Path) -> None:
+    _rotate_identity()
+    control = Workspace(legacy / "work").control
+    left = control / ".seal.json.tmp.abcd1234"
+    left.write_bytes(b"torn")
+    kept = control / ".seal.json.tmp.other"
+    kept.write_bytes(b"not ours")
 
-    with pytest.raises(SealError, match=match):
-        upgrade_workspace_seal(ws, trusted_keys=trusted)
+    assert upgrade_project(legacy, check=True).exit_code == 5
+    assert left.exists()
+    assert upgrade_project(legacy).exit_code == 0
+    assert not left.exists() and kept.exists()
 
-    assert workspace_seal_path(ws).read_bytes() == before
+
+# -- release authority under layers ---------------------------------------------------
+
+
+def _layer(path: Path, keys: tuple[SealKey, ...]) -> None:
+    append_layer(path, [(role, signing_key(key)) for role, key in keys], expected=path.read_bytes())
+
+
+def test_an_untrusted_seal_with_an_appended_layer_cannot_excuse(tmp_path: Path) -> None:
+    payload = _payload(tmp_path)
+    _seal(payload, _FIXED_KEYS[:1])
+    rogue: SealKey = ("identity", _ROGUE_SEED)
+    _layer(job_seal_path(payload), (rogue,))
+    _release(payload, (rogue,))
+    rogue_key = "ed25519:" + base64.b64encode(ed25519_public_key(_ROGUE_SEED)).decode("ascii")
+
+    layered = read_layered_seal(job_seal_path(payload))
+    record = cast(collecting.JobRecord, SimpleNamespace(payload=payload, job_key="pinned--job", workspace_root=payload))
+
+    # Untrusted (no anchor, or one that vouches for nothing here): only the base signers authorize.
+    assert _missing(payload) == {"files/runner"}
+    assert _missing(payload, trusted_keys=[_IDENTITY_KEY]) == {"files/runner"}
+    assert valid_job_releases(payload, layered, ["files/runner"], trusted_keys=[_IDENTITY_KEY]) == {}
+    assert collecting._valid_releases(record, layered, ["files/runner"]) == {}
+    with pytest.raises(ValueError, match="must be signed by"):
+        scaffold._require_release_signer("files/runner", layered, (rogue,), seals._tree_anchors(payload))
+    # Trusted through the layer: then its trusted signer authorizes.
+    assert _missing(payload, trusted_keys=[rogue_key]) == set()
+
+
+@requires_composite
+def test_a_trusted_layered_seal_never_lets_a_policy_excluded_base_signer_excuse(tmp_path: Path) -> None:
+    composite = _composite()
+    anchors = [_PROJECT_KEY, composite.public_key.text]
+    policy = (MLDSA87_ED448_SHAKE256,)
+    excluded = _payload(tmp_path / "excluded")
+    _seal(excluded, _FIXED_KEYS[:1])
+    append_layer(job_seal_path(excluded), [("project", composite)], expected=job_seal_path(excluded).read_bytes())
+    _release(excluded, _FIXED_KEYS[:1])
+    layered = read_layered_seal(job_seal_path(excluded))
+    assert verify_layered_seal(layered, trusted_keys=anchors, accepted_algorithms=policy).verdict == VALID_TRUSTED
+
+    assert _missing(excluded, trusted_keys=anchors, accepted_algorithms=policy) == {"files/runner"}
+    with pytest.raises(ValueError, match="must be signed by"):
+        scaffold._require_release_signer(
+            "files/runner", layered, _FIXED_KEYS[:1], seals._Anchors(tuple(anchors), policy)
+        )
+    assert _missing(excluded, trusted_keys=anchors) == set()  # without the policy the base signer authorizes
+
+    allowed = _payload(tmp_path / "allowed")
+    _seal(allowed, _FIXED_KEYS[:1])
+    append_layer(job_seal_path(allowed), [("project", composite)], expected=job_seal_path(allowed).read_bytes())
+    _release(allowed, (("project", composite),))
+    assert _missing(allowed, trusted_keys=anchors, accepted_algorithms=policy) == set()
 
 
 def _composite_only(legacy: Path) -> None:
@@ -512,106 +1076,6 @@ def _composite_only(legacy: Path) -> None:
     assert project_command(["unseal", "--yes"], CLIContext("httk", legacy)) == 0
     rekey_project(legacy, algorithm=MLDSA87_ED448_SHAKE256)
     set_signature_policy(legacy, [MLDSA87_ED448_SHAKE256])
-
-
-def _resign(ws: Workspace, keys: tuple[SealKey, ...], **changes: object) -> None:
-    """Replace the workspace's v1 seal by one with *changes* to its body, signed by *keys* (the frozen v1 writer)."""
-
-    body = {**json.loads(read_seal(workspace_seal_path(ws)).body_bytes), **changes}
-    digest, signatures = sign_seal_body(body, keys)
-    workspace_seal_path(ws).write_bytes(json.dumps({**body, "body_sha256": digest, "signatures": signatures}).encode())
-
-
-def test_a_workspace_seal_upgrade_that_does_not_verify_is_restored(
-    legacy: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    ws = Workspace(legacy / "work")
-    before = workspace_seal_path(ws).read_bytes()
-    failing = seals.SealVerification(False, INVALID, "simulated", (), (), ())
-    monkeypatch.setattr(seals, "verify_workspace_seal", lambda *_args, **_options: failing)
-
-    with pytest.raises(SealError, match="old seal was restored"):
-        upgrade_workspace_seal(ws, trusted_keys=[_PROJECT_KEY])
-
-    assert workspace_seal_path(ws).read_bytes() == before
-
-
-def test_workspace_seal_upgrade_through_the_cli(legacy: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    context = CLIContext("httk", legacy / "work")
-    assert command(["workspace", "seal", "--upgrade"], context) == 1
-    assert "project seal --upgrade" in capsys.readouterr().err
-    assert project_command(["unseal", "--yes"], CLIContext("httk", legacy)) == 0
-    assert command(["workspace", "seal", "--upgrade", "--keys", "project"], context) == 1
-    assert "--keys does not apply" in capsys.readouterr().err
-    assert command(["workspace", "seal", "--trusted-key", _PROJECT_KEY], context) == 1
-    assert "only to --upgrade" in capsys.readouterr().err
-
-    assert command(["workspace", "seal", "--upgrade"], context) == 0
-    assert "upgraded the workspace seal to version 2" in capsys.readouterr().out
-    assert command(["workspace", "seal", "--upgrade"], context) == 0
-    assert "already version 2" in capsys.readouterr().out
-    assert command(["workspace", "verify", "--deep"], context) == 0
-
-
-# -- the project seal upgrade, through the real workspace handler ---------------
-
-
-def test_project_seal_upgrade_end_to_end(legacy: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    job_seal = job_seal_path(legacy / _SEALED_PAYLOAD).read_bytes()
-
-    assert project_command(["seal", "--upgrade"], CLIContext("httk", legacy)) == 0
-
-    out = capsys.readouterr().out
-    assert "upgraded the seal of member work" in out and "upgraded the project seal to version 2" in out
-    assert read_seal(legacy / "httk_project" / "seal.json").format_version == 2
-    assert read_seal(workspace_seal_path(Workspace(legacy / "work"))).format_version == 2
-    assert job_seal_path(legacy / _SEALED_PAYLOAD).read_bytes() == job_seal
-    report = verify_tree(legacy, trusted_keys=[_PROJECT_KEY], deep=True)
-    assert report.ok, report.entries
-    assert [entry["verdict"] for entry in report.entries] == [VALID_TRUSTED] * 3
-    assert project_command(["verify"], CLIContext("httk", legacy)) == 0
-
-
-def test_project_seal_upgrade_resumes_after_a_stop_between_workspace_and_project(
-    legacy: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    trusted = [_PROJECT_KEY]
-    # The run stopped right after the workspace seal was upgraded.
-    assert WorkspaceMemberHandler().upgrade_seal(legacy / "work", trusted_keys=trusted) is True
-    stopped = verify_tree(legacy, trusted_keys=trusted, deep=False)
-    assert not stopped.ok and "rerun `httk project seal --upgrade`" in str(stopped.entries[0]["reason"])
-
-    assert project_command(["seal", "--upgrade"], CLIContext("httk", legacy)) == 0
-
-    capsys.readouterr()
-    assert verify_tree(legacy, trusted_keys=trusted, deep=True).ok
-    project_seal = read_seal(legacy / "httk_project" / "seal.json")
-    assert project_seal.format_version == 2 and project_seal.upgraded_from is not None
-
-
-@requires_composite
-def test_a_rekeyed_project_upgrades_its_workspace_seals(legacy: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """``project rekey`` re-signs the project seal as version 2 over a version 1 workspace seal; the upgrade continues."""
-
-    job_seal = job_seal_path(legacy / _SEALED_PAYLOAD).read_bytes()
-    assert project_command(["rekey"], CLIContext("httk", legacy)) == 0
-    assert read_seal(legacy / "httk_project" / "seal.json").format_version == 2
-    context = CLIContext("httk", legacy / "work")
-    capsys.readouterr()
-    assert command(["workspace", "seal", "--upgrade"], context) == 1
-    assert "project seal --upgrade" in capsys.readouterr().err
-
-    assert project_command(["seal", "--upgrade"], CLIContext("httk", legacy)) == 0
-
-    assert "upgraded the seal of member work" in capsys.readouterr().out
-    upgraded = read_seal(workspace_seal_path(Workspace(legacy / "work")))
-    assert upgraded.format_version == 2 and upgraded.upgraded_from is not None
-    assert [str(item["key"]).partition(":")[0] for item in upgraded.signers] == [MLDSA87_ED448_SHAKE256]
-    assert job_seal_path(legacy / _SEALED_PAYLOAD).read_bytes() == job_seal
-    report = verify_tree(legacy, trusted_keys=seals._trust_anchors(legacy), deep=True)
-    assert [entry["verdict"] for entry in report.entries] == [VALID_TRUSTED] * 3, report.entries
-    assert project_command(["verify"], CLIContext("httk", legacy)) == 0
-    assert command(["workspace", "verify", "--deep"], context) == 0
 
 
 @requires_composite
@@ -663,28 +1127,37 @@ def test_an_unverifiable_job_seal_is_never_valid(tmp_path: Path, monkeypatch: py
 
 
 @requires_composite
+@pytest.mark.parametrize("identity", [False, True], ids=["composite-only", "with-ed25519-identity"])
 def test_job_verify_exits_4_for_an_unverifiable_seal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], identity: bool
 ) -> None:
+    """Only a seal no checkable signature makes trusted is unverifiable; a trusted Ed25519 cosigner suffices."""
+
     project = tmp_path / "project"
     initialize_project(project, name="keys")
-    _install_identity("fixture", _IDENTITY_SEED)
+    if identity:
+        _install_identity("fixture", _IDENTITY_SEED)
     create_workspace("default", project / "work")
     write_project_section(project, "workspace", {"default": "default"})
     ws = Workspace(project / "work")
     ref = _succeeded(ws)
     assert seal_job(ws, ref) is None
     signers = read_seal(job_seal_path(find(ws, ref.job_id).path)).signers
-    assert [str(item["key"]).partition(":")[0] for item in signers] == [MLDSA87_ED448_SHAKE256, ED25519]
+    algorithms = [MLDSA87_ED448_SHAKE256, ED25519] if identity else [MLDSA87_ED448_SHAKE256]
+    assert [str(item["key"]).partition(":")[0] for item in signers] == algorithms
     assert command(["job", "verify", ref.job_id], CLIContext("httk", project)) == 0
     _unavailable(monkeypatch)
     capsys.readouterr()
 
-    assert command(["job", "verify", ref.job_id], CLIContext("httk", project)) == 4
+    code = command(["job", "verify", ref.job_id], CLIContext("httk", project))
 
     out = capsys.readouterr().out
-    assert out.strip().splitlines()[-1] == "UNVERIFIABLE"
-    assert f"signer: {ED25519} " in out and MLDSA87_ED448_SHAKE256 in out
+    assert f"verifying {MLDSA87_ED448_SHAKE256} needs" in out
+    if identity:
+        assert code == 0 and out.strip().splitlines()[-1] == "ok" and f"signer: {ED25519} " in out
+        assert "cannot be checked here" in out
+        return
+    assert code == 4 and out.strip().splitlines()[-1] == "UNVERIFIABLE"
     assert command(["job", "verify", "--json", ref.job_id], CLIContext("httk", project)) == 4
     assert [entry["verdict"] for entry in json.loads(capsys.readouterr().out)["entries"]] == [UNVERIFIABLE]
 
@@ -717,7 +1190,7 @@ def test_collect_uses_an_unverifiable_seal_by_its_digests(
 
     with caplog.at_level(logging.WARNING, logger="httk.workflow"):
         seal = collecting._usable_seal(record, "test")
-        assert seal is not None and seal.format_version == 2
+        assert seal is not None and seal.seal.format_version == 2
         assert set(collecting._valid_releases(record, seal, ["files/runner"])) == {"files/runner"}
     assert "cannot be checked here" in caplog.text and "used by their digests" in caplog.text
 
@@ -726,21 +1199,28 @@ def test_collect_uses_an_unverifiable_seal_by_its_digests(
 
 
 @requires_composite
-def test_seal_payload_leaves_out_a_key_that_cannot_sign(
+def test_seal_payload_refuses_a_key_that_cannot_sign_unless_best_effort(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     composite = _composite()
     _unavailable(monkeypatch)
     payload = _payload(tmp_path)
+    keys: list[SealKey] = [("project", composite), ("identity", _IDENTITY_SEED)]
 
+    # A manual seal never narrows its signers: nothing is written.
+    with pytest.raises(SealSignerError, match="cannot sign here"):
+        seal_payload(payload, job_id="j", job_key="k", keys=keys, durable=False)
+    assert not job_seal_path(payload).exists()
+
+    # Only best-effort sealing (a manager's, of a succeeded job) leaves the key out, with a WARNING.
     with caplog.at_level(logging.WARNING, logger="httk.workflow"):
-        seal_payload(
-            payload, job_id="j", job_key="k", keys=[("project", composite), ("identity", _IDENTITY_SEED)], durable=False
-        )
+        seal_payload(payload, job_id="j", job_key="k", keys=keys, durable=False, best_effort=True)
     assert [item["role"] for item in read_seal(job_seal_path(payload)).signers] == ["identity"]
     assert "does not sign" in caplog.text
 
-    _sha256, signed = seal_payload(payload, job_id="j", job_key="k", keys=[("project", composite)], durable=False)
+    _sha256, signed = seal_payload(
+        payload, job_id="j", job_key="k", keys=[("project", composite)], durable=False, best_effort=True
+    )
     assert signed is False and read_seal(job_seal_path(payload)).signatures == ()
 
 
@@ -766,19 +1246,20 @@ def test_the_manager_never_fails_a_succeeded_job_for_key_reasons(
 
 
 @requires_composite
-def test_a_seal_request_with_keys_that_cannot_sign_seals_unsigned(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_seal_request_with_keys_that_cannot_sign_is_dropped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An operator's ``job seal`` is a manual operation: a key that cannot sign fails it, never seals unsigned."""
+
     project = tmp_path / "project"
     initialize_project(project, name="keys")
     ws = workspace(project / "work")
     ref = _succeeded(ws)
     _unavailable(monkeypatch)
 
-    assert seal_job(ws, ref) is None
+    problem = seal_job(ws, ref)
 
+    assert problem is not None and "cannot sign here" in problem
     doc = state_of(find(ws, ref.job_id))
-    assert doc.seal is not None and doc.seal["signed"] is False
+    assert doc.seal is None and not job_seal_path(find(ws, ref.job_id).path).exists()
 
 
 @requires_composite
@@ -795,19 +1276,6 @@ def test_a_composite_workspace_seal_is_unverifiable_without_the_backend(
     assert verify_workspace_seal(ws).verdict == UNVERIFIABLE
     assert command(["workspace", "verify"], CLIContext("httk", ws.root)) == 4
     assert UNVERIFIABLE in capsys.readouterr().out
-
-
-def test_the_workspace_seal_upgrade_trusts_only_its_anchors(legacy: Path) -> None:
-    """Local identities are not upgrade anchors: a seal signed only by one is refused until named."""
-
-    _install_identity("fixture", _IDENTITY_SEED)
-    ws = Workspace(legacy / "work")
-    _resign(ws, _FIXED_KEYS[1:])
-
-    with pytest.raises(SealError, match="does not verify as trusted"):
-        upgrade_workspace_seal(ws, trusted_keys=[_PROJECT_KEY])
-    assert upgrade_workspace_seal(ws, trusted_keys=[_PROJECT_KEY, _IDENTITY_KEY])
-    assert [item["role"] for item in read_seal(workspace_seal_path(ws)).signers] == ["identity"]
 
 
 # -- the typed legacy manifest dispatch ----------------------------------------
@@ -870,27 +1338,267 @@ def test_a_legacy_manifest_with_a_key_of_the_wrong_length_is_invalid(tmp_path: P
 
 
 @requires_composite
-def test_a_release_with_an_unchecked_cosigner_is_unverifiable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+def test_a_release_with_an_unchecked_cosigner_counts_by_its_authorized_signature(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An Ed25519 seal, its Ed25519 signer on the release, and a composite cosigner this host cannot check."""
+    """An Ed25519 seal, its Ed25519 signer on the release, and a composite cosigner this host cannot check.
+
+    As for every layered document, trust is decided over the checkable signatures: the authorized Ed25519
+    signature verified, so the uncheckable cosigner does not make the record unverifiable.
+    """
 
     payload = _payload(tmp_path)
     _seal(payload, _FIXED_KEYS[:1])
     _release(payload, (_FIXED_KEYS[0], ("identity", _composite())))
     assert verify_job_seal(payload, trusted_keys=[_PROJECT_KEY]).verdict == VALID_TRUSTED
     _unavailable(monkeypatch)
-    seal = read_seal(job_seal_path(payload))
+    seal = read_layered_seal(job_seal_path(payload))
 
     verification = verify_job_seal(payload, trusted_keys=[_PROJECT_KEY])
 
-    assert (verification.verdict, verification.valid, verification.discrepancies) == (UNVERIFIABLE, False, ())
-    assert "cannot check" in verification.reason
-    assert valid_job_releases(payload, seal, ["files/runner"], trusted_keys=[_PROJECT_KEY]) == {}
+    assert (verification.verdict, verification.valid, verification.discrepancies) == (VALID_TRUSTED, True, ())
+    assert set(valid_job_releases(payload, seal, ["files/runner"], trusted_keys=[_PROJECT_KEY])) == {"files/runner"}
+
+
+@requires_composite
+def test_an_authorized_layer_over_an_uncheckable_release_base_is_trusted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A release whose composite base signature this host cannot check, and a trusted, authorized Ed25519 layer.
+
+    Verification, collection and ``httk project upgrade`` agree: the record is trusted through its layer.
+    """
+
+    from httk.workflow import project_member
+
+    composite = _composite()
+    payload = _payload(tmp_path)
+    _seal(payload, (_FIXED_KEYS[0], ("identity", composite)))
+    _release(payload, (("identity", composite),))
+    record_path = job_releases_path(payload) / f"{hashlib.sha256(b'files/runner').hexdigest()}.json"
+    _layer(record_path, _FIXED_KEYS[:1])
+    _unavailable(monkeypatch)
+    seal = read_layered_seal(job_seal_path(payload))
+
+    verification = verify_job_seal(payload, trusted_keys=[_PROJECT_KEY])
+    assert (verification.verdict, verification.valid, verification.discrepancies) == (VALID_TRUSTED, True, ())
+    assert set(valid_job_releases(payload, seal, ["files/runner"], trusted_keys=[_PROJECT_KEY])) == {"files/runner"}
+    release = read_job_release(payload, "files/runner")
+    assert release is not None and release.layers
+    context = core_upgrade.upgrade_context(None, trusted_keys=[_PROJECT_KEY])
+    anchors = project_member._planning_anchors(context)
+    authorized = seals._authorized_anchors(seals._authorities(seal, anchors), anchors)
+    item = project_member._classify_release(
+        release, record_path, context, subject="job:files/runner", authorized=authorized
+    )
+    assert item.status != BLOCKED, item.reason
+
+
+def test_a_revoked_project_key_a_key_ring_holds_is_never_an_anchor(tmp_path: Path) -> None:
+    """A revoked project key imported into a local key ring never comes back as a trust anchor.
+
+    The revocation applies to the merged anchors — the project's, the local key rings', explicit ones — so
+    verification, collection and input moves all refuse the revoked key's release record.
+    """
+
+    import httk.core.project.rekey as rekey_module
+    from httk.core.project import initialize_project as initialize_anchor
+
+    _install_identity("local", _IDENTITY_SEED)
+    project = tmp_path / "project"
+    initialize_anchor(project, name="p", algorithm=ED25519)
+    old = PrivateKey.from_text((project / "httk_project" / "keys" / "project.seed").read_text(encoding="ascii"))
+    payload = _payload(project)
+    _seal(payload, (("project", old), ("identity", _IDENTITY_SEED)))
+    _release(payload, (("project", old),))
+    layered = read_layered_seal(job_seal_path(payload))
     record = cast(collecting.JobRecord, SimpleNamespace(payload=payload, job_key="pinned--job", workspace_root=payload))
-    with caplog.at_level(logging.WARNING, logger="httk.workflow"):
-        assert set(collecting._valid_releases(record, seal, ["files/runner"])) == {"files/runner"}
-    assert "cannot check" in caplog.text and "used by their digests" in caplog.text
+    # While the project key is current, its release record excuses the moved file.
+    assert _missing(payload, trusted_keys=seals._trust_anchors(payload)) == set()
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(rekey_module, "upgrade_project", lambda root: None)
+        rekey_project(project, algorithm=ED25519, revoke=True)
+    public = tmp_path / "old.pub"
+    public.write_text(old.public_key.text + "\n", encoding="ascii")
+    add_identity_key("local", public)
+    assert old.public_key.text in local_public_keys()
+
+    anchors = seals._trust_anchors(payload)
+    assert old.public_key.text not in anchors and _IDENTITY_KEY in anchors
+    # Verification: neither through the key ring nor named explicitly.
+    assert _missing(payload, trusted_keys=anchors) == {"files/runner"}
+    assert _missing(payload, trusted_keys=[old.public_key.text, _IDENTITY_KEY]) == {"files/runner"}
+    assert valid_job_releases(payload, layered, ["files/runner"], trusted_keys=None) == {}
+    explicit = [old.public_key.text, _IDENTITY_KEY]
+    assert valid_job_releases(payload, layered, ["files/runner"], trusted_keys=explicit) == {}
+    # Collection.
+    assert collecting._valid_releases(record, layered, ["files/runner"]) == {}
+    # Input moves: the revoked key cannot sign a release record the move would accept.
+    with pytest.raises(ValueError, match="must be signed by"):
+        scaffold._require_release_signer("files/runner", layered, (("project", old),), seals._tree_anchors(payload))
+
+
+def test_revoking_the_sole_authorizing_signer_of_a_release_blocks_it(legacy: Path) -> None:
+    """Codex M3: the legacy job's seal carries the project and identity signatures, its moved file's release only
+    the project's. Revoking the project key before the release took a replacement layer leaves the seal trusted
+    through the identity and the release without authority: planning blocks it (re-release or re-seal), so
+    ``project revoke-key`` and ``project upgrade`` fail rather than report nothing to do."""
+
+    import httk.core.project.rekey as rekey_module
+    from httk.core.project.rekey import revoke_project_key
+
+    _install_identity("fixture", _IDENTITY_SEED)
+    ws = Workspace(legacy / "work")
+    payload = find(ws, _SEALED_ID).path
+    seal = read_layered_seal(job_seal_path(payload))
+    (record,) = [item for item in seal.seal.records if item["path"] == "files/moved.txt"]
+    record_job_release(
+        ws,
+        payload,
+        path="files/moved.txt",
+        size=int(cast(int, record["size"])),
+        sha256=str(record["sha256"]),
+        released_to=_TARGET,
+        keys=(("project", _PROJECT_SEED),),
+        replace=True,
+    )
+    assert _missing(payload, anchor_root=legacy) == set()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(rekey_module, "upgrade_project", lambda root: None)
+        rekey_project(legacy, algorithm=ED25519)
+
+    revocation, report = revoke_project_key(legacy, _PROJECT_KEY)
+
+    assert revocation["changed"] is True
+    payload = find(ws, _SEALED_ID).path
+    assert _missing(payload, anchor_root=legacy) == {"files/moved.txt"}  # what verification now reports
+    item = _by_kind(report.items)["job-release"]
+    assert item.status == BLOCKED and "lost trust" in item.reason and "release the file anew" in item.reason
+    assert report.exit_code == 1
+    assert upgrade_project(legacy).exit_code == 1
+    assert _by_kind(upgrade_project(legacy, check=True).items)["job-release"].status == BLOCKED
+
+
+def test_a_release_whose_only_authority_was_a_layer_signer_that_lost_trust_is_blocked(
+    legacy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex M2: an identity signs the pinned layer over the legacy job seal and then, alone, a release of its moved
+    file. Once that identity is no longer trusted (the project's base signature still is), the release is
+    ineffective, and planning blocks it: its only authority was the layer signer that lost trust."""
+
+    _install_identity("rogue", _ROGUE_SEED)
+    monkeypatch.setattr(core_layers, "_utc_now", lambda: _FIXED_NOW)
+    ws = Workspace(legacy / "work")
+    data = seals.job_document_bytes(find(ws, _SEALED_ID).path, seals.LAYER_SEAL_DOCUMENT)
+    assert data is not None
+    layer = sign_layer(parse_layered(data), [("identity", signing_key(_ROGUE_SEED))])
+    assert (
+        seals.request_job_layer(
+            ws, find(ws, _SEALED_ID), document=seals.LAYER_SEAL_DOCUMENT, layer=layer.line, expected=data
+        )
+        is None
+    )
+    payload = find(ws, _SEALED_ID).path
+    assert job_seal_path(payload).read_bytes() == (_PINNED / "job_seal_v1_layered.json").read_bytes()
+    seal = read_layered_seal(job_seal_path(payload))
+    (record,) = [item for item in seal.seal.records if item["path"] == "files/moved.txt"]
+    record_job_release(
+        ws,
+        payload,
+        path="files/moved.txt",
+        size=int(cast(int, record["size"])),
+        sha256=str(record["sha256"]),
+        released_to=_TARGET,
+        keys=(("identity", _ROGUE_SEED),),
+        replace=True,
+    )
+    # Verified under the tree's anchors (the project's keys and the local identities'), the trusted layer signer
+    # authorizes the release.
+    assert _missing(payload, trusted_keys=seals._trust_anchors(payload)) == set()
+    assert _by_kind(upgrade_project(legacy, check=True).items)["job-release"].status != BLOCKED
+
+    _install_identity("fixture", _IDENTITY_SEED)  # the layer signer is no longer trusted here
+    assert _missing(payload, trusted_keys=seals._trust_anchors(payload)) == {"files/moved.txt"}
+    item = _by_kind(upgrade_project(legacy, check=True).items)["job-release"]
+    assert item.status == BLOCKED and "lost trust" in item.reason and "release the file anew" in item.reason
+    rogue_key = "ed25519:" + base64.b64encode(ed25519_public_key(_ROGUE_SEED)).decode("ascii")
+    assert rogue_key in (seals._former_authorities(seal) or frozenset())
+
+
+def _stored_seal_keys(ws: Workspace, value: str) -> Workspace:
+    """Store *value* as ``seal.keys`` behind the setting writer's back (as an identity removed later leaves it)."""
+
+    path = ws.control / "format.json"
+    document = json.loads(path.read_bytes())
+    document["settings"]["seal.keys"] = value
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return Workspace(ws.root)
+
+
+def test_an_explicit_identity_selector_never_narrows_the_signers_silently(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _install_identity("local", _IDENTITY_SEED)
+    project = tmp_path / "project"
+    initialize_project(project, name="keys")
+    ws = workspace(project / "work")
+    context = CLIContext("httk", ws.root)
+
+    with pytest.raises(SealSelectorError):
+        seals.default_workspace_keys(ws, ["project", "identity:missing"])
+    capsys.readouterr()
+    assert command(["workspace", "seal", "--keys", "project,identity:missing"], context) != 0
+    assert "identity:missing" in capsys.readouterr().err
+    assert not seals.is_workspace_sealed(ws)
+
+    # A selector that stops resolving after it was stored: every manual signing fails, never signs without it.
+    ws = _stored_seal_keys(ws, "identity:ghost,project")
+    with pytest.raises(SealSelectorError):
+        seals.default_workspace_keys(ws)
+    with pytest.raises(SealSelectorError):
+        seal_workspace(ws)
+    with pytest.raises(SealSelectorError):
+        scaffold._release_keys(ws)
+    ref = _succeeded(ws)
+    assert seal_job(ws, ref) is not None
+    assert state_of(find(ws, ref.job_id)).seal is None
+
+
+def test_only_manager_sealing_leaves_out_a_selector_that_cannot_sign(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _install_identity("local", _IDENTITY_SEED)
+    project = tmp_path / "project"
+    initialize_project(project, name="keys")
+    ws = _stored_seal_keys(workspace(project / "work"), "identity:ghost,identity")
+    keys = seals.default_workspace_keys(ws, best_effort=True)
+    assert (keys.missing_roles, len(keys.keys)) == (("identity",), 1)
+    ref = submit(ws, install(ws, tmp_path / "package"), {"start": "succeed"}, members={"files/runner": "x\n"})
+
+    with caplog.at_level(logging.WARNING, logger="httk"):
+        run(ws)
+
+    doc = state_of(find(ws, ref.job_id))
+    assert doc.seal is not None and doc.seal["signed"] is True
+    assert "identity:ghost" in caplog.text and "left out" in caplog.text
+
+
+def test_stored_seal_keys_are_pinned_to_the_key_they_name(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _install_identity("local", _IDENTITY_SEED)
+    ws = workspace(tmp_path / "work")
+    (key,) = identity_ring("local")
+
+    ws.set_setting("seal.keys", "project, identity:local#ed25519,identity:local")
+    assert Workspace(ws.root).read_settings()["seal.keys"] == f"project,identity:local#{key.fingerprint},identity:local"
+    ws.set_setting("seal.keys", f"identity:local#{key.fingerprint[:16]}")
+    assert Workspace(ws.root).read_settings()["seal.keys"] == f"identity:local#{key.fingerprint}"
+    with pytest.raises(SealSelectorError):
+        ws.set_setting("seal.keys", f"identity:local#{MLDSA87_ED448_SHAKE256}")
+    capsys.readouterr()
+    assert command(["workspace", "set", "seal.keys=identity:nobody#ed25519"], CLIContext("httk", ws.root)) == 2
+    assert "identity:nobody" in capsys.readouterr().err
+    assert Workspace(ws.root).read_settings()["seal.keys"] == f"identity:local#{key.fingerprint}"
 
 
 def _policy_project(tmp_path: Path) -> tuple[Path, SealKey, Path]:
@@ -913,7 +1621,7 @@ def _policy_project(tmp_path: Path) -> tuple[Path, SealKey, Path]:
 @requires_composite
 def test_the_signature_policy_restricts_who_may_release(tmp_path: Path) -> None:
     project, project_key, payload = _policy_project(tmp_path)
-    seal = read_seal(job_seal_path(payload))
+    seal = read_layered_seal(job_seal_path(payload))
     anchors = [signing_key(project_key[1]).public_key.text, _IDENTITY_KEY]
     record = cast(collecting.JobRecord, SimpleNamespace(payload=payload, job_key="pinned--job", workspace_root=payload))
     # Without a policy both signers are trusted, so the identity alone may release.
@@ -940,7 +1648,7 @@ def test_release_authority_is_the_owning_workspaces_not_the_payloads(tmp_path: P
 
     project, _project_key, payload = _policy_project(tmp_path)
     set_signature_policy(project, [MLDSA87_ED448_SHAKE256])
-    seal = read_seal(job_seal_path(payload))
+    seal = read_layered_seal(job_seal_path(payload))
     (payload / "ht.project").mkdir()
 
     # Discovered from the payload, the marker hides the project's keys and policy: the identity alone releases.
@@ -1031,9 +1739,9 @@ def test_a_job_seal_must_name_its_job_with_unique_records(tmp_path: Path, change
     ws = workspace(project / "work")
     ref = _succeeded(ws)
     payload = find(ws, ref.job_id).path
-    _seal(payload)  # its subject names another job id
+    _seal(payload, _FOREIGN_KEYS)  # its subject names another job id
     assert verify_job_seal(payload, trusted_keys=[_PROJECT_KEY]).verdict == INVALID
-    seal_payload(payload, job_id=ref.job_id, job_key=ref.job_key, keys=_FIXED_KEYS, durable=False)
+    seal_payload(payload, job_id=ref.job_id, job_key=ref.job_key, keys=_FOREIGN_KEYS, durable=False)
     assert verify_job_seal(payload, trusted_keys=[_PROJECT_KEY]).verdict == VALID_TRUSTED
     seal = read_seal(job_seal_path(payload))
     kind, subject, records = seal.kind, seal.subject, list(seal.records)
@@ -1068,7 +1776,7 @@ def test_a_workspace_seal_must_name_its_workspace_with_unique_records(tmp_path: 
     initialize_project(project, name="subjects")
     ws = workspace(project / "work")
     _succeeded(ws)
-    seal_workspace(ws, keys=seals.SealKeys(_FIXED_KEYS, ()))
+    seal_workspace(ws, keys=seals.SealKeys(_FOREIGN_KEYS, ()))
     assert verify_workspace_seal(ws, trusted_keys=[_PROJECT_KEY]).verdict == VALID_TRUSTED
     seal = read_seal(workspace_seal_path(ws))
     kind, subject, records = seal.kind, dict(seal.subject), list(seal.records)
@@ -1109,7 +1817,7 @@ def test_a_workspace_seal_must_name_its_workspace_with_unique_records(tmp_path: 
     [
         "sys.modules['httk.core.format_messages'] = None",
         "import httk.core.crypto as crypto; del crypto.PublicKey",
-        "import httk.core.project.sealing as sealing; del sealing.seal_upgrade_provenance",
+        "import httk.core.project.sealing as sealing; del sealing.release_authorities",
         "import httk.core.project.sealing as sealing; del sealing.resolve_signing_keys",
     ],
 )
@@ -1153,3 +1861,326 @@ def test_an_older_httk_store_never_receives_keys_it_cannot_sign_with(
     # Ed25519 keys alone are what an older httk-store signs with; a current one (it has the versions) signs any.
     storing._require_ledger_signing(id_ledger, _FIXED_KEYS)
     storing._require_ledger_signing(SimpleNamespace(LEDGER_FORMAT_VERSIONS=(1, 2)), [("project", _composite())])
+
+
+# -- one trust snapshot, explicit signer failures, layer requests ---------------------------------------------
+
+
+def test_revocations_come_from_the_governing_root_never_from_the_payload(tmp_path: Path) -> None:
+    """The governing root's anchors, policy and revoked keys are one snapshot, used by verification, collection
+    and input moves alike: project metadata a payload holds never hides a revocation, nor changes the verdict path.
+    """
+
+    import httk.core.project.rekey as rekey_module
+    from httk.core.project import initialize_project as initialize_anchor
+
+    project = tmp_path / "project"
+    initialize_anchor(project, name="p", algorithm=ED25519)
+    old = PrivateKey.from_text((project / "httk_project" / "keys" / "project.seed").read_text(encoding="ascii"))
+    payload = _payload(project)
+    _seal(payload, (("project", old),))
+    _release(payload, (("project", old),))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(rekey_module, "upgrade_project", lambda root: None)
+        rekey_project(project, algorithm=ED25519, revoke=True)
+    layered = read_layered_seal(job_seal_path(payload))
+    record = cast(collecting.JobRecord, SimpleNamespace(payload=payload, job_key="pinned--job", workspace_root=project))
+
+    def refused() -> None:
+        # The seal is untrusted now, and its revoked base signer is no fallback authority: nothing excuses the file.
+        assert valid_job_releases(payload, layered, ["files/runner"], trusted_keys=None, anchor_root=project) == {}
+        assert valid_job_releases(payload, layered, ["files/runner"], trusted_keys=[], anchor_root=project) == {}
+        assert _missing(payload, anchor_root=project) == {"files/runner"}
+        assert collecting._valid_releases(record, layered, ["files/runner"]) == {}
+        with pytest.raises(ValueError, match="must be signed by"):
+            scaffold._require_release_signer("files/runner", layered, (("project", old),), seals._tree_anchors(project))
+
+    refused()
+    # A legacy project marker in the payload: discovered from the payload, it would hide the revocation.
+    (payload / "ht.project").mkdir()
+    assert seals._tree_anchors(payload).revoked == ()
+    refused()
+    # A malformed nested project is never read from the governing root.
+    (payload / "ht.project").rmdir()
+    (payload / "httk_project").mkdir()
+    (payload / "httk_project" / "project.json").write_text("{not json", encoding="utf-8")
+    refused()
+
+
+def _released_by(ws: Workspace, keys: tuple[SealKey, ...]) -> tuple[Path, str, str]:
+    """A succeeded job of *ws* sealed by the identity and the rogue key, whose ``extra.dat`` *keys* released.
+
+    :return: The payload, the seal's binding and the release record's ``layer`` request document.
+    """
+
+    ref = _succeeded(ws)
+    payload = find(ws, ref.job_id).path
+    (payload / "extra.dat").write_text("moved\n", encoding="utf-8")
+    binding, _signed = seal_payload(
+        payload,
+        job_id=ref.job_id,
+        job_key=ref.job_key,
+        keys=(("identity", _IDENTITY_SEED), ("file", _ROGUE_SEED)),
+        durable=False,
+        root=ws.root,
+    )
+    (record,) = [item for item in read_layered_seal(job_seal_path(payload)).seal.records if item["path"] == "extra.dat"]
+    (payload / "extra.dat").unlink()
+    record_job_release(
+        ws,
+        payload,
+        path="extra.dat",
+        size=int(cast(int, record["size"])),
+        sha256=str(record["sha256"]),
+        released_to=_TARGET,
+        keys=keys,
+    )
+    return payload, binding, seals.layer_release_document("extra.dat")
+
+
+def test_a_queued_layer_never_makes_an_ineffective_release_effective(tmp_path: Path) -> None:
+    """The owner checks the release as it stands under the current authorities before the proposed layer.
+
+    The record's own signer (here an untrusted cosigner of the seal) is no release authority; a layer by an
+    authorized key would make the combined record effective, and is refused.
+    """
+
+    _install_identity("local", _IDENTITY_SEED)
+    ws = workspace(tmp_path / "work")
+    payload, binding, document = _released_by(ws, (("file", _ROGUE_SEED),))
+    path = payload / ".httk-job" / document
+    data = path.read_bytes()
+    layer = sign_layer(core_layers.LayeredDocument(data), [("identity", PrivateKey(ED25519, _IDENTITY_SEED))])
+
+    problem = seals.apply_job_layer(
+        payload,
+        root=ws.root,
+        binding=binding,
+        document=document,
+        layer=layer.line.decode("utf-8").removesuffix("\n"),
+        expected_sha256=hashlib.sha256(data).hexdigest(),
+        durable=False,
+    )
+
+    assert problem is not None and "not an effective release record now" in problem
+    assert path.read_bytes() == data
+
+
+def test_a_layer_keeps_the_documents_exact_mode_whatever_the_umask(tmp_path: Path) -> None:
+    import os
+
+    _install_identity("local", _IDENTITY_SEED)
+    ws = workspace(tmp_path / "work")
+    payload, binding, document = _released_by(ws, (("identity", _IDENTITY_SEED),))
+    path = payload / ".httk-job" / document
+    path.chmod(0o644)
+    data = path.read_bytes()
+    layer = sign_layer(core_layers.LayeredDocument(data), [("file", PrivateKey(ED25519, _ROGUE_SEED))])
+    previous = os.umask(0o077)
+    try:
+        problem = seals.apply_job_layer(
+            payload,
+            root=ws.root,
+            binding=binding,
+            document=document,
+            layer=layer.line.decode("utf-8").removesuffix("\n"),
+            expected_sha256=hashlib.sha256(data).hexdigest(),
+            durable=False,
+        )
+    finally:
+        os.umask(previous)
+
+    assert problem is None
+    assert path.stat().st_mode & 0o777 == 0o644 and parse_layered(path.read_bytes()).layers == (layer,)
+
+
+@requires_composite
+def test_release_planning_counts_only_authorized_verified_signers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An authorized signature this host cannot check plus a verified trusted cosigner that is no release
+    authority is an unverifiable record for verification, so the planner never classifies it as trusted."""
+
+    from httk.workflow import project_member
+
+    composite = _composite()
+    rogue_key = "ed25519:" + base64.b64encode(ed25519_public_key(_ROGUE_SEED)).decode("ascii")
+    payload = _payload(tmp_path)
+    _seal(payload, (_FIXED_KEYS[0], ("identity", composite)))
+    _release(payload, (("identity", composite), ("file", _ROGUE_SEED)))
+    record_path = job_releases_path(payload) / f"{hashlib.sha256(b'files/runner').hexdigest()}.json"
+    _unavailable(monkeypatch)
+    seal = read_layered_seal(job_seal_path(payload))
+    release = read_job_release(payload, "files/runner")
+    assert release is not None
+    anchors = [_PROJECT_KEY, composite.public_key.text, rogue_key]
+
+    # Verification: the record counts only by its uncheckable authorized signature.
+    assert verify_job_seal(payload, trusted_keys=anchors).verdict == UNVERIFIABLE
+    context = core_upgrade.upgrade_context(None, trusted_keys=anchors)
+    snapshot = project_member._planning_anchors(context)
+    authorized = seals._authorized_anchors(seals._authorities(seal, snapshot), snapshot)
+    assert rogue_key not in authorized and composite.public_key.text in authorized
+
+    item = project_member._classify_release(
+        release, record_path, context, subject="job:files/runner", authorized=authorized
+    )
+    unrestricted = project_member._classify_release(
+        release, record_path, context, subject="job:files/runner", authorized=context.trusted_keys
+    )
+    assert unrestricted.status != BLOCKED  # what counting the unrelated cosigner decided
+    assert item.status == BLOCKED, item.reason
+
+
+def test_explicit_refs_that_cannot_sign_fail_manual_signing(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """A ref that names a key that cannot sign fails a manual operation; only best-effort sealing leaves it out."""
+
+    ws = workspace(tmp_path / "work")
+    _install_identity("local", _IDENTITY_SEED)
+    missing = str(tmp_path / "absent.seed")
+
+    with pytest.raises(SealSignerError):
+        seals.default_workspace_keys(ws, [missing, "identity"])
+    with caplog.at_level(logging.WARNING, logger="httk.workflow"):
+        resolved = seals.default_workspace_keys(ws, [missing, "identity"], best_effort=True)
+    assert resolved.missing_roles == ("file",) and [role for role, _key in resolved.keys] == ["identity"]
+    assert "cannot sign and is left out" in caplog.text
+    # A ref with no key at all stays a missing role, as released.
+    assert seals.default_workspace_keys(ws, ["project", "identity"]).missing_roles == ("project",)
+
+    ws.set_setting("seal.keys", f"{missing},identity")
+    with pytest.raises(SealSignerError):
+        seal_workspace(ws)
+    assert not workspace_seal_path(ws).exists()
+
+
+def test_keys_resolved_before_a_rekey_never_sign_afterwards(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Resolved signing keys are checked again immediately before they sign: a stale project key is refused."""
+
+    import httk.core.project.rekey as rekey_module
+
+    project = tmp_path / "project"
+    initialize_project(project, name="stale")
+    ws = workspace(project / "work")
+    resolved = seals.default_workspace_keys(ws, ["project"])
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(rekey_module, "upgrade_project", lambda root: None)
+        rekey_project(project, algorithm=ED25519)
+
+    with pytest.raises(SealSignerError, match="not this project's current key"):
+        seal_workspace(ws, keys=resolved)
+    assert not workspace_seal_path(ws).exists()
+    # The manager's best-effort sealing leaves the stale key out, with a WARNING, and seals unsigned.
+    ref = _succeeded(ws)
+    payload = find(ws, ref.job_id).path
+    with caplog.at_level(logging.WARNING, logger="httk.workflow"):
+        _sha256, signed = seal_payload(
+            payload,
+            job_id=ref.job_id,
+            job_key=ref.job_key,
+            keys=resolved.keys,
+            durable=False,
+            root=ws.root,
+            best_effort=True,
+        )
+    assert signed is False and "not this project's current key" in caplog.text
+
+
+def test_the_ledger_keys_of_a_sweep_never_narrow_silently(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    initialize_project(project, name="ledger")
+    (project / "httk_project" / "keys" / "project.seed").write_text("not a seed\n", encoding="ascii")
+
+    with pytest.raises(SealSignerError):
+        seals.tree_ledger_keys(project)
+
+
+def test_the_default_keys_below_a_v1_project_leave_the_roles_out_and_explicit_refs_fail(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fable MINOR-2: the default ``project,identity`` below an httk v1 project (``ht.project``) is no failure:
+    ``httk collect`` sweeps without the roles the legacy project stops, with a WARNING naming the import; refs the
+    user named (``--keys``, ``seal.keys``) still fail."""
+
+    from httk.workflow.workflow_cli import collect_command
+
+    _install_identity("local", _IDENTITY_SEED)
+    legacy = tmp_path / "legacy"
+    ws = workspace(legacy / "work")  # created before the tree became a v1 project's
+    (legacy / "ht.project").mkdir()
+    tree = legacy / "calculations"
+    tree.mkdir()
+    argv = [str(tree), "--into", str(tmp_path / "store.sqlite"), "--id-base", "httk.probe"]
+    with caplog.at_level(logging.WARNING, logger="httk.workflow"):
+        assert collect_command(argv, CLIContext("httk", legacy)) == 0
+    assert "seal key 'project' cannot be read" in caplog.text and "httk project import-v1" in caplog.text
+    with pytest.raises(SealSignerError, match="import-v1"):
+        seals.default_workspace_keys(ws, ["project", "identity"])
+    with pytest.raises(SealSignerError, match="import-v1"):
+        seals.default_workspace_keys(_stored_seal_keys(ws, "project,identity"))
+
+
+def test_every_layer_a_job_document_needs_fits_its_request(tmp_path: Path) -> None:
+    """Layers are budgeted against the serialized ``layer`` request, JSON escaping included."""
+
+    payload = _payload(tmp_path)
+    _seal(payload)
+    data = job_seal_path(payload).read_bytes()
+    document = core_layers.LayeredDocument(data)
+    keys = [("file", PrivateKey(ED25519, hashlib.sha256(index.to_bytes(2, "big")).digest())) for index in range(320)]
+    job_id = "00000000-0000-4000-8000-000000000002"
+
+    def post(layer: core_layers.SignatureLayer) -> None:
+        _requests.compose(
+            action="layer",
+            job_id=job_id,
+            placement="jobs/0",
+            operator="cli",
+            reason="project upgrade",
+            seed_path=None,
+            document=seals.LAYER_SEAL_DOCUMENT,
+            expected_sha256="0" * 64,
+            layer=layer.line.decode("utf-8").removesuffix("\n"),
+        )
+
+    # A layer filling the layer limit is valid, yet too large for a request once escaped.
+    with pytest.raises(FormatError, match="larger than"):
+        post(core_layers.sign_layers(document, keys)[0])
+
+    layers = seals._sign_request_layers(
+        document, keys, job_id=job_id, placement="jobs/0", document=seals.LAYER_SEAL_DOCUMENT
+    )
+
+    assert sum(len(layer.signers) for layer in layers) == len(keys)
+    for layer in layers:
+        post(layer)
+    job_seal_path(payload).write_bytes(core_layers.LayeredDocument(data, layers).data)
+    assert verify_job_seal(payload, trusted_keys=[_PROJECT_KEY]).verdict == VALID_TRUSTED
+
+
+def test_a_workspace_seal_digest_reads_at_most_a_seal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from httk.core.project import sealing as core_sealing
+
+    from httk.workflow import project_member
+
+    ws = workspace(tmp_path / "work")
+    seal_workspace(ws)
+    member = project_member.handler()
+    assert member.seal_digest(ws.root)[0] == ws.workspace_id
+    monkeypatch.setattr(core_sealing, "MAX_SEAL_BYTES", 16)
+    with pytest.raises(ValueError):
+        member.seal_digest(ws.root)
+
+
+def test_a_signed_release_of_an_unsigned_seal_takes_no_layer(tmp_path: Path) -> None:
+    from httk.workflow import project_member
+
+    payload = _payload(tmp_path)
+    _seal(payload, ())
+    _release(payload, _FIXED_KEYS)
+    ref = cast(_kernel.JobRef, SimpleNamespace(path=payload, job_key="pinned--job"))
+    context = core_upgrade.upgrade_context(None, trusted_keys=[_PROJECT_KEY, _IDENTITY_KEY])
+
+    (item,) = project_member._plan_releases(ref, read_layered_seal(job_seal_path(payload)), context)
+
+    assert item.status == NOT_APPLICABLE and "unsigned seal" in item.reason

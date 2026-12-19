@@ -51,6 +51,8 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import MISSING, dataclass, field, fields, is_dataclass, replace
 from itertools import islice
 from pathlib import Path, PurePosixPath
@@ -141,10 +143,10 @@ class _CollectEnvironmentError(RuntimeError):
 
 if TYPE_CHECKING:
     import httk.core
-    from httk.core.project.sealing import Seal
+    from httk.core.project.sealing import LayeredSeal, Seal
 
     from .scaffold import WorkflowProvider
-    from .seals import Release
+    from .seals import Release, _Anchors
 
 
 def _core():
@@ -2206,7 +2208,7 @@ def _staged_inputs(record: JobRecord, run: httk.core.Run, taken: Mapping[str, ob
                 wanted[staged_path] = (PurePosixPath(staged_path), None, False)
     staging = {label: digests.get(relative.as_posix()) for label, (relative, _, _) in wanted.items()}
     seal = _usable_seal(record, "staged inputs are hashed") if any(staging.values()) else None
-    sealed = None if seal is None else _sealed_digests(seal)
+    sealed = None if seal is None else _sealed_digests(seal.seal)
     released = (
         {}
         if seal is None
@@ -2261,17 +2263,54 @@ def _importer() -> str:
     return f"httk-workflow {version('httk-workflow')}"
 
 
-def _usable_seal(record: JobRecord, consequence: str) -> Seal | None:
+@dataclass
+class _SealVerdicts:
+    """The job seal verdicts one collect run observed, for its command line's upgrade hint.
+
+    :param documents: ``(project root, verdict, verified signers, their algorithms)`` per job seal consulted.
+    :param anchors: The project and the trust snapshot (default anchors, policy and revoked keys) of each workspace
+        root, resolved once; ``None`` for a root whose anchors cannot be read.
+    """
+
+    documents: list[tuple[Path | None, str, tuple[str, ...], tuple[str, ...]]] = field(default_factory=list)
+    anchors: dict[Path, tuple[Path | None, _Anchors] | None] = field(default_factory=dict)
+
+
+#: Set by :func:`_observe_seal_verdicts` while a command line collects: job seals are then also verified against
+#: their workspace's trust anchors, and their verdicts recorded. Libraries never print or log the hint.
+_SEAL_VERDICTS: ContextVar[_SealVerdicts | None] = ContextVar("httk_workflow_seal_verdicts", default=None)
+
+
+@contextmanager
+def _observe_seal_verdicts() -> Iterator[list[tuple[Path | None, str, tuple[str, ...], tuple[str, ...]]]]:
+    """Record the verdict of every job seal collection consults, verified against its workspace's anchors.
+
+    The command line uses the verdicts for its one ``httk project upgrade`` hint; collection itself behaves alike.
+
+    :yields: The list ``(project root, verdict, verified signers, their algorithms)`` is appended to.
+    """
+
+    observed = _SealVerdicts()
+    token = _SEAL_VERDICTS.set(observed)
+    try:
+        yield observed.documents
+    finally:
+        _SEAL_VERDICTS.reset(token)
+
+
+def _usable_seal(record: JobRecord, consequence: str) -> LayeredSeal | None:
     """Return the job's seal, or ``None`` when it has none or it is not usable (logged with *consequence*).
 
     The seal sits in the trust domain of ``job.json``, so it is usable when its
     recorded body digest matches its body; a signature adds nothing there, but
-    a signed seal whose signatures do not verify is not used. A seal whose
-    signatures use an algorithm this installation cannot check is used by its
-    digests, with a warning, so its sealed provenance is not dropped.
+    a signed seal whose signatures (or signature layers) do not verify is not
+    used. A seal whose signatures use an algorithm this installation cannot
+    check is used by its digests, with a warning, so its sealed provenance is
+    not dropped.
     """
 
-    from .seals import _job_seal_bytes, _parse_job_seal, _seal_integrity, job_seal_path
+    from .projects import LegacyProjectError, discover_project
+    from .seals import _integrity_reasons, _job_seal_bytes, _parse_job_seal, _seal_check, _tree_anchors, job_seal_path
 
     try:
         data = _job_seal_bytes(record.payload)
@@ -2281,7 +2320,25 @@ def _usable_seal(record: JobRecord, consequence: str) -> Seal | None:
     except (ValueError, OSError) as exc:
         _LOGGER.info("%s: %s: the job seal is unreadable: %s", record.job_key, consequence, exc)
         return None
-    invalid, unverifiable = _seal_integrity(seal)
+    observed = _SEAL_VERDICTS.get()
+    root = record.workspace_root
+    if observed is not None and root not in observed.anchors:
+        try:
+            try:
+                project = discover_project(root)
+            except LegacyProjectError:
+                project = None
+            observed.anchors[root] = (project, _tree_anchors(root))
+        except (OSError, ValueError):
+            observed.anchors[root] = None  # no hint for a tree whose anchors cannot be read; collection goes on
+    anchors = None if observed is None else observed.anchors[root]
+    if observed is None or anchors is None:
+        verification = _seal_check(seal)
+    else:
+        project, snapshot = anchors
+        verification = _seal_check(seal, trusted_keys=snapshot.trusted, accepted_algorithms=snapshot.accepted)
+        observed.documents.append((project, verification.verdict, verification.signers, verification.signer_algorithms))
+    invalid, unverifiable = _integrity_reasons(verification)
     if invalid is not None:
         _LOGGER.info("%s: %s: the job seal is invalid: %s", record.job_key, consequence, invalid)
         return None
@@ -2294,7 +2351,7 @@ def _usable_seal(record: JobRecord, consequence: str) -> Seal | None:
     return seal
 
 
-def _valid_releases(record: JobRecord, seal: Seal, paths: Iterable[str]) -> dict[str, Release]:
+def _valid_releases(record: JobRecord, seal: LayeredSeal, paths: Iterable[str]) -> dict[str, Release]:
     """Return the job's valid release records of the missing files among *paths*, by released payload path.
 
     Records are authorized as ``workspace verify`` and ``job verify`` authorize them: under the default trust
@@ -2368,7 +2425,8 @@ def _relocations(record: JobRecord, url_prefix: str) -> tuple[tuple[str, str | N
         return ()
     seal = _usable_seal(record, "its released files are not relocated")
     relocations: list[tuple[str, str | None, str]] = []
-    sealed = [str(entry["path"]) for entry in seal.records if entry.get("type") == "file"] if seal is not None else []
+    records = () if seal is None else seal.seal.records
+    sealed = [str(entry["path"]) for entry in records if entry.get("type") == "file"]
     for path, release in ({} if seal is None else _valid_releases(record, seal, sealed)).items():
         moved = _released_file(record, release, PurePosixPath(path).name, path, logging.DEBUG)
         old = f"{url_prefix}/{record.payload_path.as_posix()}/{path}"

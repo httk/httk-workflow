@@ -136,8 +136,9 @@ CONTESTED_CALLERS: Mapping[str, frozenset[str]] = {
     "move_once": frozenset({"_kernel.py", "_daemon_state.py", "_daemon_client.py"}),
     # The daemon ledger's prepared anchors and the ledger itself.
     "publish_dir": frozenset({"_kernel.py", "_daemon_state.py"}),
-    # The daemon ledger's records and the client's signed request cache: one record per name, at most once.
-    "publish_record": frozenset({"_daemon_state.py", "_daemon_client.py"}),
+    # The daemon ledger's records, the daemon's key successions (one successor per key) and the client's signed
+    # request cache: one record per name, at most once.
+    "publish_record": frozenset({"_daemon_state.py", "_daemon_succession.py", "_daemon_client.py"}),
 }
 #: Who may create temporaries through ``tempfile``; none of them names an entry of the workspace protocol.
 TEMPFILE_CALLERS = frozenset(

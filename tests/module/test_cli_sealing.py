@@ -269,20 +269,27 @@ def test_job_verify_passes_content_to_the_job_seal_check(
 ) -> None:
     from httk.workflow import seals
 
-    project_root, _workspace, ref = _setup(tmp_path)
+    project_root, workspace, ref = _setup(tmp_path)
     assert command(["job", "seal", ref.job_id], _context(project_root)) == 0
-    calls: list[bool] = []
+    calls: list[tuple[bool, Path]] = []
     verify = seals.verify_job_seal
 
     def recording(
-        payload: Path, *, trusted_keys: list[str], content: bool, accepted_algorithms: object
+        payload: Path, *, trusted_keys: list[str], content: bool, accepted_algorithms: object, anchor_root: Path
     ) -> seals.SealVerification:
-        calls.append(content)
-        return verify(payload, trusted_keys=trusted_keys, content=content, accepted_algorithms=accepted_algorithms)  # type: ignore[arg-type]
+        calls.append((content, anchor_root))
+        return verify(
+            payload,
+            trusted_keys=trusted_keys,
+            content=content,
+            accepted_algorithms=accepted_algorithms,  # type: ignore[arg-type]
+            anchor_root=anchor_root,
+        )
 
     monkeypatch.setattr(seals, "verify_job_seal", recording)
     assert command(["job", "verify", *flags, ref.job_id], _context(project_root)) == 0
-    assert calls == [content]
+    # The job is verified under its workspace's trust snapshot, never its payload's nearest project.
+    assert calls == [(content, workspace.root)]
 
 
 def test_content_verification_refuses_a_project_root(tmp_path: Path) -> None:

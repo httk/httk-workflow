@@ -21,6 +21,7 @@ from httk.workflow._requests import (
     Drop,
     Effect,
     Eject,
+    Layer,
     Request,
     Seal,
     Unlock,
@@ -124,6 +125,7 @@ def _document(action: str, **extra: object) -> dict[str, object]:
         "set_workflow": {"workflow": "local:w2"},
         "override_step": {"step": "relax"},
         "eject": {"destination": "out"},
+        "layer": {"document": "seal.json", "layer": "{}", "expected_sha256": "0" * 64},
     }
     return {
         "format": "httk-workflow-request",
@@ -240,6 +242,9 @@ def test_restart_envelope_takes_only_force() -> None:
         ("set_workflow", "workflow"),
         ("override_step", "step"),
         ("eject", "destination"),
+        ("layer", "document"),
+        ("layer", "layer"),
+        ("layer", "expected_sha256"),
     ],
 )
 def test_action_options_are_required(action: str, missing: str) -> None:
@@ -304,6 +309,8 @@ def _expected(action: str, state: str) -> Effect:
         return Unseal(Release(state, 500)) if state == "succeeded" else Drop("")
     if action == "unlock":
         return Drop("") if state == "cancelled" else Unlock(Release(state, 500))
+    if action == "layer":
+        return Drop("")  # the table's job carries no seal; see test_a_layer_needs_a_sealed_succeeded_job
     return Defer()
 
 
@@ -335,6 +342,32 @@ def test_application_table(action: str, state: str) -> None:
         assert effect.reason == "the job is away at ?; recover it first"
     elif isinstance(effect, Drop) and action in ("continue", "restart", "override_step"):
         assert effect.reason == f"{action} applies to failed or paused jobs, not {state}"
+
+
+@pytest.mark.parametrize(
+    ("document", "digest"),
+    [("../seal.json", "0" * 64), ("releases/x.json", "0" * 64), ("seal.json", "0" * 63), ("seal.json", "A" * 64)],
+)
+def test_a_layer_request_names_a_job_document_and_its_exact_digest(document: str, digest: str) -> None:
+    with pytest.raises(FormatError):
+        validate_envelope(_document("layer", document=document, expected_sha256=digest))
+    validate_envelope(_document("layer", document=f"releases/{'f' * 64}.json"))
+
+
+def test_a_layer_needs_a_sealed_succeeded_job() -> None:
+    sealed = StateDoc.empty(JOB_ID).updated(seal={"sha256": "a" * 64})
+    request = _request("layer")
+    new, effect = apply(_job(), sealed, "succeeded", 500, request)
+    assert isinstance(effect, Layer)
+    assert (effect.document, effect.layer, effect.expected_sha256) == ("seal.json", "{}", "0" * 64)
+    assert effect.release == Release("succeeded", 500, (request.request_id,))
+    assert new.history_tail[-1]["event"] == "request_applied"
+    for doc, state, reason in (
+        (sealed.updated(seal={"released": True}), "succeeded", "the job is not sealed"),
+        (sealed, "failed", "only the documents of succeeded jobs are layered, not failed"),
+    ):
+        _, effect = apply(_job(), doc, state, 500, _request("layer"))
+        assert isinstance(effect, Drop) and effect.reason == reason
 
 
 @pytest.mark.parametrize("action", ACTIONS)

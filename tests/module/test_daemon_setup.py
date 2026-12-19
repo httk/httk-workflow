@@ -8,8 +8,9 @@ import os
 import subprocess
 import sys
 import threading
+from collections.abc import Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -17,6 +18,7 @@ import pytest
 from httk.core.crypto import (
     MLDSA87_ED448_SHAKE256,
     SIGNATURE_ALGORITHMS,
+    PublicKey,
     generate_private_key,
     signature_algorithm_available,
 )
@@ -24,6 +26,7 @@ from httk.core.identity import identity_public_key
 
 from httk.workflow import (
     _daemon_cli,
+    _daemon_document,
     _daemon_policy,
     _daemon_service,
     _daemon_setup,
@@ -240,6 +243,8 @@ def test_initialize_freezes_slurm_launchers_and_publishes_the_daemon_document(
         },
         "request_max_age": 3600,
         "signature_algorithms": _interpreter_algorithms(),
+        "key_rotation": True,
+        "accepted_keys": [PublicKey.from_text(AUTHORIZED_KEY).fingerprint],
     }
     assert _active(layout) == snapshot
     configuration = policy.daemon / "configuration.json"
@@ -258,6 +263,7 @@ def test_initialize_freezes_slurm_launchers_and_publishes_the_daemon_document(
         "slurm_conf": None,
         "max_submissions": 128,
         "force": False,
+        "key_rotation": True,
     }
     with pytest.raises(ValueError, match=f"daemon directory already exists: {policy.daemon}"):
         _initialize(layout, "small")
@@ -839,7 +845,13 @@ class _Gateway(SlurmGateway):
         pass
 
     def submit(
-        self, launcher: ApprovedLauncher, handle: str, *, operator_key: str, time_limit: str | None = None
+        self,
+        launcher: ApprovedLauncher,
+        handle: str,
+        *,
+        operator_key: str,
+        time_limit: str | None = None,
+        predecessors: Sequence[str] = (),
     ) -> Submission:
         self.submissions.append(handle)
         return Submission(str(41 + len(self.submissions)), self.policy.cluster)
@@ -1011,16 +1023,17 @@ def test_show_prints_the_enrollment_and_the_configuration(tmp_path: Path, capsys
     workspace = str(layout.workspace.root)
     assert _daemon_cli.command(["show", workspace], program="httk") == 0
     lines = capsys.readouterr().out.splitlines()
-    assert lines[:6] == [
+    assert lines[:7] == [
         f"workspace: {layout.workspace.root}",
         f"workspace_id: {policy.workspace_id}",
         f"enrollment_id: {policy.enrollment_id}",
         f"exchange: {layout.exchange}",
         f"daemon: {policy.daemon}",
         "cluster: test-cluster",
+        "key_rotation_active: true",
     ]
-    assert lines[6:8] == ["launchers=small,large", f"authorized_keys={AUTHORIZED_KEY}"]
-    assert lines[-4:] == ["sacct=", "slurm_conf=", "max_submissions=128", "force=false"]
+    assert lines[7:9] == ["launchers=small,large", f"authorized_keys={AUTHORIZED_KEY}"]
+    assert lines[-5:] == ["sacct=", "slurm_conf=", "max_submissions=128", "force=false", "key_rotation=true"]
     assert _daemon_cli.command(["show", workspace, "--json"], program="httk") == 0
     document = json.loads(capsys.readouterr().out)
     assert document == _daemon_setup.describe(layout.workspace.root)
@@ -1438,12 +1451,12 @@ def test_daemon_document_is_bounded_before_anything_is_activated(
     document = (layout.exchange / "daemon.json").read_bytes()
     active = _active(layout)
     _configure(layout, ("set", "max_submissions=3"))
-    monkeypatch.setattr(_daemon_setup, "MAX_DAEMON_DOCUMENT_BYTES", len(document) - 1)
+    monkeypatch.setattr(_daemon_document, "MAX_DAEMON_DOCUMENT_BYTES", len(document) - 1)
     with pytest.raises(ValueError, match=f"daemon.json would be {len(document)} bytes, more than the"):
         _activate(layout)
     # Refused before the changed configuration was activated.
     assert _active(layout) == active and (layout.exchange / "daemon.json").read_bytes() == document
-    monkeypatch.setattr(_daemon_setup, "MAX_DAEMON_DOCUMENT_BYTES", len(document))
+    monkeypatch.setattr(_daemon_document, "MAX_DAEMON_DOCUMENT_BYTES", len(document))
     assert _activate(layout) != active
 
 
@@ -1451,7 +1464,7 @@ def test_an_oversized_daemon_document_refuses_init_before_anything_is_created(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     layout = _layout(tmp_path)
-    monkeypatch.setattr(_daemon_setup, "MAX_DAEMON_DOCUMENT_BYTES", 512)
+    monkeypatch.setattr(_daemon_document, "MAX_DAEMON_DOCUMENT_BYTES", 512)
     with pytest.raises(ValueError, match="daemon.json would be .* bytes, more than the 512 clients read"):
         _initialize(layout, "small")
     assert not os.path.lexists(_state(layout)) and not os.path.lexists(layout.exchange)
@@ -1700,3 +1713,391 @@ def test_an_interpreter_with_another_service_protocol_refuses_init_before_anythi
     with pytest.raises(ValueError, match=r"runs a daemon service of protocol version .*, not 5; install this version"):
         _initialize(layout, "small", changes=[("set", f"python={python}")])
     assert not os.path.lexists(_state(layout)) and "exchange" not in Workspace(layout.workspace.root).extensions
+
+
+def test_the_operator_declares_and_clears_successions_and_activation_prunes_them(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    layout = _layout(tmp_path)
+    _initialize(layout, "small")
+    root = layout.workspace.root
+    third = "ed25519:" + base64.b64encode(b"\x05" * 32).decode("ascii")
+    old_fp, new_fp, third_fp = (PublicKey.from_text(key).fingerprint for key in (AUTHORIZED_KEY, OTHER_KEY, third))
+
+    def accepted() -> list[str]:
+        return json.loads((layout.exchange / "daemon.json").read_bytes())["accepted_keys"]
+
+    assert accepted() == [old_fp]
+    assert _daemon_cli.command(["succession", "add", AUTHORIZED_KEY, OTHER_KEY, str(root)], program="httk") == 0
+    assert f"succession: {old_fp} -> {new_fp} (operator)" in capsys.readouterr().out.splitlines()
+    assert accepted() == [new_fp]
+    assert _daemon_setup.describe(root)["successions"] == [
+        {"old": old_fp, "new": new_fp, "by": "operator", "inert": False, "conflict": False}
+    ]
+    with pytest.raises(ValueError, match="was rotated to .* already"):
+        _daemon_setup.add_succession(root, old_fp, third)
+    with pytest.raises(ValueError, match="is no key the daemon knows"):
+        _daemon_setup.add_succession(root, third_fp, old_fp)
+
+    # Removing the chain's root and activating prunes the chain; listing the root again does not revive it.
+    _configure(layout, ("add", f"authorized_keys={third}"), ("remove", f"authorized_keys={AUTHORIZED_KEY}"))
+    _activate(layout)
+    assert _daemon_setup.describe(root)["successions"] == [] and accepted() == [third_fp]
+    _configure(layout, ("add", f"authorized_keys={AUTHORIZED_KEY}"))
+    _activate(layout)
+    assert accepted() == [third_fp, old_fp]
+
+    _daemon_setup.add_succession(root, third, OTHER_KEY)
+    assert accepted() == [old_fp, new_fp]
+    assert _daemon_cli.command(["succession", "clear", third_fp, str(root), "--json"], program="httk") == 0
+    assert json.loads(capsys.readouterr().out)["successions"] == [] and accepted() == [third_fp, old_fp]
+    with pytest.raises(ValueError, match="is no key the daemon knows"):
+        _daemon_setup.remove_succession(root, third_fp)
+
+
+def test_an_activation_interrupted_before_pruning_revives_no_succession(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    layout = _layout(tmp_path)
+    _initialize(layout, "small")
+    root = layout.workspace.root
+    third = "ed25519:" + base64.b64encode(b"\x05" * 32).decode("ascii")
+    old_fp, new_fp, third_fp = (PublicKey.from_text(key).fingerprint for key in (AUTHORIZED_KEY, OTHER_KEY, third))
+
+    def accepted() -> list[str]:
+        return json.loads((layout.exchange / "daemon.json").read_bytes())["accepted_keys"]
+
+    _daemon_setup.add_succession(root, AUTHORIZED_KEY, OTHER_KEY)
+    first = load_policy(_active(layout)).listings[AUTHORIZED_KEY]
+
+    def crash(*_args: object) -> None:
+        raise OSError("crashed before pruning")
+
+    # Remove the chain's root; the activation publishes the new snapshot and crashes before it prunes.
+    prune = _daemon_setup.prune_successions
+    monkeypatch.setattr(_daemon_setup, "prune_successions", crash)
+    _configure(layout, ("add", f"authorized_keys={third}"), ("remove", f"authorized_keys={AUTHORIZED_KEY}"))
+    with pytest.raises(OSError, match="crashed before pruning"):
+        _activate(layout)
+    assert load_policy(_active(layout)).authorized_keys == (third,)
+    # Listing the root again (pruning still failing) starts a new listing: the old chain stays inert.
+    _configure(layout, ("add", f"authorized_keys={AUTHORIZED_KEY}"))
+    with pytest.raises(OSError, match="crashed before pruning"):
+        _activate(layout)
+    relisted = load_policy(_active(layout))
+    assert relisted.listings[AUTHORIZED_KEY] != first
+    assert _daemon_setup.describe(root)["successions"] == [
+        {"old": old_fp, "new": new_fp, "by": "operator", "inert": True, "conflict": False}
+    ]
+    assert _daemon_cli._render(_daemon_setup.describe(root)).count("(operator, inert)") == 1
+    # The next activation that prunes removes it; the daemon.json it writes accepts the root itself.
+    monkeypatch.setattr(_daemon_setup, "prune_successions", prune)
+    _activate(layout)
+    assert _daemon_setup.describe(root)["successions"] == [] and accepted() == [third_fp, old_fp]
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("separately", [True, False], ids=["two-activations", "one-activation"])
+def test_listing_a_retired_key_then_removing_its_root_keeps_it_retired(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, separately: bool
+) -> None:
+    """Fable MINOR-1: a -> b -> c under a's listing; listing b, then removing a (in two activations or one), keeps
+    b retired and c accepted, and the activation that ends a -> b says so."""
+
+    layout = _layout(tmp_path)
+    _initialize(layout, "small")
+    root = layout.workspace.root
+    third = "ed25519:" + base64.b64encode(b"\x05" * 32).decode("ascii")
+    old_fp, new_fp, third_fp = (PublicKey.from_text(key).fingerprint for key in (AUTHORIZED_KEY, OTHER_KEY, third))
+
+    def accepted() -> list[str]:
+        return json.loads((layout.exchange / "daemon.json").read_bytes())["accepted_keys"]
+
+    _daemon_setup.add_succession(root, AUTHORIZED_KEY, OTHER_KEY)
+    _daemon_setup.add_succession(root, OTHER_KEY, third)
+    assert accepted() == [third_fp]
+    _configure(layout, ("add", f"authorized_keys={OTHER_KEY}"))
+    if separately:
+        _activate(layout)
+        # Listed directly, b stays retired: its succession now also carries b's own listing.
+        assert accepted() == [third_fp]
+    with caplog.at_level("WARNING", logger="httk.workflow._daemon_setup"):
+        _configure(layout, ("remove", f"authorized_keys={AUTHORIZED_KEY}"))
+        _activate(layout)
+    assert accepted() == [third_fp]
+    active = load_policy(_active(layout))
+    assert active.authorized_keys == (OTHER_KEY,)
+    from httk.workflow._daemon_succession import read_successions
+
+    successions = read_successions(active.broker)
+    assert (
+        successions.retired(OTHER_KEY, active.listings) and successions.successor(OTHER_KEY, active.listings) == third
+    )
+    assert f"the succession {old_fp} -> {new_fp} ends with this activation" in caplog.text
+    # The pruning removed a -> b and the record b -> c was carried by; only b -> c's twin under b's listing stays.
+    assert [
+        (item["old"], item["new"])
+        for item in cast(list[dict[str, object]], _daemon_setup.describe(root)["successions"])
+    ] == [(new_fp, third_fp)]
+
+
+def test_a_rotation_recorded_between_carrying_and_publishing_is_carried_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex B1: a -> b recorded; an activation replaces a with b. A broker still serving the earlier policy records
+    b -> c under a's listing after the activation carried the successions over and before it publishes (its
+    postcheck still sees the earlier policy): the activation carries it over after publishing, so b stays retired
+    and c accepted."""
+
+    from httk.workflow._daemon_succession import Succession, read_successions, record_succession
+
+    layout = _layout(tmp_path)
+    _initialize(layout, "small")
+    root = layout.workspace.root
+    third = "ed25519:" + base64.b64encode(b"\x05" * 32).decode("ascii")
+    _daemon_setup.add_succession(root, AUTHORIZED_KEY, OTHER_KEY)
+    earlier = load_policy(_active(layout))
+    publish = _daemon_setup._publish
+
+    def rotated_meanwhile(policy: Policy) -> Path:
+        record_succession(earlier.broker, Succession(OTHER_KEY, third, (earlier.listings[AUTHORIZED_KEY],)))
+        return publish(policy)
+
+    monkeypatch.setattr(_daemon_setup, "_publish", rotated_meanwhile)
+    _configure(layout, ("add", f"authorized_keys={OTHER_KEY}"), ("remove", f"authorized_keys={AUTHORIZED_KEY}"))
+    _activate(layout)
+    active = load_policy(_active(layout))
+    successions = read_successions(active.broker)
+    assert active.authorized_keys == (OTHER_KEY,)
+    assert successions.retired(OTHER_KEY, active.listings) and successions.accepted(active.listings) == (third,)
+    assert json.loads((layout.exchange / "daemon.json").read_bytes())["accepted_keys"] == [
+        PublicKey.from_text(third).fingerprint
+    ]
+
+
+@_COMPOSITE
+def test_activation_refuses_a_carried_chain_tip_its_interpreter_cannot_verify(tmp_path: Path) -> None:
+    """Codex M1: a -> b -> c with c composite; a reload that replaces a with b and selects an Ed25519-only
+    interpreter carries b -> c over, so c would be accepted: the preflight refuses before anything is published."""
+
+    layout = _layout(tmp_path)
+    ed25519_only = _fake_python(tmp_path / "service" / "python3", ["ed25519"])
+    _initialize(layout, "small", changes=[("set", f"python={ed25519_only}")])
+    _configure(layout, ("set", f"python={_daemon_setup._running_python()}"))
+    _activate(layout)
+    root = layout.workspace.root
+    composite = generate_private_key(MLDSA87_ED448_SHAKE256).public_key.text
+    _daemon_setup.add_succession(root, AUTHORIZED_KEY, OTHER_KEY)
+    _daemon_setup.add_succession(root, OTHER_KEY, composite)
+    active, document = _active(layout), (layout.exchange / "daemon.json").read_bytes()
+    _configure(
+        layout,
+        ("set", f"python={ed25519_only}"),
+        ("add", f"authorized_keys={OTHER_KEY}"),
+        ("remove", f"authorized_keys={AUTHORIZED_KEY}"),
+    )
+    with pytest.raises(
+        ValueError,
+        match=rf"cannot verify the requests of the {MLDSA87_ED448_SHAKE256} keys that successions made acceptable "
+        r"\(it supports ed25519\).*httk daemon succession clear",
+    ):
+        _activate(layout)
+    assert _active(layout) == active and (layout.exchange / "daemon.json").read_bytes() == document
+    from httk.workflow._daemon_succession import read_successions
+
+    assert len(read_successions(load_policy(active).broker).records) == 2  # nothing was carried
+
+
+def test_a_declaration_the_policy_activated_meanwhile_does_not_honour_is_withdrawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex B1 for the operator: b -> c declared under a's listing while an activation that replaces a with b
+    publishes (after its carrying read the records) is withdrawn, never left for the pruning to drop."""
+
+    from httk.workflow._daemon_succession import read_successions
+
+    layout = _layout(tmp_path)
+    _initialize(layout, "small")
+    root = layout.workspace.root
+    third = "ed25519:" + base64.b64encode(b"\x05" * 32).decode("ascii")
+    _daemon_setup.add_succession(root, AUTHORIZED_KEY, OTHER_KEY)
+    record = _daemon_setup.record_succession
+
+    def reloaded_meanwhile(state: Path, succession: object) -> object:
+        # The activation's carrying (before and after it publishes) reads the records before this one lands; its
+        # pruning, which would make the declaration unsound under the earlier policy too, has not run yet.
+        with monkeypatch.context() as patch:
+            patch.setattr(_daemon_setup, "_prune", lambda _workspace: None)
+            _configure(layout, ("add", f"authorized_keys={OTHER_KEY}"), ("remove", f"authorized_keys={AUTHORIZED_KEY}"))
+            _activate(layout)
+        return record(state, succession)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_daemon_setup, "record_succession", reloaded_meanwhile)
+    with pytest.raises(ValueError, match="does not honour it, so it was withdrawn; declare it again"):
+        _daemon_setup.add_succession(root, OTHER_KEY, third)
+    monkeypatch.setattr(_daemon_setup, "record_succession", record)
+    active = load_policy(_active(layout))
+    successions = read_successions(active.broker)
+    assert (
+        successions.accepted(active.listings) == (OTHER_KEY,)
+        and successions.successor(OTHER_KEY, active.listings) is None
+    )
+    # Declared again under the policy active now, it holds.
+    _daemon_setup.add_succession(root, OTHER_KEY, third)
+    assert read_successions(active.broker).accepted(active.listings) == (third,)
+
+
+def test_a_delayed_operator_command_publishes_the_active_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex m1: a succession declaration delayed across an activation writes daemon.json from the policy active
+    when it writes, never mixing the earlier policy's keys with the later digest."""
+
+    layout = _layout(tmp_path)
+    _initialize(layout, "small")
+    root = layout.workspace.root
+    third = "ed25519:" + base64.b64encode(b"\x05" * 32).decode("ascii")
+    record = _daemon_setup.record_succession
+
+    def reloaded_meanwhile(state: Path, succession: object) -> object:
+        recorded = record(state, succession)  # type: ignore[arg-type]
+        _configure(layout, ("add", f"authorized_keys={third}"))
+        _activate(layout)
+        return recorded
+
+    monkeypatch.setattr(_daemon_setup, "record_succession", reloaded_meanwhile)
+    _daemon_setup.add_succession(root, AUTHORIZED_KEY, OTHER_KEY)
+    document = json.loads((layout.exchange / "daemon.json").read_bytes())
+    snapshot, digest = read_active_snapshot(_state(layout))
+    assert document["configuration_digest"] == digest
+    assert document["accepted_keys"] == [PublicKey.from_text(key).fingerprint for key in (third, OTHER_KEY)]
+    assert load_policy(snapshot).authorized_keys == (AUTHORIZED_KEY, third)
+
+
+def test_clearing_a_succession_names_the_managers_its_successors_still_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    layout = _layout(tmp_path)
+    _initialize(layout, "small")
+    root = layout.workspace.root
+    _daemon_setup.add_succession(root, AUTHORIZED_KEY, OTHER_KEY)
+    asked: list[set[str]] = []
+
+    def unfinished(_policy: Policy, keys: set[str]) -> list[str]:
+        asked.append(set(keys))
+        return ["0123456789abcdef0123456789abcdef (Slurm job 42)"]
+
+    monkeypatch.setattr(_daemon_setup, "_unfinished_starts", unfinished)
+    with caplog.at_level("WARNING", logger="httk.workflow._daemon_setup"):
+        _daemon_setup.remove_succession(root, AUTHORIZED_KEY)
+    assert asked == [{OTHER_KEY}]
+    assert "0123456789abcdef0123456789abcdef (Slurm job 42), started by a successor of" in caplog.text
+    assert "claims its jobs until it ends" in caplog.text
+
+
+def test_an_interrupted_clear_is_shown_blocks_declarations_and_is_completed_by_its_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """AUTHORIZED_KEY -> OTHER_KEY -> third; the clear of OTHER_KEY crashes before its ``cleared`` marker. Until it is
+    rerun, ``daemon show`` lists it and no succession of OTHER_KEY is declared; rerunning it by the fingerprint (no
+    record names OTHER_KEY as rotated any more) completes it, and a declaration afterwards survives a reload."""
+
+    from httk.workflow import _daemon_succession
+
+    layout = _layout(tmp_path)
+    _initialize(layout, "small")
+    root = layout.workspace.root
+    third, fourth = ("ed25519:" + base64.b64encode(bytes([value]) * 32).decode("ascii") for value in (5, 6))
+    other_fp, fourth_fp = (PublicKey.from_text(key).fingerprint for key in (OTHER_KEY, fourth))
+    _daemon_setup.add_succession(root, AUTHORIZED_KEY, OTHER_KEY)
+    _daemon_setup.add_succession(root, OTHER_KEY, third)
+    mark = _daemon_succession._mark
+
+    def crashing(directory: Path, kind: str, digits: str, nonce: str) -> None:
+        if kind == "cleared":
+            raise OSError("crashed before the cleared marker")
+        mark(directory, kind, digits, nonce)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_daemon_succession, "_mark", crashing)
+        with pytest.raises(OSError, match="crashed before the cleared marker"):
+            _daemon_setup.remove_succession(root, OTHER_KEY)
+    description = _daemon_setup.describe(root)
+    assert description["pending_clearings"] == [other_fp]
+    assert (
+        f"clearing pending: {other_fp} (an interrupted succession clear: rerun httk daemon succession clear "
+        f"{other_fp} {root})" in _daemon_cli._render(description).splitlines()
+    )
+    with pytest.raises(ValueError, match=r"a clearing of this key is under way; rerun httk daemon succession clear"):
+        _daemon_setup.add_succession(root, OTHER_KEY, fourth)
+
+    assert _daemon_cli.command(["succession", "clear", other_fp, str(root)], program="httk") == 0
+    output = capsys.readouterr().out.splitlines()
+    assert output[0] == f"completed the interrupted clear of {other_fp}"
+    assert not any(line.startswith("clearing pending") for line in output)
+    assert _daemon_setup.describe(root)["pending_clearings"] == []
+    with pytest.raises(ValueError, match="is no key the daemon knows"):
+        _daemon_setup.remove_succession(root, other_fp)
+
+    # Declared once the clearing is done, the succession is carried across a reload that lists OTHER_KEY alone.
+    _daemon_setup.add_succession(root, OTHER_KEY, fourth)
+    _configure(layout, ("add", f"authorized_keys={OTHER_KEY}"), ("remove", f"authorized_keys={AUTHORIZED_KEY}"))
+    _activate(layout)
+    assert json.loads((layout.exchange / "daemon.json").read_bytes())["accepted_keys"] == [fourth_fp]
+
+
+def test_succession_tools_need_a_version_7_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    layout = _layout(tmp_path)
+    _initialize(layout, "small")
+    active = load_policy(_active(layout))
+    v6 = replace(active, key_rotation=None, key_epochs=None)
+    monkeypatch.setattr(_daemon_setup, "_active", lambda _workspace: (_active(layout), v6, "0" * 64))
+    with pytest.raises(ValueError, match="predates key successions"):
+        _daemon_setup.add_succession(layout.workspace.root, AUTHORIZED_KEY, OTHER_KEY)
+
+
+def test_the_operator_cannot_reconnect_a_retired_tail_and_a_stale_prune_keeps_live_records(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from httk.workflow._daemon_succession import Succession, read_successions, record_succession
+
+    layout = _layout(tmp_path)
+    _initialize(layout, "small")
+    root = layout.workspace.root
+    third, fourth = ("ed25519:" + base64.b64encode(bytes([value]) * 32).decode("ascii") for value in (5, 6))
+    _daemon_setup.add_succession(root, AUTHORIZED_KEY, OTHER_KEY)
+    _daemon_setup.add_succession(root, OTHER_KEY, third)
+    _daemon_setup.remove_succession(root, AUTHORIZED_KEY)
+    # OTHER_KEY -> third is still live (its listing continues): OTHER_KEY is retired, and nothing reconnects it.
+    with pytest.raises(ValueError, match="NEW .* was rotated to .* already"):
+        _daemon_setup.add_succession(root, AUTHORIZED_KEY, OTHER_KEY)
+    active = load_policy(_active(layout))
+    # An activation that compiled a policy without AUTHORIZED_KEY and was delayed prunes by the active policy.
+    stale = replace(active, authorized_keys=(fourth,), key_epochs=("f" * 32,))
+    assert read_successions(active.broker).inert(stale.listings) != ()
+    _daemon_setup._prune(root)
+    assert len(read_successions(active.broker).records) == 1
+    # A conflict (two live successors of one key) is shown, and honours neither.
+    record_succession(active.broker, Succession(AUTHORIZED_KEY, fourth, (active.listings[AUTHORIZED_KEY],)))
+    record_succession(active.broker, Succession(AUTHORIZED_KEY, third, (active.listings[AUTHORIZED_KEY], "e" * 32)))
+    description = _daemon_setup.describe(root)
+    conflicts = [item for item in cast(list[dict[str, object]], description["successions"]) if item["conflict"]]
+    assert len(conflicts) == 2
+    assert _daemon_cli._render(description).count("(operator, conflict)") == 2
+    assert _daemon_setup._accepted(active) == ()
+    capsys.readouterr()
+
+
+def test_a_configuration_saved_before_key_rotation_reads_it_as_on(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    _initialize(layout, "small")
+    stored = layout.workspace.root / ".httk-workspace" / "daemon" / "configuration.json"
+    document = json.loads(stored.read_bytes())
+    del document["key_rotation"]
+    stored.write_text(json.dumps(document), encoding="utf-8")
+    configuration = _daemon_setup.describe(layout.workspace.root)["configuration"]
+    assert isinstance(configuration, dict) and configuration["key_rotation"] is True
+    _configure(layout, ("set", "key_rotation=false"))
+    _activate(layout)
+    assert json.loads((layout.exchange / "daemon.json").read_bytes())["key_rotation"] is False
+    assert _daemon_setup.describe(layout.workspace.root)["key_rotation_active"] is False

@@ -123,6 +123,7 @@ _PERMITTED = {
     "manager_status": frozenset({"status", "refused"}),
     "cancel_manager": frozenset({"cancel_requested", "refused"}),
     "job_request": frozenset({"applied", "queued", "refused", "uncertain"}),
+    "rotate_key": frozenset({"rotated", "refused"}),
 }
 
 
@@ -670,6 +671,12 @@ class Ledger:
             return Decision(kind, nonce, reason=middle)
         except ValueError as exc:
             raise LedgerError(f"invalid stored decision in {anchor}: {exc}") from exc
+
+    @property
+    def directory(self) -> Path:
+        """The broker's state directory that holds the ledger, and the daemon's other durable state beside it."""
+
+        return self._root.parent
 
     def lookup_request(self, request_id: str) -> Entry | None:
         """Return one durable request without admitting or changing anything.

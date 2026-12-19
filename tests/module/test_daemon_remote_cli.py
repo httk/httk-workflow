@@ -12,6 +12,7 @@ from typing import cast
 
 import pytest
 from httk.core.cli import CLIContext
+from httk.core.crypto import PublicKey
 from httk.core.identity import add_identity, identity_public_key
 
 from httk.workflow._daemon_auth import sign_response
@@ -23,6 +24,14 @@ WORKSPACE_ID = "12345678-1234-4234-8234-123456789abc"
 ENROLLMENT_ID = "a" * 32
 CONFIGURATION_DIGEST = "b" * 64
 ACTIVE_CONFIGURATION_DIGEST = "a" * 64
+
+
+def _default_fingerprint() -> str:
+    """The fingerprint of the default identity's default key: the key the daemon fixture accepts."""
+
+    key = identity_public_key()
+    assert key is not None
+    return PublicKey.from_text(key).fingerprint
 
 
 def _write_exchange(exchange: Path, public_key: str, **changes: object) -> Path:
@@ -50,6 +59,8 @@ def _write_exchange(exchange: Path, public_key: str, **changes: object) -> Path:
         },
         "request_max_age": 1800,
         "signature_algorithms": ["ed25519", "mldsa87-ed448-shake256"],
+        "key_rotation": True,
+        "accepted_keys": [_default_fingerprint()],
     }
     document.update(changes)
     (exchange / "daemon.json").write_text(json.dumps(document, sort_keys=True, separators=(",", ":")), encoding="utf-8")

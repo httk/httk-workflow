@@ -60,6 +60,8 @@ def _endpoint(tmp_path: Path) -> Endpoint:
         "configurations": {"cpu": {"digest": CONFIGURATION_DIGEST, "settings": {}}},
         "request_max_age": 3600,
         "signature_algorithms": ["ed25519", "mldsa87-ed448-shake256"],
+        "key_rotation": True,
+        "accepted_keys": [],
     }
     (exchange / "daemon.json").write_text(json.dumps(document, sort_keys=True, separators=(",", ":")), encoding="utf-8")
     return Endpoint(exchange, WORKSPACE_ID, ENROLLMENT_ID, public_key)

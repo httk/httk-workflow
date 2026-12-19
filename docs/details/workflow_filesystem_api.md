@@ -159,7 +159,7 @@ dotted names to JSON scalars; the protocol reads `seal.succeeded`, `seal.keys`,
 | `waiting` | A parent waiting for its join to be decided. |
 | `paused` | Stopped until an operator request (`continue`, `restart`, `override_step`, `delete`, ...). |
 | `failed` | Ended with a failure; `continue`, `restart` and `override_step` revive it; a parent failed at its wait keeps `join` and `continue` reopens it. |
-| `succeeded` | Ended successfully; never changed by the protocol until `job unseal`, or unless the job is unlocked (§Unlocked jobs). |
+| `succeeded` | Ended successfully; never changed by the protocol until `job unseal`, or unless the job is unlocked (§Unlocked jobs). A `layer` request only appends a signature layer to its seal or a release record, which changes no payload byte and no binding. |
 | `cancelled` | Cancelled by a request. |
 | `away` | An inert away copy of a job that `push` or `job move --keep` moved elsewhere; never runs, only `job delete` or `job recover` act on it. |
 
@@ -1757,7 +1757,7 @@ version 3, strict, at most 64 KiB:
 | `format`, `format_version` | yes | `"httk-workflow-request"`, `3` |
 | `request_id`, `job_id` | yes | UUIDs; the file name MUST be `<job_id>.<request_id>.json`. |
 | `placement` | yes | The job's placement, a hint for locating it. |
-| `action` | yes | `cancel`, `pause`, `continue`, `restart`, `override_step`, `set_priority`, `set_budget`, `set_workflow`, `detach`, `unlock`, `eject`, `delete`, `seal` or `unseal`. |
+| `action` | yes | `cancel`, `pause`, `continue`, `restart`, `override_step`, `set_priority`, `set_budget`, `set_workflow`, `detach`, `unlock`, `eject`, `delete`, `seal`, `unseal` or `layer`. |
 | `operator`, `reason`, `created_at` | yes | Attribution and ordering. |
 | `priority` | `set_priority` only, required | 0–999. |
 | `budget` | `set_budget` only, required | An object with the shape of `budget_override`: a non-empty subset of `maximum_attempts_per_activation`, `maximum_total_attempts` and `maximum_activations`, each an integer of at least 1 or `null` (lifted). |
@@ -1768,6 +1768,9 @@ version 3, strict, at most 64 KiB:
 | `force` | `continue`, `restart`, `override_step`; only `true` | Accept the revival hazard. |
 | `keep_budget` | `continue`, `restart`, `override_step`; only `true` | Keep the effective retry limits: do not restore the declared allowance (§Application). |
 | `tree` | `eject` only; only `true` | Eject the job's descendants with it. |
+| `document` | `layer` only, required | `seal.json` or `releases/<64 hex>.json`, relative to the payload's `.httk-job/`. |
+| `layer` | `layer` only, required | The canonical signature layer line to append, without its newline. |
+| `expected_sha256` | `layer` only, required | The SHA-256 of the exact document bytes the layer countersigns. |
 | `operator_key`, `signature` | both or neither | An *httk* identity signature, for attribution. An unsigned request applies; one whose signature does not verify is malformed. |
 
 A malformed request stays in place and is quarantined by `gc` after a day, as
@@ -1781,9 +1784,9 @@ runs, only a `cancel` acts at once: the attempt and its launches are stopped
 (`SIGTERM`, then `SIGKILL` after the cancel grace) and the job commits as
 `cancelled`; other requests wait for the boundary. An unowned job, located at
 the request's placement, is claimed, reconciled (which applies the requests)
-and released. The request verbs, `job delete`, `job seal`, `job unseal`, `job detach` and
-`job unlock` apply their requests at once, as a CLI owner, when the job is
-unowned.
+and released. The request verbs, `job delete`, `job seal`, `job unseal`, `job detach`,
+`job unlock` and `project upgrade` (its `layer` requests) apply their requests
+at once, as a CLI owner, when the job is unowned.
 
 Requests apply in the order of their `created_at` instants (a time without a
 zone counts as UTC), then by request id. Each request is
@@ -1806,6 +1809,7 @@ at and the request, giving the new document and one effect:
 | `delete` | terminal or `paused`; a succeeded job only after `unseal` (not needed when it is unlocked); no non-terminal parent waits on it | `Discard`: the job directory, its request files and (for an exchange root) its index entry are removed |
 | `seal` | `succeeded` without a seal digest; refused for an unlocked job | `Seal`: seal the payload, record `seal`, release back |
 | `unseal` | `succeeded`, not yet released | `Unseal`: record `seal: {released: true, ...}`, remove `.httk-job/seal.json`, release back |
+| `layer` | `succeeded`, sealed (a seal digest, not released), not unlocked | `Layer`: append the layer to the document only while it holds exactly `expected_sha256`, the seal's base is the one `state.json` binds, a release record amends that seal and still covers a missing sealed file, and the result verifies; the owner opens the document from the workspace root without following a link, and one request carries one layer. Otherwise the request is dropped with the reason (`httk project upgrade`, §Sealing). Release back |
 
 **Restoring the declared allowance:** unless it carries `keep_budget`, a
 `continue`, `restart` or `override_step` first merges into `budget_override`,
@@ -2441,7 +2445,10 @@ wherever the job moves. It is written at
 commit step 5 for a `succeed` when the job's `seal_succeeded`, or else the
 `seal.succeeded` setting (default on), asks for it; keys come from the
 `seal.keys` setting (default `project,identity`), and with no key the seal is
-unsigned. A succeeded job without a seal records `seal: {disabled: true}`;
+unsigned; a key there that cannot sign (an identity selector that resolves no
+key, an absent seed file, a key of an algorithm that cannot sign here, a key
+designated twice, a project key that is no longer the pin) is left out with a
+warning (a `seal` request with one is dropped with the reason instead). A succeeded job without a seal records `seal: {disabled: true}`;
 so does a succeeded unlocked job, which is never sealed.
 
 **The authority is `state.json`:** `seal.sha256` is the digest of the seal

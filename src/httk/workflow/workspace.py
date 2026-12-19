@@ -124,6 +124,36 @@ def _validate_io_sync_errors(value: object) -> object:
     return value
 
 
+#: The setting naming the refs of the keys that sign this workspace's seals.
+SEAL_KEYS = "seal.keys"
+
+
+def _normalize_seal_keys(value: object) -> str:
+    """Return a ``seal.keys`` value in the form it is stored in: every identity selector pinned to its key.
+
+    An ``identity:SHORT#ALGORITHM`` or fingerprint-prefix selector becomes the
+    full ``identity:SHORT#sha256:<fingerprint>``
+    (:func:`~httk.core.project.sealing.normalize_seal_key_refs`), so a key
+    added to the identity's ring later never changes what the stored ref
+    names; ``identity:SHORT`` keeps following the default key.
+
+    :param value: The value to store.
+    :return: The normalized comma-separated refs.
+    :raises ValueError: If the value is not a comma-separated list of refs.
+    :raises httk.core.project.sealing.SealSelectorError: If an identity selector is malformed, or selects no key
+        or several.
+    """
+
+    from httk.core.project.sealing import normalize_seal_key_refs
+
+    if not isinstance(value, str):
+        raise ValueError(f"application setting {SEAL_KEYS} must be a comma-separated list of seal-key refs")
+    refs = [item.strip() for item in value.split(",") if item.strip()]
+    if not refs:
+        raise ValueError(f"application setting {SEAL_KEYS} names no seal-key ref")
+    return ",".join(normalize_seal_key_refs(refs))
+
+
 def _setting_variable_name(key: str) -> str:
     return "HTTK_" + key.upper().replace(".", "_")
 
@@ -601,6 +631,9 @@ class Workspace:
         :return: The resulting application settings.
         :raises ValueError: If the setting name or value is invalid, or its environment name collides.
         :raises httk.workflow.errors.SealedError: If the workspace or its project is sealed.
+        :raises httk.workflow.errors.SealError: If an identity selector of ``seal.keys`` is malformed or selects
+            no key or several (a ``SealSelectorError``; ``seal.keys`` is stored with every selector pinned to its
+            key's fingerprint).
         """
 
         return self.configure_settings({key: value})
@@ -625,6 +658,8 @@ class Workspace:
         :raises ValueError: If a name or value is invalid or reserved, a setting is absent, or environment names
             collide.
         :raises httk.workflow.errors.SealedError: If the workspace or its project is sealed.
+        :raises httk.workflow.errors.SealError: If an identity selector of ``seal.keys`` is malformed or selects
+            no key or several (a ``SealSelectorError``).
         """
 
         from .seals import require_cli_modifiable
@@ -657,6 +692,8 @@ class Workspace:
                 _validate_io_sync(value)
             if key == IO_SYNC_ERRORS:
                 _validate_io_sync_errors(value)
+            if key == SEAL_KEYS:
+                value = _normalize_seal_keys(value)
             self._check_setting_collision(key, settings)
             settings[key] = value
         stored["settings"] = settings
@@ -739,6 +776,8 @@ class Workspace:
             _validate_io_sync(merged[IO_SYNC])
         if IO_SYNC_ERRORS in merged:
             _validate_io_sync_errors(merged[IO_SYNC_ERRORS])
+        if SEAL_KEYS in merged:
+            merged[SEAL_KEYS] = _normalize_seal_keys(merged[SEAL_KEYS])
 
         def seed(stored: dict[str, Any]) -> dict[str, object]:
             current = _validate_settings(_section(stored, "settings"))

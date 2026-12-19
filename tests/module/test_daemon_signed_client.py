@@ -17,6 +17,7 @@ from httk.core.identity import (
     identity_key_paths,
     identity_public_key,
     rekey_identity,
+    remove_identity,
     resolve_operator_identity,
     set_default_identity,
 )
@@ -72,6 +73,8 @@ def _write_endpoint(exchange: Path, public_key: str, **changes: object) -> None:
         "configurations": {"cpu": {"digest": CONFIGURATION_DIGEST, "settings": {}}},
         "request_max_age": 3600,
         "signature_algorithms": ["ed25519", "mldsa87-ed448-shake256"],
+        "key_rotation": True,
+        "accepted_keys": [],
     }
     document.update(changes)
     (exchange / "daemon.json").write_text(json.dumps(document, sort_keys=True, separators=(",", ":")), encoding="utf-8")
@@ -199,7 +202,7 @@ def test_prepare_request_uses_live_max_age(endpoint: Endpoint) -> None:
 
 def test_prepare_request_can_use_selected_operator_seed(endpoint: Endpoint) -> None:
     add_identity("second", "Second Operator", "second@example.test")
-    seed_path, _ = identity_key_paths("second")
+    seed_path = resolve_operator_identity("second").seed_path
 
     signed = prepare_request(endpoint, _job_intent(), seed_path=seed_path)
 
@@ -505,44 +508,38 @@ def test_composite_signed_request_cache_is_bounded_when_written_and_read(
     assert not (_cache_record().parent.parent / other.request_id / "record").exists()
 
 
-def test_a_cached_manager_request_is_retried_after_a_rekey_with_the_old_identity_as_default(
+def test_a_cached_manager_request_is_retried_after_a_rekey_with_the_old_key_selected(
     endpoint: Endpoint,
 ) -> None:
     signed = prepare_request(endpoint, _intent())
-    old = str(rekey_identity("first", algorithm=ED25519)["old_short"])
-    # Manager commands sign with the default identity: the hint names the command that selects it.
+    old = rekey_identity("first", algorithm=ED25519)["previous_fingerprint"]
+    # The old key stays in the identity's ring: the hint selects exactly it.
     with pytest.raises(
         ValueError,
-        match=rf"signer conflicts.*signed by identity '{old}': make it the default identity for the retry "
-        rf"\(httk identity default {old}\), then switch back",
+        match=rf"signer conflicts.*signed by the key {old} of identity 'first': retry with --operator first#{old}",
     ):
         prepare_request(endpoint, _intent())
-    set_default_identity(old)
-    assert prepare_request(endpoint, _intent()) == signed
+    seed_path = resolve_operator_identity(f"first#{old}").seed_path
+    assert prepare_request(endpoint, _intent(), seed_path=seed_path) == signed
 
 
-def test_a_cached_job_request_is_retried_after_a_rekey_with_the_old_identity_as_operator(
+def test_a_cached_job_request_is_retried_after_a_rekey_with_the_old_key_as_operator(
     endpoint: Endpoint,
 ) -> None:
     signed = prepare_job_request(endpoint, _job_intent())
-    old = str(rekey_identity("first", algorithm=ED25519)["old_short"])
-    with pytest.raises(ValueError, match=f"signer conflicts.*signed by identity '{old}': retry with --operator {old}"):
+    old = rekey_identity("first", algorithm=ED25519)["previous_fingerprint"]
+    with pytest.raises(ValueError, match=f"signer conflicts.*retry with --operator first#{old}"):
         prepare_job_request(endpoint, _job_intent())
-    # What --operator OLD resolves to.
-    seed_path = resolve_operator_identity(old).seed_path
-    assert seed_path == identity_key_paths(old)[0]
+    # What --operator first#sha256:... resolves to.
+    seed_path = resolve_operator_identity(f"first#{old}").seed_path
     assert prepare_job_request(endpoint, _job_intent(), seed_path=seed_path) == signed
 
 
-def test_unknown_signer_retry_names_the_rekey_remedy(endpoint: Endpoint, tmp_path: Path) -> None:
+def test_unknown_signer_retry_names_the_remedy(endpoint: Endpoint, tmp_path: Path) -> None:
     prepare_request(endpoint, _intent())
-    seed_path, _ = identity_key_paths("first")
-    seed_path.write_text(generate_private_key(ED25519).text + "\n", encoding="ascii")
-    with pytest.raises(
-        ValueError,
-        match="signed by another key: after 'httk identity rekey' the old key is the identity SHORT-ALGORITHM the "
-        r"rekey printed: make it the default identity for the retry \(httk identity default SHORT-ALGORITHM\)",
-    ):
+    add_identity("second", "Second Operator", "second@example.test", make_default=True)
+    remove_identity("first")
+    with pytest.raises(ValueError, match="signed by a key in no local identity's key ring"):
         prepare_request(endpoint, _intent())
 
 
@@ -554,7 +551,8 @@ def test_daemon_without_the_signing_algorithm_refuses_before_signing(endpoint: E
     if version == 3:  # written before daemons published the member: such a daemon verifies Ed25519 only
         path = endpoint.exchange / "daemon.json"
         value = json.loads(path.read_text(encoding="utf-8"))
-        del value["signature_algorithms"]
+        for name in ("signature_algorithms", "key_rotation", "accepted_keys"):
+            del value[name]
         path.write_text(json.dumps(value), encoding="utf-8")
     assert client_module.read_daemon(endpoint.exchange)["signature_algorithms"] == ("ed25519",)
     with pytest.raises(

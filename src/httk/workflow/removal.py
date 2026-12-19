@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, cast
 
 from . import _fs, _joins, _kernel, _moving, _pool, _requests, _store
@@ -536,26 +537,75 @@ def _history_outcome(
 def _seal(owned: OwnedJob, doc: StateDoc, request: _requests.Request) -> StateDoc:
     """Seal the owned job's payload and return the document recording it (the ``Seal`` effect)."""
 
+    from httk.core.project.sealing import SealSignerError
+
     from . import seals
 
     workspace = cast("Workspace", owned.owner.workspace)
+
+    def dropped(exc: Exception) -> StateDoc:
+        _LOGGER.warning("the seal request of %s is dropped: %s", owned.job_key, exc)
+        return doc.with_history("request_dropped", request_id=request.request_id, action="seal", note=str(exc))
+
+    # A key of seal.keys that cannot sign (an explicit ref that is unavailable, a key designated twice, one of an
+    # algorithm that cannot sign here, a project key that is no longer the pin) fails the operator's seal request:
+    # it is dropped, the job unchanged, rather than sealed without the signer it names. Only no key at all seals
+    # unsigned, as released.
     try:
         keys = seals.default_workspace_keys(workspace).keys
+    except SealSignerError as exc:
+        return dropped(exc)
     except seals.SealError:
         keys = ()
     except (ValueError, OSError) as exc:
-        # Key problems never stop a seal: it is written unsigned, as with no key at all.
-        _LOGGER.warning("the seal keys of %s cannot be resolved; the job seal is unsigned: %s", workspace.root, exc)
-        keys = ()
+        return dropped(exc)
     try:
         sha256, signed = seals.seal_payload(
-            owned.path, job_id=owned.job_id, job_key=owned.job_key, keys=keys, durable=workspace.durable
+            owned.path,
+            job_id=owned.job_id,
+            job_key=owned.job_key,
+            keys=keys,
+            durable=workspace.durable,
+            root=workspace.root,
         )
+    except SealSignerError as exc:
+        return dropped(exc)
     except (ValueError, FormatError, _fs.UnsafePath) as exc:
         # What the job left in its payload cannot be sealed: the request is dropped, the job unchanged.
         return doc.with_history("request_dropped", request_id=request.request_id, action="seal", note=str(exc))
     owned.append_log("sealed", detail={"sha256": sha256, "signed": signed, "request_id": request.request_id})
     return doc.updated(seal={"sha256": sha256, "signed": signed})
+
+
+def _layer(
+    owned: OwnedJob, doc: StateDoc, request: _requests.Request, effect: _requests.Layer
+) -> tuple[StateDoc, str | None]:
+    """Append the request's signature layer to the owned job's document (the ``Layer`` effect).
+
+    :param owned: The owned job.
+    :param doc: Its current document.
+    :param request: The ``layer`` request.
+    :param effect: The request's effect.
+    :return: The document recording it, and why the layer was not appended (the request is then dropped).
+    """
+
+    from . import seals
+
+    workspace = cast("Workspace", owned.owner.workspace)
+    binding = None if doc.seal is None else doc.seal.get("sha256")
+    problem = seals.apply_job_layer(
+        owned.path,
+        root=workspace.root,
+        binding=binding if isinstance(binding, str) else None,
+        document=effect.document,
+        layer=effect.layer,
+        expected_sha256=effect.expected_sha256,
+        durable=workspace.durable,
+    )
+    if problem is not None:
+        return doc.with_history("request_dropped", request_id=request.request_id, action="layer", note=problem), problem
+    owned.append_log("layered", detail={"document": effect.document, "request_id": request.request_id})
+    return doc, None
 
 
 def _unlock(
@@ -810,6 +860,10 @@ def apply_requests(
             )
             release(owned, sealed, _recording(effect.release, extra))
             observe(request, "refused" if note else "applied", str(note or "job sealed"), effect.release.state)
+        elif isinstance(effect, _requests.Layer):
+            layered, note = _layer(owned, new, request, effect)
+            release(owned, layered, _recording(effect.release, extra))
+            observe(request, "refused" if note else "applied", note or "layer appended", effect.release.state)
         elif isinstance(effect, _requests.Unlock):
             unlocked, refused, explanation = _unlock(owned, job, doc, new, request, effect.copy)
             release(owned, unlocked, _recording(effect.release, extra))
@@ -2989,7 +3043,12 @@ def _known(
 
 
 def _post_now(
-    index: LocationIndex, ref: JobRef, action: str, reason: str, copy: bool
+    index: LocationIndex,
+    ref: JobRef,
+    action: str,
+    reason: str,
+    copy: bool,
+    extra: Mapping[str, object] = MappingProxyType({}),
 ) -> tuple[JobRef, Mapping[str, object]] | RequestOutcome:
     """Prepare one unsigned CLI request for a job found where it was observed; the job's outcome otherwise.
 
@@ -3005,13 +3064,9 @@ def _post_now(
     current = index.locate(ref.job_id, placement_hint=placement)
     if current is None:
         return RequestOutcome(ref.job_id, "", "uncertain", "the job was not found")
+    members: dict[str, object] = {**extra, "no_copy": action == "unlock" and not copy}
     document = _requests.compose(
-        action=action,
-        job_id=ref.job_id,
-        placement=placement,
-        operator="cli",
-        reason=reason,
-        no_copy=action == "unlock" and not copy,
+        action=action, job_id=ref.job_id, placement=placement, operator="cli", reason=reason, seed_path=None, **members
     )
     return current, document
 
@@ -3025,6 +3080,7 @@ def request_now(
     *,
     outcomes: list[RequestOutcome] | None = None,
     copy: bool = True,
+    extra: Mapping[str, object] | None = None,
 ) -> str | None:
     """Post one request for a job and apply it now when the job is unowned (``job delete|seal|unseal|detach``).
 
@@ -3039,11 +3095,13 @@ def request_now(
     :param outcomes: Append the immediate typed result when supplied.
     :param copy: Whether an ``unlock`` copies the job's runner (``False`` posts ``no_copy``); other actions
         ignore it.
+    :param extra: The action's own request members (a ``layer`` request's ``document``, ``layer`` and
+        ``expected_sha256``).
     :return: ``None`` when the request took effect, otherwise why it did not (yet).
     """
 
     index = LocationIndex(workspace)
-    prepared = _post_now(index, ref, action, reason, copy)
+    prepared = _post_now(index, ref, action, reason, copy, extra or {})
     if isinstance(prepared, RequestOutcome):
         outcome = prepared
     else:

@@ -8,6 +8,7 @@ from itertools import chain
 from pathlib import Path
 
 from httk.core.cli import CLIContext
+from httk.core.project.sealing import SealSignerError
 
 from ..calculations import DirectoryClaim, claims, collect_tree
 from ..collecting import (
@@ -201,6 +202,9 @@ def _ledger_settings(
         return None, ()
     try:
         keys = resolve_keys()
+    except SealSignerError:
+        # A key of seal.keys that cannot sign fails the command: never a silent ledger without the signer it names.
+        raise
     except SealError as exc:
         _LOGGER.warning(
             "no signing key is available to seal an id ledger (%s); entry ids for %s are store-minted and will "
@@ -428,7 +432,23 @@ def _claim_mapping(claim: DirectoryClaim) -> dict[str, object]:
 
 
 def handle_collect(arguments: argparse.Namespace, context: CLIContext) -> int:
-    """Stream collected summaries of a workspace, a campaign's partitions or a calculation tree, or raw job records."""
+    """Stream collected summaries of a workspace, a campaign's partitions or a calculation tree, or raw job records.
+
+    When a job seal collection consulted can take current signatures, ``httk project upgrade`` is hinted once on
+    stderr after the collection.
+    """
+
+    from ..collecting import _observe_seal_verdicts
+    from ._seal import print_upgrade_hint
+
+    with _observe_seal_verdicts() as observed:
+        code = _collect(arguments, context)
+    print_upgrade_hint(observed, context)
+    return code
+
+
+def _collect(arguments: argparse.Namespace, context: CLIContext) -> int:
+    """Collect: the whole of :func:`handle_collect` but its upgrade hint."""
 
     workspaces: list[Workspace] = []
     if arguments.campaign:
