@@ -29,12 +29,11 @@ from . import _fs
 from ._daemon_policy import SIGNATURE_BYTES
 
 RESPONSE_SEED_NAME = "response.seed"
-#: Appended to every ownership refusal: control stays with the signing key and the keys the daemon rotated it to.
+#: Appended to every ownership refusal: control stays with the exact key that signed, which a rekey keeps in the ring.
 REKEY_OWNERSHIP_HINT = (
-    "control stays with the key that signed the submission or start, and with the keys the daemon rotated it to; "
-    "after 'httk identity rekey' the old key stays in the identity's key ring: sign with it "
-    "(--operator SHORT#sha256:FINGERPRINT; 'httk identity show' lists the ring), or rotate the daemon's "
-    "authorization to the new key ('httk manager rotate-key -w REMOTE:WS')"
+    "control stays with the key that signed the submission or start; after 'httk identity rekey' the old key stays "
+    "in the identity's key ring: sign with it (--operator SHORT#sha256:FINGERPRINT; 'httk identity show' lists the "
+    "ring)"
 )
 #: The largest response seed file: the composite's tagged text of 143 characters and a newline fit well within it.
 _MAX_SEED_FILE_BYTES = 256
@@ -227,8 +226,7 @@ def require_request_verification(authorized_keys: Iterable[str]) -> None:
     The daemon runs this before it serves anything, beside :func:`require_response_signing`: a request it cannot
     verify would otherwise be discarded unanswered, so that its client waits in vain.
 
-    :param authorized_keys: The policy's canonical authorized keys, or the keys it accepts through their
-        successions.
+    :param authorized_keys: The policy's canonical authorized keys.
     :raises ValueError: If an authorized key's algorithm cannot run here, naming the remedy.
     """
 
@@ -236,8 +234,7 @@ def require_request_verification(authorized_keys: Iterable[str]) -> None:
         if not signature_algorithm_available(algorithm):
             raise ValueError(
                 missing_backend_message(algorithm, operation="verifying the requests of authorized keys of")
-                + "; or remove those keys from authorized_keys, or clear the successions that rotated a key to one "
-                "(httk daemon succession clear OLD WORKSPACE)"
+                + "; or remove those keys from authorized_keys"
             )
 
 

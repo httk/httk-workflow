@@ -73,7 +73,6 @@ def remote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Endpo
                 "configurations": {},
                 "request_max_age": 3600,
                 "signature_algorithms": ["ed25519", "mldsa87-ed448-shake256"],
-                "key_rotation": True,
                 "accepted_keys": [_default_fingerprint()],
             },
             sort_keys=True,

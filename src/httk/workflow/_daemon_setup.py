@@ -13,7 +13,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,12 +37,12 @@ from ._confine import confine_settings
 from ._daemon_activation import activation_document, read_active_snapshot, verify_active_snapshot
 from ._daemon_bootstrap import _broker_environment, _check_interpreter
 from ._daemon_cli import _anchored
-from ._daemon_document import DAEMON_DOCUMENT as _DAEMON_DOCUMENT
-from ._daemon_document import accepted_keys, daemon_document, published_settings
+from ._daemon_client import MAX_DAEMON_DOCUMENT_BYTES
 from ._daemon_keys import canonical_public_key, initialize_response_seed, response_public_key
 from ._daemon_policy import (
     _LAUNCHER_NAME,
     MAX_PUBLISHED_TEXT,
+    PUBLISHED_LAUNCHER_SETTINGS,
     ApprovedLauncher,
     Policy,
     _object_without_duplicates,
@@ -60,19 +60,7 @@ from ._daemon_policy import (
 )
 from ._daemon_slurm import submission
 from ._daemon_state import Ledger
-from ._daemon_succession import (
-    Succession,
-    Successions,
-    clear_succession,
-    clearing_markers,
-    clearing_refusal,
-    heal_successions,
-    key_fingerprint,
-    pending_clearings,
-    prune_successions,
-    read_successions,
-    record_succession,
-)
+from ._durations import effective_time_limit, format_duration, time_limit_bound
 from ._exchange import ExchangeUnavailableError, enable_exchange, install_document
 from .configuration import launchers_home
 from .launchers import LAUNCHER_METADATA, _validate_launcher_metadata
@@ -80,6 +68,9 @@ from .models import DAEMON_DIRECTORY, EXCHANGE_DIRECTORY, LAUNCHERS_DIRECTORY, W
 from .workspace import Workspace
 
 _LOGGER = logging.getLogger(__name__)
+_DAEMON_DOCUMENT = "daemon.json"
+_DAEMON_FORMAT = "httk-workspace-daemon"
+_DAEMON_VERSION = 4
 _DAEMON_PROTOCOL_VERSION = 5
 _MAX_WORKSPACE_BYTES = 1024 * 1024
 _MAX_LAUNCHER_BYTES = 64 * 1024
@@ -103,10 +94,7 @@ _LIST_KEYS = ("launchers", "authorized_keys")
 _EXECUTABLE_KEYS = ("bwrap", "python", "sbatch", "squeue", "scancel")
 _OPTIONAL_KEYS = ("sacct", "slurm_conf")
 #: The daemon configuration keys, in their stored and displayed order.
-CONFIGURATION_KEYS = (*_LIST_KEYS, *_EXECUTABLE_KEYS, *_OPTIONAL_KEYS, "max_submissions", "force", "key_rotation")
-#: The boolean configuration keys and their defaults; a configuration saved before ``key_rotation`` existed reads it
-#: as its default, so the next activation writes a version 7 policy with key rotation on.
-_BOOLEAN_DEFAULTS = {"force": False, "key_rotation": True}
+CONFIGURATION_KEYS = (*_LIST_KEYS, *_EXECUTABLE_KEYS, *_OPTIONAL_KEYS, "max_submissions", "force")
 #: Keys accepted only by ``init``: the cluster is part of the fixed enrollment, scontrol only discovers it.
 INITIALIZE_KEYS = ("cluster", "scontrol")
 
@@ -126,7 +114,6 @@ class _Configuration:
     slurm_conf: Path | None
     max_submissions: int
     force: bool
-    key_rotation: bool = True
 
 
 def _read_bounded(path: Path, limit: int, *, protected: bool = False) -> bytes:
@@ -444,9 +431,9 @@ def _setting(key: str, value: str) -> object:
         raise ValueError(f"daemon configuration {key} requires a value")
     if key == "max_submissions":
         return _positive_integer(value, key, _HARD_LIMIT)
-    if key in _BOOLEAN_DEFAULTS:
+    if key == "force":
         if value not in ("true", "false"):
-            raise ValueError(f"daemon configuration {key} must be true or false: {value!r}")
+            raise ValueError(f"daemon configuration force must be true or false: {value!r}")
         return value == "true"
     if key == "cluster":
         return value
@@ -468,8 +455,7 @@ def _apply(document: dict[str, object], changes: Sequence[tuple[str, str]], keys
                 raise ValueError(f"{key} is fixed by the enrollment; changing it requires a new enrollment")
             raise ValueError(f"unknown daemon configuration key {key!r}; valid keys: {', '.join(keys)}")
         if operation == "unset":
-            defaults = {"sacct": None, "slurm_conf": None, "max_submissions": _DEFAULT_MAX_SUBMISSIONS}
-            defaults.update(_BOOLEAN_DEFAULTS)
+            defaults = {"sacct": None, "slurm_conf": None, "max_submissions": _DEFAULT_MAX_SUBMISSIONS, "force": False}
             if key not in defaults:
                 raise ValueError(f"daemon configuration {key} is required; set it to replace it")
             document[key] = defaults[key]
@@ -502,8 +488,7 @@ def _discover(document: dict[str, object]) -> None:
         slurm_conf = _effective_slurm_conf()
         document["slurm_conf"] = None if slurm_conf is None else str(slurm_conf)
     document.setdefault("max_submissions", _DEFAULT_MAX_SUBMISSIONS)
-    for key, default in _BOOLEAN_DEFAULTS.items():
-        document.setdefault(key, default)
+    document.setdefault("force", False)
 
 
 def _configuration_document(configuration: _Configuration) -> dict[str, object]:
@@ -529,13 +514,8 @@ def _stored_list(document: Mapping[str, object], key: str) -> tuple[str, ...]:
 
 
 def _configuration(document: Mapping[str, object]) -> _Configuration:
-    """Validate one configuration document, as stored or as ``init`` and ``configure`` assembled it.
+    """Validate one configuration document, as stored or as ``init`` and ``configure`` assembled it."""
 
-    A stored configuration without ``key_rotation``, saved before it existed, reads it as its default, ``true``.
-    """
-
-    if "key_rotation" not in document:
-        document = {**document, "key_rotation": _BOOLEAN_DEFAULTS["key_rotation"]}
     if set(document) != {"format", "format_version", *CONFIGURATION_KEYS}:
         raise ValueError("daemon configuration fields are missing or unknown")
     # Bounded when assembled as well as when read, so init and configure refuse what could never be read back.
@@ -544,9 +524,9 @@ def _configuration(document: Mapping[str, object]) -> _Configuration:
         raise ValueError(f"daemon configuration is too large: {size} bytes, the limit is {_MAX_CONFIGURATION_BYTES}")
     if document["format"] != _CONFIGURATION_FORMAT or document["format_version"] != _CONFIGURATION_VERSION:
         raise ValueError("unsupported daemon configuration format or version")
-    max_submissions, force, key_rotation = document["max_submissions"], document["force"], document["key_rotation"]
-    if type(max_submissions) is not int or type(force) is not bool or type(key_rotation) is not bool:
-        raise ValueError("daemon configuration max_submissions must be an integer, and force and key_rotation booleans")
+    max_submissions, force = document["max_submissions"], document["force"]
+    if type(max_submissions) is not int or type(force) is not bool:
+        raise ValueError("daemon configuration max_submissions must be an integer and force a boolean")
     return _Configuration(
         launchers=_stored_list(document, "launchers"),
         authorized_keys=_stored_list(document, "authorized_keys"),
@@ -559,16 +539,7 @@ def _configuration(document: Mapping[str, object]) -> _Configuration:
         slurm_conf=None if document["slurm_conf"] is None else _stored_path(document, "slurm_conf"),
         max_submissions=max_submissions,
         force=force,
-        key_rotation=key_rotation,
     )
-
-
-def _key_epochs(keys: Sequence[str], previous: Policy | None) -> tuple[str, ...]:
-    """Return the listing epoch of each key: the one *previous* lists it with, or a fresh one for a key it does not
-    list (also every key of a version 6 *previous*), so listing a key again after its removal starts a new epoch."""
-
-    listed = {} if previous is None or previous.key_epochs is None else dict(previous.listings)
-    return tuple(listed.get(key) or secrets.token_hex(16) for key in keys)
 
 
 def _compile(
@@ -576,10 +547,7 @@ def _compile(
     enrollment_id: str,
     cluster: str,
     configuration: _Configuration,
-    previous: Policy | None = None,
 ) -> Policy:
-    """Compile a configuration into a version 7 policy; the listing epochs of keys *previous* lists carry over."""
-
     launchers = configuration.launchers
     if not launchers:
         raise ValueError("at least one daemon launcher is required")
@@ -589,13 +557,12 @@ def _compile(
         raise ValueError("daemon launcher names must be unique")
     # In name order, the order of the canonical snapshot document.
     approved = tuple(_approved_launcher(name, workspace, force=configuration.force) for name in sorted(launchers))
-    authorized_keys = _runtime_authorized_keys(configuration.authorized_keys)
     policy = Policy(
         workspace=workspace,
         workspace_id=_workspace_id(workspace),
         enrollment_id=enrollment_id,
         launchers=approved,
-        authorized_keys=authorized_keys,
+        authorized_keys=_runtime_authorized_keys(configuration.authorized_keys),
         bwrap=configuration.bwrap,
         python=configuration.python,
         sbatch=configuration.sbatch,
@@ -605,8 +572,6 @@ def _compile(
         cluster=cluster,
         slurm_conf=configuration.slurm_conf,
         max_submissions=configuration.max_submissions,
-        key_rotation=configuration.key_rotation,
-        key_epochs=_key_epochs(authorized_keys, previous),
     )
     for launcher in approved:
         # Build each submission once now, so a setting the packaged dispatcher refuses fails at approval.
@@ -717,6 +682,29 @@ def _publish(policy: Policy) -> Path:
     active = activation_document(snapshot, policy)
     _write_atomic(policy.daemon / "active.json", _canonical_bytes(active))
     return snapshot
+
+
+def published_settings(settings: Mapping[str, object]) -> dict[str, object]:
+    """Return the allow-listed launcher settings ``daemon.json`` publishes to clients.
+
+    Values are verbatim except the two durations, which are canonical ``[D-]HH:MM:SS``, with
+    ``slurm.time_limit_max`` resolved to its default, the time limit.
+
+    :param settings: The settings of an approved launcher.
+    :return: The allow-listed settings that are set, in :data:`PUBLISHED_LAUNCHER_SETTINGS` order.
+    """
+
+    bound = time_limit_bound(settings)
+    durations = {
+        "slurm.time_limit": effective_time_limit(settings, None),
+        "slurm.time_limit_max": None if bound is None else format_duration(bound),
+    }
+    published: dict[str, object] = {}
+    for key in PUBLISHED_LAUNCHER_SETTINGS:
+        value = durations[key] if key in durations else settings.get(key)
+        if value is not None:
+            published[key] = value
+    return published
 
 
 #: Run by the daemon's interpreter: it imports the service entry the bootstrap starts and the capabilities the
@@ -834,57 +822,73 @@ def _response_public_key(policy: Policy) -> str:
         raise ValueError(f"cannot derive the daemon's response public key here: {exc}") from exc
 
 
-def _successions(policy: Policy) -> Successions:
-    """Return the enrollment's recorded key successions; none before its state directory exists, and none for a
-    version 6 policy, which honours none."""
+def _daemon_document(policy: Policy, *, public_key: str, configuration_digest: str, algorithms: Sequence[str]) -> bytes:
+    """Return the bytes of ``exchange/daemon.json``, refusing a document that could not be served or read.
 
-    if policy.key_epochs is None or not os.path.lexists(policy.broker):
-        return Successions()
-    return read_successions(policy.broker)
-
-
-def _daemon_document(
-    policy: Policy,
-    *,
-    public_key: str,
-    configuration_digest: str,
-    algorithms: Sequence[str],
-    accepted_keys: Sequence[str] | None = None,
-) -> bytes:
-    """Return the bytes of ``exchange/daemon.json`` (:func:`httk.workflow._daemon_document.daemon_document`).
+    ``signature_algorithms`` lists *algorithms*, those the daemon's interpreter can verify, so a client signing
+    with another one refuses before it sends anything, and ``accepted_keys`` the fingerprints of the keys in
+    ``authorized_keys``, so a client whose key is not listed fails fast instead of waiting for an answer the daemon
+    never gives.
 
     :param policy: The compiled policy.
     :param public_key: The canonical response public key.
     :param configuration_digest: The active configuration digest.
     :param algorithms: What the daemon's interpreter can sign and verify with (:func:`_service_algorithms`).
-    :param accepted_keys: The canonical accepted keys, or ``None`` for the keys *policy* accepts with the recorded
-        successions (:func:`httk.workflow._daemon_document.accepted_keys`).
     :return: The canonical document and its newline.
     :raises ValueError: If the daemon could not sign with its response key or verify the requests of an authorized
         key, or the document is larger than clients read.
     """
 
-    return daemon_document(
-        policy,
-        public_key=public_key,
-        configuration_digest=configuration_digest,
-        algorithms=algorithms,
-        accepted_keys=_accepted(policy) if accepted_keys is None else accepted_keys,
+    remedy = (
+        f"(it supports {', '.join(algorithms)}); install cryptography>=48 with OpenSSL >= 3.5 for it, as in the "
+        "PyPI wheels, or set python= to an interpreter that has it"
     )
+    algorithm = public_key.partition(":")[0]
+    if algorithm not in algorithms:
+        raise ValueError(
+            f"the daemon's interpreter {policy.python} cannot sign with the enrollment's {algorithm} response key "
+            + remedy
+        )
+    unverifiable = sorted({key.partition(":")[0] for key in policy.authorized_keys} - set(algorithms))
+    if unverifiable:
+        raise ValueError(
+            f"the daemon's interpreter {policy.python} cannot verify the requests of the {', '.join(unverifiable)} "
+            f"keys in authorized_keys {remedy}; or remove those keys"
+        )
+    document = {
+        "format": _DAEMON_FORMAT,
+        "format_version": _DAEMON_VERSION,
+        "protocol_version": _DAEMON_PROTOCOL_VERSION,
+        "workspace_id": policy.workspace_id,
+        "enrollment_id": policy.enrollment_id,
+        "daemon_public_key": public_key,
+        "configuration_digest": configuration_digest,
+        "configurations": {
+            launcher.name: {
+                "digest": policy.configuration_digest(launcher.name),
+                "settings": published_settings(dict(launcher.settings)),
+            }
+            for launcher in policy.launchers
+        },
+        "request_max_age": policy.request_max_age,
+        "signature_algorithms": list(algorithms),
+        "accepted_keys": [canonical_public_key(key, "authorized key").fingerprint for key in policy.authorized_keys],
+    }
+    data = _canonical_bytes(document) + b"\n"
+    if len(data) > MAX_DAEMON_DOCUMENT_BYTES:
+        raise ValueError(
+            f"{_DAEMON_DOCUMENT} would be {len(data)} bytes, more than the {MAX_DAEMON_DOCUMENT_BYTES} clients read; "
+            "approve fewer launchers or authorize fewer keys"
+        )
+    return data
 
 
-def _accepted(policy: Policy) -> tuple[str, ...]:
-    return accepted_keys(policy, _successions(policy))
-
-
-def _preflight(policy: Policy, *, public_key: str | None = None, accepted_keys: Sequence[str] | None = None) -> None:
-    """Check, before anything is activated, that *policy* can be served: probe the daemon's interpreter, check that
-    it verifies the listed keys and the tips of their chains, and size the ``daemon.json`` it would publish.
+def _preflight(policy: Policy, *, public_key: str | None = None) -> None:
+    """Check, before anything is activated, that *policy* can be served: probe the daemon's interpreter and size
+    the ``daemon.json`` it would publish.
 
     :param policy: The compiled policy about to be activated.
     :param public_key: The response public key, when the seed does not exist yet.
-    :param accepted_keys: The keys *policy* will accept, when the successions carried over to it differ from the
-        recorded ones (:func:`_carried_accepted_keys`); ``None`` for those the recorded successions make acceptable.
     :raises ValueError: As :func:`_service_algorithms` and :func:`_daemon_document`.
     """
 
@@ -893,7 +897,6 @@ def _preflight(policy: Policy, *, public_key: str | None = None, accepted_keys: 
         public_key=_response_public_key(policy) if public_key is None else public_key,
         configuration_digest=_DIGEST_PLACEHOLDER,
         algorithms=_service_algorithms(policy),
-        accepted_keys=accepted_keys,
     )
 
 
@@ -927,7 +930,7 @@ def _write_daemon_document(workspace: Path) -> None:
     The exchange is opened from a workspace-root descriptor without following symlinks, and the document
     is installed by an exclusive temporary and a rename, so whatever the client left at the name is
     replaced rather than followed. It advertises what the daemon's interpreter can verify
-    (:func:`_service_algorithms`, which the preflight already probed) and the keys it accepts now.
+    (:func:`_service_algorithms`, which the preflight already probed) and the keys it accepts.
 
     :param workspace: Workspace data root.
     :raises ValueError: If the active policy is invalid, the document cannot be built or installed, or the active
@@ -976,8 +979,6 @@ def _load_configuration(policy: Policy) -> _Configuration:
 def _description(policy: Policy, configuration: _Configuration) -> dict[str, object]:
     document = _configuration_document(configuration)
     del document["format"], document["format_version"]
-    successions = _successions(policy)
-    conflicts = successions.conflicts(policy.listings) if policy.key_epochs is not None else {}
     return {
         "workspace": str(policy.workspace),
         "workspace_id": policy.workspace_id,
@@ -985,25 +986,6 @@ def _description(policy: Policy, configuration: _Configuration) -> dict[str, obj
         "exchange": str(policy.exchange),
         "daemon": str(policy.daemon),
         "cluster": policy.cluster,
-        # Of the active policy: a version 6 policy keeps rotation off until the next activation.
-        "key_rotation_active": policy.rotation_enabled,
-        # Inert ones too, until an activation prunes them: every listing they were recorded under ended. A
-        # conflict (two live successors of one key) honours neither, until the operator clears them.
-        "successions": [
-            {
-                "old": key_fingerprint(record.old_key),
-                "new": key_fingerprint(record.new_key),
-                "by": "operator" if record.rotation is None else "rotation",
-                "inert": not record.live(policy.listings),
-                "conflict": record.old_key in conflicts and record.live(policy.listings),
-            }
-            for record in sorted(
-                successions.records.values(), key=lambda item: (key_fingerprint(item.old_key), item.epochs)
-            )
-        ],
-        # The keys whose 'succession clear' is under way or was interrupted: rerunning it completes it, and no
-        # succession of them is recorded meanwhile.
-        "pending_clearings": list(pending_clearings(policy.broker)),
         "configuration": document,
     }
 
@@ -1103,10 +1085,14 @@ def _active(workspace: Path) -> tuple[Path, Policy, str]:
 
 
 def _recompile(active: Policy, configuration: _Configuration) -> Policy:
-    """Compile *configuration* against the current launcher bundles and the fixed enrollment connection; the keys
-    *active* lists keep their listing epochs."""
+    """Compile *configuration* against the current launcher bundles and the fixed enrollment connection."""
 
-    policy = _compile(active.workspace, active.enrollment_id, active.cluster, configuration, active)
+    policy = _compile(
+        active.workspace,
+        active.enrollment_id,
+        active.cluster,
+        configuration,
+    )
     if policy.workspace_id != active.workspace_id:
         raise ValueError("the workspace identity changed since the enrollment; a new enrollment is required")
     _runtime_policy_bytes(policy)
@@ -1160,20 +1146,7 @@ def activate(workspace: Path) -> tuple[Path, tuple[str, ...] | None]:
 
     Before anything is published, the configured interpreter is probed and the prospective ``daemon.json`` sized,
     as by ``init``; an existing response key of any algorithm is kept, and refused when that interpreter cannot
-    sign with it. A configuration saved before ``key_rotation`` existed compiles to a version 7 policy with key
-    rotation on, so an enrollment of a version 6 policy turns rotation on here. A key listed by the active policy
-    keeps its listing epoch, and a newly listed key gets a fresh one, so a key removed from ``authorized_keys`` and
-    added again later never revives its old successions, whose every listing ended. Before a changed policy is
-    published, every succession honoured now is healed to carry the epoch of each key the new policy lists that is
-    its old key or whose chain reaches it (:func:`_carry_successions`), and again right after, for a rotation an
-    instance still serving the earlier policy recorded in between: listing a retired key keeps it retired, and
-    removing a listing never orphans a chain another listing reaches; a succession no listed key reaches any more
-    is logged as a WARNING. The preflight checks the keys the new policy will accept with the successions carried
-    over, so an interpreter that cannot verify a carried chain's tip is refused before anything is published. Every activation then heals the records under the policy active now and prunes the
-    succession records none of whose listings continues in the policy active when the pruning reads it
-    (:func:`httk.workflow._daemon_succession.prune_successions`): housekeeping, since they are inert already, also
-    those of an interrupted activation or an older daemon instance; a stale activation prunes nothing a later one
-    honours.
+    sign with it.
 
     :param workspace: Workspace data root.
     :return: The active runtime snapshot, and the names of the launchers whose approval changed, or
@@ -1185,7 +1158,7 @@ def activate(workspace: Path) -> tuple[Path, tuple[str, ...] | None]:
 
     old_snapshot, old, old_digest = _active(workspace)
     new = _recompile(old, _load_configuration(old))
-    _preflight(new, accepted_keys=_carried_accepted_keys(old, new))
+    _preflight(new)
     _validate_private_directory(old.snapshots)
     _fs.make_dirs(new.workspace / LAUNCHERS_DIRECTORY, durable=True)
     # Opening the ledger refuses an earlier version's SQLite ledger and an identity mismatch; it takes no lock.
@@ -1198,257 +1171,14 @@ def activate(workspace: Path) -> tuple[Path, tuple[str, ...] | None]:
     ):
         pass
     if _runtime_policy_bytes(new) == _runtime_policy_bytes(old):
-        _prune(new.workspace)
         _write_daemon_document(new.workspace)
         return old_snapshot, None
     if read_active_snapshot(old.daemon) != (old_snapshot, old_digest):
         raise ValueError("the active daemon snapshot changed while activation was compiling; activate again")
     verify_active_snapshot(old.daemon, old_snapshot, old)
-    _carry_successions(old, new)
-    # What the carried successions make acceptable, read again: a rotation recorded since the preflight counts too.
-    _preflight(new)
     snapshot = _publish(new)
-    # A broker still serving *old* may have recorded a rotation between the carrying above and the publication: it
-    # is carried over now (a broker that records one after the publication sees the change and withdraws it).
-    _carry_successions(old, new, published=True)
-    _prune(new.workspace)
     _write_daemon_document(new.workspace)
     return snapshot, tuple(sorted({launcher.name for launcher in set(old.launchers) ^ set(new.launchers)}))
-
-
-def _carried_accepted_keys(old: Policy, new: Policy) -> tuple[str, ...] | None:
-    """Return the keys *new* will accept once the successions *old* honours are carried over to it
-    (:func:`_carry_successions`), or ``None`` when nothing is carried (a version 6 policy, or no state yet)."""
-
-    if old.key_epochs is None or new.key_epochs is None or not os.path.lexists(old.broker):
-        return None
-    successions = read_successions(old.broker)
-    carried = Successions.of(*successions.records.values(), *successions.augmentations(old.listings, new.listings))
-    return accepted_keys(new, carried)
-
-
-def _carry_successions(old: Policy, new: Policy, *, published: bool = False) -> None:
-    """Heal the successions *old* honours so that *new*'s listings keep them live: before *new* is published, and
-    again right after.
-
-    Each succession honoured now also carries the epoch of every key *new* lists that is its old key, or whose
-    chain (as *old* honours it) reaches it (:func:`httk.workflow._daemon_succession.heal_successions`): listing a
-    retired key keeps it retired, and removing the listing a chain was recorded under keeps every link that another
-    listing reaches. Run again once *new* is published, it carries over what a broker still serving *old* recorded
-    in between; a broker that records after the publication sees the policy change and withdraws its record. A
-    succession that no key of *new* reaches is no longer honoured once *new* is active: its old key's successor is
-    accepted only if listed. Each is logged as a WARNING after the publication, so an operator who removed the last
-    listing of a chain by mistake can list it again; a version 6 *old* honours no succession.
-
-    :param old: The policy active before the activation.
-    :param new: The policy activated.
-    :param published: Whether *new* is published already.
-    :raises ValueError: If the records are invalid or cannot be healed: before the publication nothing is
-        activated then; after it, the activation reports the failure.
-    """
-
-    if old.key_epochs is None or new.key_epochs is None or not os.path.lexists(old.broker):
-        return
-    try:
-        heal_successions(old.broker, old.listings, new.listings)
-    except OSError as exc:
-        stage = "after publishing the new policy, " if published else ""
-        raise ValueError(f"{stage}cannot carry the daemon's key successions over to the new policy: {exc}") from exc
-    if not published:
-        return
-    after = read_successions(old.broker)
-    for old_key, record in sorted(after.honoured(old.listings).items(), key=lambda item: key_fingerprint(item[0])):
-        if not after.retired(old_key, new.listings):
-            _LOGGER.warning(
-                "the succession %s -> %s ends with this activation: no key the new authorized_keys lists reaches %s, "
-                "so %s is accepted only if listed; list a key of its chain again to keep it",
-                key_fingerprint(old_key),
-                key_fingerprint(record.new_key),
-                key_fingerprint(old_key),
-                key_fingerprint(record.new_key),
-                extra={"context": "daemon_succession_inert"},
-            )
-
-
-def _prune(workspace: Path) -> None:
-    """Heal the succession records under the listings of the policy active now
-    (:func:`httk.workflow._daemon_succession.heal_successions`), then prune the records no listing of the policy
-    active now honours, reading that policy only after the records
-    (:func:`httk.workflow._daemon_succession.prune_successions`); a version 6 policy does neither (it predates
-    successions)."""
-
-    active = _active(workspace)[1]
-    broker = active.broker
-    if not os.path.lexists(broker):
-        return
-    if active.key_epochs is not None:
-        heal_successions(broker, active.listings)
-
-    def active_listings() -> Mapping[str, str] | None:
-        active = _active(workspace)[1]
-        return None if active.key_epochs is None else active.listings
-
-    prune_successions(broker, active_listings)
-
-
-def _known_key(text: str, keys: Sequence[str], name: str) -> str:
-    """Return the key *text* names: canonical key text, or the full ``sha256:`` fingerprint of one of *keys*."""
-
-    if not text.startswith("sha256:"):
-        return canonical_public_key(text, name).text
-    matches = [key for key in keys if key_fingerprint(key) == text]
-    if not matches:
-        raise ValueError(
-            f"{name} {text} is no key the daemon knows (authorized_keys and successions); give the key text "
-            "itself, as 'httk identity key' prints it"
-        )
-    return matches[0]
-
-
-def add_succession(workspace: Path, old: str, new: str) -> dict[str, object]:
-    """Declare that *old* was rotated to *new*: the operator's form of a client's ``rotate_key``.
-
-    The preconditions are the daemon's: the policy is version 7; the old key is listed or the tip of a chain rooted
-    in a listed key, and has no live succession yet; the new key has none either; no clearing of the old key is under
-    way (:func:`httk.workflow._daemon_succession.clearing_refusal`); every chain through the new succession stays
-    sound (within its bound, ending in an accepted key, without a cycle or a conflict); and the daemon's interpreter
-    can verify the new key's algorithm. The record is published once, under the listing epochs of every listed key
-    whose chain reaches the old key, and ``daemon.json`` again. A record that a concurrent rotation made unsound,
-    that a clearing of the old key started meanwhile, or that the policy an activation published meanwhile does not
-    honour, is withdrawn again and refused; a sound one is healed with the others, as a broker heals after a rotation
-    (:func:`httk.workflow._daemon_succession.heal_successions`). ``key_rotation=false`` does not stop the operator.
-
-    :param workspace: Workspace data root.
-    :param old: The old key: canonical key text, or the full ``sha256:`` fingerprint of a key the daemon knows.
-    :param new: The new key, likewise.
-    :return: The resulting description, as ``describe`` returns it.
-    :raises ValueError: If a key is unknown or a precondition fails.
-    """
-
-    _snapshot, active, digest = _active(workspace)
-    if active.key_epochs is None:
-        raise ValueError(
-            "the active daemon policy predates key successions (version 6): activate it with this version first "
-            f"(httk daemon reload {workspace})"
-        )
-    listings = active.listings
-    successions = _successions(active)
-    known = [
-        *active.authorized_keys,
-        *(record.old_key for record in successions.records.values()),
-        *(record.new_key for record in successions.records.values()),
-    ]
-    old_key, new_key = _known_key(old, known, "OLD"), _known_key(new, known, "NEW")
-    if old_key == new_key:
-        raise ValueError("OLD and NEW are the same key")
-    for key, role in ((old_key, "OLD"), (new_key, "NEW")):
-        if successions.retired(key, listings):
-            successor = successions.successor(key, listings)
-            rotated = "to another key" if successor is None else f"to {key_fingerprint(successor)}"
-            raise ValueError(
-                f"{role} {key_fingerprint(key)} was rotated {rotated} already; clear that first: httk daemon "
-                "succession clear OLD WORKSPACE"
-            )
-    if not successions.authorized(old_key, listings):
-        raise ValueError(
-            f"OLD {key_fingerprint(old_key)} is neither in authorized_keys nor the tip of a chain rooted there"
-        )
-    algorithm = new_key.partition(":")[0]
-    if algorithm not in _service_algorithms(active):
-        raise ValueError(f"the daemon's interpreter {active.python} cannot verify the requests of a {algorithm} key")
-    # Read before the check: a clearing of OLD that starts while this one is recorded withdraws it below.
-    clearings = clearing_markers(active.broker, old_key)
-    if (refusal := clearing_refusal(active.broker, old_key)) is not None:
-        raise ValueError(f"the succession is refused: {refusal}")
-    succession = Succession(old_key, new_key, successions.epochs(old_key, listings))
-    if (defect := successions.with_record(succession).defect(old_key, new_key, listings)) is not None:
-        raise ValueError(f"the succession is refused ({defect[0]}): {defect[1]}")
-    won, recorded = record_succession(active.broker, succession)
-    if recorded.new_key != new_key:
-        raise ValueError(
-            f"OLD was rotated to {key_fingerprint(recorded.new_key)} meanwhile; clear that first to change it"
-        )
-    if (defect := _successions(active).defect(old_key, new_key, listings)) is not None:
-        if won:
-            clear_succession(active.broker, old_key, succession)
-        raise ValueError(f"a concurrent rotation made this succession unsound ({defect[1]}); it was withdrawn")
-    if (refusal := clearing_refusal(active.broker, old_key, clearings)) is not None:
-        if won:
-            clear_succession(active.broker, old_key, succession)
-        raise ValueError(f"{refusal}; the succession was withdrawn")
-    # An activation that published another policy meanwhile may have carried the records over before this one was
-    # recorded: unless the policy active now honours it soundly as it is, it is withdrawn, to be declared again.
-    _current_snapshot, current, current_digest = _active(workspace)
-    if current_digest != digest:
-        if current.key_epochs is None or _successions(current).defect(old_key, new_key, current.listings) is not None:
-            if won:
-                clear_succession(active.broker, old_key, succession)
-            raise ValueError(
-                "the daemon configuration was activated again while the succession was declared, and the new "
-                "configuration does not honour it, so it was withdrawn; declare it again"
-            )
-        active, listings = current, current.listings
-    try:
-        heal_successions(active.broker, listings)
-    except (OSError, ValueError) as exc:  # recorded all the same: the next activation heals before it publishes
-        _LOGGER.warning("the key successions could not be healed after the declaration: %s", exc)
-    _write_daemon_document(active.workspace)
-    return _description(active, _load_configuration(active))
-
-
-def remove_succession(workspace: Path, old: str) -> dict[str, object]:
-    """Clear the successions of *old* (its honoured one, conflicting ones, and inert ones), so it signs and owns
-    again as a listed key (a key with a live succession stays retired even while it is listed), and republish
-    ``daemon.json``.
-
-    Managers already started by the keys that succeeded *old* keep claiming its jobs until they end: their pools
-    were fixed at submission. Each one still queued or running is logged as a WARNING, to cancel it (``httk
-    manager cancel``) when the clearing should take effect now; a manager started afterwards no longer claims them.
-
-    A clearing interrupted before it was done is completed by running it again, also when no record names *old* any
-    more: then by its key text, or by the fingerprint a pending clearing names (``pending_clearings`` of the
-    description). The description then names it as ``completed_clearing``.
-
-    :param workspace: Workspace data root.
-    :param old: The old key: canonical key text, or the full ``sha256:`` fingerprint of a rotated key or of a key
-        whose clearing is pending.
-    :return: The resulting description, as ``describe`` returns it, with ``completed_clearing`` when this call
-        completed an interrupted clearing.
-    :raises ValueError: If the key has no succession and no pending clearing.
-    """
-
-    _snapshot, active, _digest = _active(workspace)
-    if not os.path.lexists(active.broker):
-        raise ValueError(f"the daemon of {workspace} keeps no succession")
-    successions = read_successions(active.broker)
-    pending = pending_clearings(active.broker)
-    rotated = [record.old_key for record in successions.records.values()]
-    old_key: str | None
-    if old in pending and all(key_fingerprint(key) != old for key in rotated):
-        old_key, fingerprint = None, old  # an interrupted clearing removed every record of the key
-    else:
-        old_key = _known_key(old, rotated, "OLD")
-        fingerprint = key_fingerprint(old_key)
-    heirs: set[str] = set()
-    if old_key is not None:
-        heirs = {key for key in successions.known(active.listings) if successions.owns(key, old_key, active.listings)}
-        heirs.discard(old_key)
-    removed = clear_succession(active.broker, fingerprint if old_key is None else old_key)
-    if not removed and fingerprint not in pending:
-        raise ValueError(f"OLD {fingerprint} has no succession")
-    for line in _unfinished_starts(active, heirs):
-        _LOGGER.warning(
-            "the manager %s, started by a successor of %s, claims its jobs until it ends; cancel it to stop that now "
-            "(httk manager cancel REMOTE --handle HANDLE)",
-            line,
-            fingerprint,
-            extra={"context": "daemon_succession_cleared"},
-        )
-    _write_daemon_document(active.workspace)
-    description = _description(active, _load_configuration(active))
-    if fingerprint in pending:
-        description["completed_clearing"] = fingerprint
-    return description
 
 
 def _moved_active(workspace: Path) -> tuple[Path, Policy]:
@@ -1493,26 +1223,17 @@ def unfinished_managers(workspace: Path) -> tuple[list[str], list[str]]:
     :raises httk.workflow._daemon_state.LedgerError: If the ledger is missing or corrupt.
     """
 
+    from ._daemon_service import _parse_observation
+
     workspace = workspace.resolve(strict=True)
     daemon = workspace / WORKSPACE_DIRECTORY / DAEMON_DIRECTORY
     if not os.path.lexists(daemon):
         return [], []
     _snapshot, policy = _moved_active(workspace)
-    return _unfinished(policy, daemon / "broker")
-
-
-def _unfinished(
-    policy: Policy, broker: Path, operator_keys: Collection[str] | None = None
-) -> tuple[list[str], list[str]]:
-    """List the unfinished and the uncertain manager starts of a ledger (:func:`unfinished_managers`), of every key
-    or only of *operator_keys*."""
-
-    from ._daemon_service import _parse_observation
-
     found: list[str] = []
     uncertain: list[str] = []
     with Ledger(
-        broker,
+        daemon / "broker",
         policy.workspace_id,
         policy.enrollment_id,
         max_records=policy.max_records,
@@ -1520,10 +1241,6 @@ def _unfinished(
     ) as ledger:
         for row in ledger.managers():
             handle, job_id = str(row["handle"]), row["job_id"]
-            if operator_keys is not None:
-                start = ledger.lookup_manager(handle)
-                if start is None or start.request.operator_key not in operator_keys:
-                    continue
             if job_id is None:
                 entry = ledger.lookup_manager(handle) if row["state"] == "uncertain" else None
                 if entry is not None:
@@ -1534,15 +1251,6 @@ def _unfinished(
             if observation is None or not observation["final"] or observation["job_id"] != job_id:
                 found.append(f"{handle} (Slurm job {job_id})")
     return found, uncertain
-
-
-def _unfinished_starts(policy: Policy, operator_keys: Collection[str]) -> list[str]:
-    """Return the manager starts of *operator_keys* that may still be queued or running, uncertain ones included."""
-
-    if not operator_keys:
-        return []
-    found, uncertain = _unfinished(policy, policy.broker, operator_keys)
-    return [*found, *(f"{line}, uncertain" for line in uncertain)]
 
 
 def relocate(workspace: Path) -> Path | None:
@@ -1579,12 +1287,10 @@ __all__ = [
     "CONFIGURATION_KEYS",
     "INITIALIZE_KEYS",
     "activate",
-    "add_succession",
     "configure",
     "describe",
     "initialize",
     "published_settings",
     "relocate",
-    "remove_succession",
     "unfinished_managers",
 ]

@@ -16,24 +16,14 @@ from .models import validate_budget_override, validate_step
 #: The largest request or response document, in bytes: a request signed with a composite key takes about 10 KB.
 #: The mailbox, the ledger and the client cache bound what they hold by it (or by an envelope around it).
 _MAX_REQUEST_SIZE = 64 * 1024
-#: The largest ``daemon.json`` (and ``exchange.json``) a client reads, in bytes; the daemon refuses to install a
-#: larger one. Here, beside the protocol, so the confined broker imports no client code for it.
-MAX_DAEMON_DOCUMENT_BYTES = 64 * 1024
 _REQUEST_FORMAT = "httk-workspace-command"
 _RESPONSE_FORMAT = "httk-workspace-response"
 _FORMAT_VERSION = 5
 #: Authenticated job control and fresh status observations handled by the confined daemon.
 JOB_OPERATIONS = frozenset({"job_request", "job_request_status"})
-_OPERATIONS = frozenset({"health", "start_manager", "manager_status", "cancel_manager", "rotate_key"}) | JOB_OPERATIONS
-#: The ``kind`` of the rotation statement a ``rotate_key`` request carries, signed by the new key.
-ROTATION_KIND = "httk-daemon-key-rotation"
-#: The members of a signed rotation statement: what it binds, and the new key's identity signature block.
-ROTATION_MEMBERS = frozenset(
-    {"kind", "old_key", "new_key", "workspace_id", "enrollment_id", "request_id", "operator_key", "signature"}
-)
+_OPERATIONS = frozenset({"health", "start_manager", "manager_status", "cancel_manager"}) | JOB_OPERATIONS
 _ID_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
 _DIGEST_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
-_FINGERPRINT_PATTERN = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _PROFILE_PATTERN = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 _SCHEDULER_STATE_PATTERN = re.compile(r"[A-Z_]{1,64}\Z")
 _REASON_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
@@ -69,7 +59,6 @@ _OUTCOMES = frozenset(
         "accepted",
         "applied",
         "queued",
-        "rotated",
     }
 )
 _BOMS = (b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00", b"\xef\xbb\xbf", b"\xfe\xff", b"\xff\xfe")
@@ -95,9 +84,6 @@ class Request:
     :param command_id: Identify the original daemon command for ``job_request_status``.
     :param time_limit: Request a canonical Slurm ``--time`` for ``start_manager`` instead of the configured one.
     :param keep_budget: Keep the retry budget on a ``continue``, ``restart`` or ``override_step`` revival.
-    :param rotation: For ``rotate_key``, the rotation statement signed by the new key
-        (:data:`ROTATION_MEMBERS`): it binds the old key, which signs the request, the new key, and the request's
-        workspace, enrollment and request identities. Its signature is checked by the daemon, not here.
     :raises ValueError: If a field is invalid or conflicts with the operation.
     """
 
@@ -122,7 +108,6 @@ class Request:
     command_id: str | None = field(default=None, kw_only=True)
     time_limit: str | None = field(default=None, kw_only=True)
     keep_budget: bool = field(default=False, kw_only=True)
-    rotation: Mapping[str, str] | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         """Refuse invalid fields and operation-specific combinations."""
@@ -165,10 +150,6 @@ class Request:
             raise ValueError("invalid profile")
         if self.handle is not None and type(self.handle) is not str:
             raise ValueError("invalid handle")
-        if (self.operation == "rotate_key") != (self.rotation is not None):
-            raise ValueError("rotation is required only for rotate_key")
-        if self.rotation is not None:
-            object.__setattr__(self, "rotation", self._checked_rotation(self.rotation))
         if self.operation not in JOB_OPERATIONS and any(
             item is not None
             for item in (
@@ -246,9 +227,9 @@ class Request:
                     raise ValueError("job_request_status requires command_id only")
                 if type(self.command_id) is not str or _ID_PATTERN.fullmatch(self.command_id) is None:
                     raise ValueError("invalid command_id")
-        elif self.operation in {"health", "rotate_key"}:
+        elif self.operation == "health":
             if self.profile is not None or self.handle is not None or self.configuration_digest is not None:
-                raise ValueError(f"{self.operation} forbids manager fields")
+                raise ValueError("health forbids operation fields")
         elif self.operation == "start_manager":
             if self.handle is not None or self.profile is None:
                 raise ValueError("start_manager requires profile only")
@@ -259,25 +240,6 @@ class Request:
                 raise ValueError("manager operation requires handle only")
             if _ID_PATTERN.fullmatch(self.handle) is None:
                 raise ValueError("invalid handle")
-
-    def _checked_rotation(self, value: object) -> Mapping[str, str]:
-        """Return an immutable copy of a rotation statement of the exact shape bound to this request."""
-
-        if not isinstance(value, Mapping) or set(value) != ROTATION_MEMBERS:
-            raise ValueError("invalid rotation")
-        if any(type(item) is not str for item in value.values()):
-            raise ValueError("invalid rotation")
-        if value["kind"] != ROTATION_KIND or value["operator_key"] != value["new_key"]:
-            raise ValueError("invalid rotation")
-        if (value["workspace_id"], value["enrollment_id"], value["request_id"]) != (
-            self.workspace_id,
-            self.enrollment_id,
-            self.request_id,
-        ):
-            raise ValueError("rotation does not bind this request")
-        if value["old_key"] == value["new_key"]:
-            raise ValueError("rotation must name a new key")
-        return MappingProxyType(dict(value))
 
 
 def _check_time_limit(value: object) -> None:
@@ -408,8 +370,6 @@ def _request_fields(request: Request) -> dict[str, object]:
             fields["keep_budget"] = True
     elif request.operation == "job_request_status":
         fields["command_id"] = request.command_id
-    elif request.operation == "rotate_key":
-        fields["rotation"] = dict(cast(Mapping[str, str], request.rotation))
     return fields
 
 
@@ -454,8 +414,6 @@ def decode_request(data: bytes) -> Request:
         keys.update(name for name in ("priority", "step", "budget", "destination", "keep_budget") if name in value)
     elif operation == "job_request_status":
         keys.add("command_id")
-    elif operation == "rotate_key":
-        keys.add("rotation")
     if set(value) != keys:
         raise ValueError("invalid request fields")
     request_id = value["request_id"]
@@ -479,8 +437,6 @@ def decode_request(data: bytes) -> Request:
     if "time_limit" in value and type(value["time_limit"]) is not str:
         raise ValueError("invalid request fields")
     if "keep_budget" in value and value["keep_budget"] is not True:
-        raise ValueError("invalid request fields")
-    if "rotation" in value and not isinstance(value["rotation"], dict):
         raise ValueError("invalid request fields")
     if type(created_at) is not int or type(expires_at) is not int:
         raise ValueError("invalid request fields")
@@ -511,7 +467,6 @@ def decode_request(data: bytes) -> Request:
             command_id=cast(str | None, value.get("command_id")),
             time_limit=cast(str | None, value.get("time_limit")),
             keep_budget="keep_budget" in value,
-            rotation=cast(Mapping[str, str] | None, value.get("rotation")),
         )
     except ValueError as exc:
         raise ValueError("invalid request fields") from exc
@@ -548,10 +503,6 @@ class Response:
     :param current_state: Report the resolved job's bounded current state when available.
     :param command_id: Identify the original daemon command with 32 lowercase hexadecimal digits.
     :param time_limit: Give a manager start's effective canonical Slurm ``--time``, if any.
-    :param successor: Give the ``sha256:`` fingerprint of the key the request's signing key was rotated to: required
-        in a ``rotated`` response, and set in a ``key_rotated`` refusal of a rotated key when the daemon names it.
-    :param chain_tip: Give the ``sha256:`` fingerprint of the accepted key at the end of that key's chain, the one to
-        sign with; only beside ``successor``, and absent when the chain has no accepted key.
     :raises ValueError: If a field is invalid or conflicts with the outcome.
     """
 
@@ -571,8 +522,6 @@ class Response:
     current_state: str | None = field(default=None, kw_only=True)
     command_id: str | None = field(default=None, kw_only=True)
     time_limit: str | None = field(default=None, kw_only=True)
-    successor: str | None = field(default=None, kw_only=True)
-    chain_tip: str | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         """Refuse invalid identifiers and outcome-specific combinations."""
@@ -625,10 +574,6 @@ class Response:
         ):
             raise ValueError("invalid current_state")
         _check_time_limit(self.time_limit)
-        for name in ("successor", "chain_tip"):
-            value = getattr(self, name)
-            if value is not None and (type(value) is not str or _FINGERPRINT_PATTERN.fullmatch(value) is None):
-                raise ValueError(f"invalid {name}")
 
         has_handle = self.handle is not None
         has_state = self.scheduler_state is not None
@@ -644,7 +589,6 @@ class Response:
             "accepted": not has_handle and not has_state and not has_reason,
             "applied": not has_handle and not has_state and not has_reason,
             "queued": not has_handle and not has_state and not has_reason,
-            "rotated": not has_handle and not has_state and not has_reason,
         }[self.outcome]
         if self.command_id is not None:
             valid = self.outcome in _JOB_RESULTS and not has_handle and not has_state
@@ -660,15 +604,6 @@ class Response:
         if self.time_limit is not None and (
             self.outcome not in {"submitted", "uncertain"} or self.command_id is not None
         ):
-            valid = False
-        # Only a rotation's response and a rotated key's refusal name the successor; a rotation's always does.
-        if self.outcome == "rotated" and self.successor is None:
-            valid = False
-        if self.successor is not None and not (
-            self.outcome == "rotated" or (self.outcome == "refused" and self.reason == "key_rotated")
-        ):
-            valid = False
-        if self.chain_tip is not None and self.successor is None:
             valid = False
         if not valid:
             raise ValueError("invalid outcome fields")
@@ -696,15 +631,7 @@ def _response_fields(response: Response) -> dict[str, object]:
         fields["reason"] = response.reason
     if response.detail is not None:
         fields["detail"] = response.detail
-    for name in (
-        "job_id",
-        "internal_request_id",
-        "current_state",
-        "command_id",
-        "time_limit",
-        "successor",
-        "chain_tip",
-    ):
+    for name in ("job_id", "internal_request_id", "current_state", "command_id", "time_limit"):
         value = getattr(response, name)
         if value is not None:
             fields[name] = value
@@ -746,8 +673,6 @@ def decode_response(data: bytes) -> Response:
         "current_state",
         "command_id",
         "time_limit",
-        "successor",
-        "chain_tip",
     }
     if not keys <= set(value) or not set(value) <= keys | optional:
         raise ValueError("invalid response fields")
@@ -771,8 +696,6 @@ def decode_response(data: bytes) -> Response:
             current_state=value.get("current_state"),  # type: ignore[arg-type]
             command_id=value.get("command_id"),  # type: ignore[arg-type]
             time_limit=value.get("time_limit"),  # type: ignore[arg-type]
-            successor=value.get("successor"),  # type: ignore[arg-type]
-            chain_tip=value.get("chain_tip"),  # type: ignore[arg-type]
         )
     except (TypeError, ValueError) as exc:
         raise ValueError("invalid response fields") from exc
@@ -804,9 +727,6 @@ def request_digest(request: Request) -> str:
 
 __all__ = [
     "JOB_OPERATIONS",
-    "MAX_DAEMON_DOCUMENT_BYTES",
-    "ROTATION_KIND",
-    "ROTATION_MEMBERS",
     "Request",
     "Response",
     "decode_request",

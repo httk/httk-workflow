@@ -11,8 +11,15 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from httk.core.crypto import ED25519, MLDSA87_ED448_SHAKE256, generate_private_key, signature_algorithm_available
+from httk.core.crypto import (
+    ED25519,
+    MLDSA87_ED448_SHAKE256,
+    PublicKey,
+    generate_private_key,
+    signature_algorithm_available,
+)
 from httk.core.identity import (
+    OperatorIdentity,
     add_identity,
     identity_key_paths,
     identity_public_key,
@@ -24,7 +31,13 @@ from httk.core.identity import (
 
 import httk.workflow._daemon_client as client_module
 from httk.workflow._daemon_auth import sign_response
-from httk.workflow._daemon_client import Endpoint, decode_matching_response, prepare_job_request, prepare_request
+from httk.workflow._daemon_client import (
+    Endpoint,
+    decode_matching_response,
+    prepare_job_request,
+    prepare_request,
+    require_accepted,
+)
 from httk.workflow._daemon_protocol import Request, Response, encode_request, encode_response, request_digest
 
 #: Tests that create or check composite keys: the backend (cryptography>=48 with OpenSSL >= 3.5) is optional.
@@ -73,7 +86,6 @@ def _write_endpoint(exchange: Path, public_key: str, **changes: object) -> None:
         "configurations": {"cpu": {"digest": CONFIGURATION_DIGEST, "settings": {}}},
         "request_max_age": 3600,
         "signature_algorithms": ["ed25519", "mldsa87-ed448-shake256"],
-        "key_rotation": True,
         "accepted_keys": [],
     }
     document.update(changes)
@@ -551,7 +563,7 @@ def test_daemon_without_the_signing_algorithm_refuses_before_signing(endpoint: E
     if version == 3:  # written before daemons published the member: such a daemon verifies Ed25519 only
         path = endpoint.exchange / "daemon.json"
         value = json.loads(path.read_text(encoding="utf-8"))
-        for name in ("signature_algorithms", "key_rotation", "accepted_keys"):
+        for name in ("signature_algorithms", "accepted_keys"):
             del value[name]
         path.write_text(json.dumps(value), encoding="utf-8")
     assert client_module.read_daemon(endpoint.exchange)["signature_algorithms"] == ("ed25519",)
@@ -588,3 +600,26 @@ def test_composite_daemon_key_needs_a_local_backend_to_verify_responses(
         seed_path=seed,
     )
     assert decode_matching_response(encode_response(response), signed, public_key=public_key) == response
+
+
+def test_the_client_signs_only_with_a_key_the_daemon_accepts(endpoint: Endpoint) -> None:
+    old = resolve_operator_identity("first")
+    assert old.seed_path is not None
+    old_fp = PublicKey.from_text(str(identity_public_key(old.seed_path))).fingerprint
+    new_fp = rekey_identity("first", algorithm=ED25519)["fingerprint"]
+    new = resolve_operator_identity("first")
+    require_accepted({"accepted_keys": (new_fp,)}, new)
+    # A version 3 daemon.json advertises nothing: the key signs and the daemon decides.
+    require_accepted({"accepted_keys": None}, new)
+    # The daemon lists only the old key: no fallback to it, the remedy is named, and so is the explicit selector.
+    with pytest.raises(
+        ValueError,
+        match=rf"does not accept the key {new_fp} that signs here: ask the daemon's operator to authorize {new_fp} "
+        rf".*or sign with a key of the ring it accepts \(--operator first#{old_fp}\)",
+    ):
+        require_accepted({"accepted_keys": (old_fp,)}, new)
+    require_accepted({"accepted_keys": (old_fp,)}, resolve_operator_identity(f"first#{old_fp}"))
+    with pytest.raises(ValueError, match=rf"authorize {new_fp} \('httk daemon set WORKSPACE[^;]*$"):
+        require_accepted({"accepted_keys": ()}, new)
+    with pytest.raises(ValueError, match="no signing key"):
+        require_accepted({"accepted_keys": (new_fp,)}, OperatorIdentity("x", "X", "x@example.test", None))

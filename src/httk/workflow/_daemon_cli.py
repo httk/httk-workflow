@@ -20,14 +20,11 @@ _MODES = {
     "check": "activate the configuration and check the real sandbox and scheduler requirements",
     "run": "activate the configuration and serve the exchange",
     "reload": "activate the changed configuration and launcher bundles; a running daemon restarts on it",
-    "succession": "declare or clear that an authorized key was rotated to a successor",
 }
 _KEYS_HELP = (
     "keys: launchers and authorized_keys (lists, comma-separated), bwrap, python, sbatch, "
     "squeue, scancel (executables), sacct and slurm_conf (optional paths; an empty value unsets), "
-    "max_submissions, force (true or false: approve CPU, memory and time above the sanity limits), "
-    "key_rotation (true or false, default true: let a client rotate its authorized key to a successor; false refuses "
-    "new rotation requests and keeps honouring the recorded successions)"
+    "max_submissions, force (true or false: approve CPU, memory and time above the sanity limits)"
 )
 
 
@@ -41,15 +38,11 @@ def _pair(value: str) -> str:
 
 
 def _add_subcommands(modes: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
-    """Declare the daemon subcommands ``init``, ``set``, ``unset``, ``show``, ``check``, ``run``, ``reload`` and
-    ``succession``."""
+    """Declare the daemon subcommands ``init``, ``set``, ``unset``, ``show``, ``check``, ``run`` and ``reload``."""
 
     for mode, summary in _MODES.items():
         parser = modes.add_parser(mode, help=summary, description=summary[0].upper() + summary[1:])
         parser.set_defaults(daemon_mode=mode)
-        if mode == "succession":
-            _add_succession_actions(parser)
-            continue
         parser.add_argument("workspace", metavar="WORKSPACE", type=Path, help="local workspace data directory")
         if mode in ("init", "set"):
             extra = "; init also takes cluster and scontrol" if mode == "init" else ""
@@ -84,47 +77,12 @@ def _add_subcommands(modes: "argparse._SubParsersAction[argparse.ArgumentParser]
                 "keys",
                 metavar="KEY",
                 nargs="+",
-                help="clear sacct or slurm_conf, or reset max_submissions, force or key_rotation to its default",
+                help="clear sacct or slurm_conf, or reset max_submissions or force to its default",
             )
         if mode == "show":
             parser.add_argument("--json", action="store_true", help="print the description as one JSON document")
         if mode == "run":
             parser.add_argument("--once", action="store_true", help="process one bounded request scan and exit")
-
-
-def _add_succession_actions(parser: argparse.ArgumentParser) -> None:
-    """Declare ``succession add OLD NEW WORKSPACE`` and ``succession clear OLD WORKSPACE``."""
-
-    key_help = "canonical key text, as 'httk identity key' prints it, or the full sha256: fingerprint of a known key"
-    actions = parser.add_subparsers(metavar="ACTION", dest="succession_action", required=True)
-    add = actions.add_parser(
-        "add",
-        help="declare that OLD was rotated to NEW",
-        description=(
-            "Declare that OLD, an authorized key or the tip of a chain rooted in one, was rotated to NEW: NEW then "
-            "signs in its place and controls what it owned. Takes effect at once, also when key_rotation is false; "
-            "it needs a version 7 policy, which any activation by this version writes"
-        ),
-    )
-    add.add_argument("old", metavar="OLD", help=f"the rotated key: {key_help}")
-    add.add_argument("new", metavar="NEW", help=f"its successor: {key_help}")
-    clear = actions.add_parser(
-        "clear",
-        help="clear the succession of OLD",
-        description=(
-            "Clear the succession of OLD: OLD signs and owns again if it is listed, and its successor no longer "
-            "signs for it; the remedy for a rotation the operator did not want (also a forged one: clear it, then "
-            "remove the forged key from authorized_keys if it was listed), for a succession cycle, and for a conflict "
-            "(two successors of OLD recorded at once; neither is honoured). Managers its "
-            "successors started keep claiming OLD's jobs until they end, and are listed as warnings. Running it "
-            "again completes an interrupted clear (no succession of OLD is recorded until then), also by the "
-            "fingerprint 'httk daemon show' lists as a pending clearing"
-        ),
-    )
-    clear.add_argument("old", metavar="OLD", help=f"the rotated key: {key_help}, or of a pending clearing")
-    for action in (add, clear):
-        action.add_argument("workspace", metavar="WORKSPACE", type=Path, help="local workspace data directory")
-        action.add_argument("--json", action="store_true", help="print the description as one JSON document")
 
 
 def _changes(arguments: argparse.Namespace) -> list[tuple[str, str]]:
@@ -221,28 +179,8 @@ def _render(description: dict[str, object]) -> str:
     """Render a daemon description: the fixed enrollment, then the configuration as ``KEY=VALUE`` lines."""
 
     configuration = description["configuration"]
-    successions = description.get("successions", [])
-    pending = description.get("pending_clearings", [])
-    completed = description.get("completed_clearing")
-    assert isinstance(configuration, dict) and isinstance(successions, list) and isinstance(pending, list)
-    lines = [] if completed is None else [f"completed the interrupted clear of {completed}"]
-    lines += [
-        f"{key}: {str(value).lower() if isinstance(value, bool) else value}"
-        for key, value in description.items()
-        if key not in ("configuration", "successions", "pending_clearings", "completed_clearing")
-    ]
-    lines += [
-        f"succession: {item['old']} -> {item['new']} ({item['by']}{', inert' if item.get('inert') else ''}"
-        f"{', conflict' if item.get('conflict') else ''})"
-        for item in successions
-    ]
-    workspace = description.get("workspace", "WORKSPACE")
-    lines += [
-        f"clearing pending: {fingerprint} (an interrupted succession clear: rerun httk daemon succession clear "
-        f"{fingerprint} {workspace})"
-        for fingerprint in pending
-    ]
-    # The configuration follows, as 'set' takes it.
+    assert isinstance(configuration, dict)
+    lines = [f"{key}: {value}" for key, value in description.items() if key != "configuration"]
     for key, value in configuration.items():
         if isinstance(value, list):
             value = ",".join(str(item) for item in value)
@@ -272,13 +210,8 @@ def _local(arguments: argparse.Namespace, workspace: Path) -> list[str] | int:
             f"restarts on it) or when the daemon next starts: httk daemon run {workspace}"
         )
         return 0
-    if mode in ("show", "succession"):
-        if mode == "show":
-            description = _daemon_setup.describe(workspace)
-        elif arguments.succession_action == "add":
-            description = _daemon_setup.add_succession(workspace, arguments.old, arguments.new)
-        else:
-            description = _daemon_setup.remove_succession(workspace, arguments.old)
+    if mode == "show":
+        description = _daemon_setup.describe(workspace)
         print(json.dumps(description, indent=2, sort_keys=True) if arguments.json else _render(description))
         return 0
     snapshot, changed = _daemon_setup.activate(workspace)

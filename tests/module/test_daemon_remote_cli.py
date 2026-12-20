@@ -13,7 +13,7 @@ from typing import cast
 import pytest
 from httk.core.cli import CLIContext
 from httk.core.crypto import PublicKey
-from httk.core.identity import add_identity, identity_public_key
+from httk.core.identity import add_identity, identity_public_key, rekey_identity
 
 from httk.workflow._daemon_auth import sign_response
 from httk.workflow.adapters import PERSISTABLE_REMOTE_SETTINGS, add_remote
@@ -59,7 +59,6 @@ def _write_exchange(exchange: Path, public_key: str, **changes: object) -> Path:
         },
         "request_max_age": 1800,
         "signature_algorithms": ["ed25519", "mldsa87-ed448-shake256"],
-        "key_rotation": True,
         "accepted_keys": [_default_fingerprint()],
     }
     document.update(changes)
@@ -586,6 +585,27 @@ def test_unknown_configuration_refuses_before_signing_or_adapter_call(
     assert "unknown approved daemon configuration 'unknown'" in stderr
     assert "available: serial" in stderr
     assert "daemon request ID:" not in stderr
+
+
+def test_a_key_the_daemon_does_not_accept_fails_fast_before_signing_or_adapter_call(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from httk.workflow.workflow_cli import _daemon_remote as cli
+
+    monkeypatch.setattr(cli, "run_adapter", lambda *_args, **_kwargs: pytest.fail("adapter must not run"))
+    # Rotated locally, while the daemon still lists only the old key: the client never signs with it by itself.
+    previous = rekey_identity("tester")["previous_fingerprint"]
+    new = _default_fingerprint()
+    for args in (
+        ["run", "-w", "cluster:station", "--configuration", "serial", "--request-id", "f" * 32],
+        ["manager", "cancel", "cluster", "--handle", "2" * 32, "--request-id", "1" * 32],
+        ["manager", "status", "cluster", "--request-id", "1" * 32],
+    ):
+        code, stdout, stderr = _command(project, args)
+        assert code == 2 and stdout == ""
+        assert f"ask the daemon's operator to authorize {new}" in stderr
+        assert f"--operator tester#{previous}" in stderr
+        assert "daemon request ID:" not in stderr
 
 
 @pytest.mark.parametrize("wait", ["nan", "inf", "0.049", "120.1"])

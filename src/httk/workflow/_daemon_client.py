@@ -28,7 +28,6 @@ try:
         identity_private_key,
         identity_public_key,
         identity_ring,
-        sign_document,
     )
 except ImportError as _missing:
     raise ImportError("httk-core is too old for this httk-workflow; upgrade httk-core") from _missing
@@ -38,16 +37,7 @@ from ._daemon_auth import sign_request, verify_request, verify_response
 from ._daemon_keys import canonical_public_key
 from ._daemon_mailbox import MailboxDirectory, read_regular
 from ._daemon_policy import PUBLISHED_LAUNCHER_SETTINGS, valid_published_value
-from ._daemon_protocol import (
-    MAX_DAEMON_DOCUMENT_BYTES,
-    Request,
-    Response,
-    decode_request,
-    decode_response,
-    encode_request,
-    request_digest,
-)
-from ._daemon_succession import rotation_statement
+from ._daemon_protocol import Request, Response, decode_request, decode_response, encode_request, request_digest
 
 _LOGGER = logging.getLogger(__name__)
 _SETTING_NAMES = frozenset({"exchange", "daemon_workspace_id", "daemon_enrollment_id", "daemon_public_key"})
@@ -64,6 +54,8 @@ _DAEMON_PROTOCOL_VERSION = 5
 _DAEMON_FILE = "daemon.json"
 _EXCHANGE_FORMAT = "httk-workspace-exchange"
 _EXCHANGE_FILE = "exchange.json"
+#: The largest ``exchange.json`` and ``daemon.json`` a client reads, which the daemon also enforces when it writes.
+MAX_DAEMON_DOCUMENT_BYTES = 64 * 1024
 _SUBDIRECTORIES = ("requests", "responses", "inbox", "outbox", "launchers")
 #: The content file of a request cache entry, the record directory ``daemon-requests/<enrollment>/<request id>/``.
 #: The content file of a cache entry: the file :func:`httk.workflow._fs.publish_record` writes.
@@ -79,7 +71,6 @@ _OUTCOMES = {
     "cancel_manager": frozenset({"cancel_requested", "refused", "busy"}),
     "job_request": frozenset({"applied", "queued", "refused", "uncertain"}),
     "job_request_status": frozenset({"applied", "queued", "refused", "uncertain"}),
-    "rotate_key": frozenset({"rotated", "refused", "busy"}),
 }
 _BOMS = (b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00", b"\xef\xbb\xbf", b"\xfe\xff", b"\xff\xfe")
 _CACHE_FORMAT = "httk-workspace-daemon-request-cache"
@@ -274,8 +265,8 @@ def read_daemon(exchange: Path) -> dict[str, object]:
     :param exchange: Absolute path of the mounted exchange directory.
     :return: The validated daemon document, with ``configurations`` as an immutable mapping,
         ``signature_algorithms`` as a tuple (``("ed25519",)`` for a version 3 document, which predates it), and
-        ``key_rotation`` and ``accepted_keys`` (a tuple of fingerprints), which a version 3 document predates:
-        ``False`` and ``None`` (not advertised) for it.
+        ``accepted_keys``, the fingerprints of the authorized keys, as a tuple (``None``, not advertised, for a
+        version 3 document).
     :raises OSError: If the directory or file cannot be opened without following symlinks.
     :raises ValueError: If the file is not a bounded, strict, valid version 3 or 4 daemon document for protocol 5.
     """
@@ -303,7 +294,7 @@ def read_daemon(exchange: Path) -> dict[str, object]:
         "request_max_age",
     }
     if version >= 4:
-        fields.update({"signature_algorithms", "key_rotation", "accepted_keys"})
+        fields.update({"signature_algorithms", "accepted_keys"})
     if set(value) != fields:
         raise ValueError("invalid daemon.json fields")
     _canonical_uuid(value["workspace_id"], "workspace_id")
@@ -320,12 +311,7 @@ def read_daemon(exchange: Path) -> dict[str, object]:
     value["signature_algorithms"] = (
         _signature_algorithms(value["signature_algorithms"]) if version >= 4 else _LEGACY_SIGNATURE_ALGORITHMS
     )
-    if version >= 4:
-        if type(value["key_rotation"]) is not bool:
-            raise ValueError("key_rotation must be a boolean")
-        value["accepted_keys"] = _accepted_keys(value["accepted_keys"])
-    else:
-        value["key_rotation"], value["accepted_keys"] = False, None
+    value["accepted_keys"] = _accepted_keys(value["accepted_keys"]) if version >= 4 else None
     return value
 
 
@@ -700,49 +686,6 @@ def _decode_cache(data: bytes, endpoint: "Endpoint") -> Request:
     return request
 
 
-def cached_request(endpoint: "Endpoint", request_id: str) -> Request | None:
-    """Return the signed request this host cached under a request ID for the endpoint's enrollment, if any.
-
-    A retry with ``--request-id`` resolves its cached request first, so that it resends exactly what was signed,
-    whatever happened since (a rotation whose response was lost leaves the daemon no longer accepting its signer).
-
-    :param endpoint: The pinned daemon endpoint.
-    :param request_id: The request ID.
-    :return: The exact cached signed request, or ``None`` when none is cached.
-    :raises ValueError: If the cache entry is corrupt or bound to another endpoint.
-    """
-
-    enrollment_id, _ = endpoint.require_daemon()
-    try:
-        cached = _read_cache_file(_cache_directory(enrollment_id) / request_id / _CACHE_RECORD)
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError) as exc:
-        raise ValueError(f"cached daemon request {request_id} is corrupt: {exc}") from exc
-    try:
-        return _decode_cache(cached, endpoint)
-    except ValueError as exc:
-        raise ValueError(f"cached daemon request {request_id} is corrupt: {exc}") from exc
-
-
-def rotated_as_intended(response: Response, new_key: str) -> bool:
-    """Return whether a ``rotate_key`` response means the old key now rotates to *new_key*.
-
-    It does when the response's structured ``successor`` (the fingerprint of the key the daemon rotated the old key
-    to) is *new_key*'s: a ``rotated`` response, or a ``key_rotated`` refusal because the rotation was recorded before
-    (by a request whose response was lost), also when *new_key* was rotated further since; the chain from the old key
-    then passes *new_key*. The free-text detail is never read.
-
-    :param response: The verified response.
-    :param new_key: The canonical key the rotation was to.
-    :return: Whether the daemon rotated the old key to *new_key*.
-    """
-
-    if response.outcome != "rotated" and (response.outcome, response.reason) != ("refused", "key_rotated"):
-        return False
-    return response.successor is not None and response.successor == PublicKey.from_text(new_key).fingerprint
-
-
 def _same_intent(saved: Request, intent: Request) -> bool:
     """Report whether two requests differ only in signature material and time."""
 
@@ -764,7 +707,6 @@ def _same_intent(saved: Request, intent: Request) -> bool:
         saved.configuration_digest,
         saved.time_limit,
         saved.keep_budget,
-        _rotated_keys(saved),
     ) == (
         intent.request_id,
         intent.workspace_id,
@@ -783,24 +725,23 @@ def _same_intent(saved: Request, intent: Request) -> bool:
         intent.configuration_digest,
         intent.time_limit,
         intent.keep_budget,
-        _rotated_keys(intent),
     )
 
 
-def _rotated_keys(request: Request) -> tuple[str, str] | None:
-    """Return the old and new key of a rotation request: its intent, whatever the statement's signature."""
-
-    if request.rotation is None:
-        return None
-    return request.rotation["old_key"], request.rotation["new_key"]
-
-
-def prepare_job_request(endpoint: "Endpoint", intent: Request, *, seed_path: Path | None = None) -> Request:
+def prepare_job_request(
+    endpoint: "Endpoint",
+    intent: Request,
+    *,
+    seed_path: Path | None = None,
+    live: Mapping[str, object] | None = None,
+) -> Request:
     """Reuse a cached job command's active snapshot pin after checking every other semantic field.
 
     :param endpoint: Endpoint whose identities and response pin bind the request.
     :param intent: Unsigned job request built from the currently published snapshot.
     :param seed_path: Explicit operator identity seed, or the configured default identity.
+    :param live: The validated ``daemon.json`` the caller just read for this request (:meth:`Endpoint.live`),
+        which spares reading it again; read here when omitted.
     :return: The exact cached signed request, or a newly signed and cached request.
     :raises ValueError: If the request, endpoint, cache, or local signer conflicts.
     :raises OSError: If the private cache cannot be read or written.
@@ -813,7 +754,7 @@ def prepare_job_request(endpoint: "Endpoint", intent: Request, *, seed_path: Pat
     try:
         cached = _read_cache_file(cache_path)
     except FileNotFoundError:
-        return prepare_request(endpoint, intent, seed_path=seed_path)
+        return prepare_request(endpoint, intent, seed_path=seed_path, live=live)
     except (OSError, ValueError) as exc:
         raise ValueError("cached daemon request is corrupt") from exc
     try:
@@ -836,34 +777,10 @@ def _adopt_cached(endpoint: "Endpoint", cached: bytes, intent: Request, seed_pat
     if not _same_intent(saved, intent):
         raise ValueError("cached daemon request intent conflicts")
     current_key = identity_public_key(seed_path)
-    signer = cast(str, saved.operator_key)
-    if current_key is None or (current_key != signer and not _rotated_from(endpoint, signer, current_key)):
+    if current_key is None or current_key != saved.operator_key:
         raise ValueError(f"cached daemon request signer conflicts with the local identity{_signer_hint(saved)}")
-    verify_request(saved, [signer])
+    verify_request(saved, [current_key])
     return saved
-
-
-def _rotated_from(endpoint: "Endpoint", old_key: str, new_key: str) -> bool:
-    """The client's form of the daemon's ownership rule for an exact retry: whether *new_key* owns what *old_key*
-    signed, as far as this host can tell.
-
-    Both keys are in one local identity's key ring, and the daemon accepts the new key and no longer the old one:
-    the daemon rotated it, and replays an exact retry of what it signed before its rotation.
-    """
-
-    try:
-        short = identity_for_key(old_key)
-        if short is None or identity_for_key(new_key) != short:
-            return False
-        accepted = endpoint.live()["accepted_keys"]
-    except (OSError, ValueError, RuntimeError):
-        return False
-    if not isinstance(accepted, tuple):
-        return False
-    return (
-        PublicKey.from_text(new_key).fingerprint in accepted
-        and PublicKey.from_text(old_key).fingerprint not in accepted
-    )
 
 
 def _signer_hint(saved: Request) -> str:
@@ -903,39 +820,23 @@ def _require_algorithms(live: Mapping[str, object], endpoint: "Endpoint", seed_p
 
 
 _AUTHORIZE_HINT = (
-    "ask the daemon's operator to authorize it ('httk daemon set WORKSPACE --add authorized_keys=KEY' on the daemon "
-    "host, with the key text 'httk identity key' prints)"
+    "('httk daemon set WORKSPACE --add authorized_keys=KEY' on the daemon host, with the key text 'httk identity key' "
+    "prints, then 'httk daemon reload WORKSPACE')"
 )
 
 
-@dataclass(frozen=True, slots=True)
-class DaemonSigner:
-    """The key a client signs its daemon requests with, and the key it first rotates to it, if any.
+def require_accepted(live: Mapping[str, object], identity: OperatorIdentity) -> None:
+    """Refuse, before anything is signed or sent, a key the daemon does not accept.
 
-    :param identity: The selected identity; its ``seed_path`` signs.
-    :param rotate_from: The seed of the one other key of the identity's ring the daemon accepts: the client first
-        rotates it to the identity's key (``rotate_key``), then signs with that. ``None`` when no rotation is due.
-    """
-
-    identity: OperatorIdentity
-    rotate_from: Path | None = None
-
-
-def select_signer(live: Mapping[str, object], identity: OperatorIdentity, *, explicit: bool) -> DaemonSigner:
-    """Decide, from the keys a daemon accepts, how a client signs: deterministic, and failing fast.
-
-    The selected key signs when the daemon accepts it, and also when the daemon advertises nothing (a version 3
-    ``daemon.json``): the daemon decides. An explicitly selected key (``--operator SHORT#SELECTOR``) is never
-    rotated to. Otherwise, when the daemon rotates keys and accepts exactly one other key of the identity's ring,
-    that key is rotated to the selected one first. Anything else fails before a request is sent, naming the remedy.
-    There is no loop over ring keys, and a timeout or ``not_owner`` never rotates.
+    The daemon answers no request signed by a key outside its ``authorized_keys``, so a key missing from the
+    advertised ``accepted_keys`` fails fast, naming the remedy, rather than waiting in vain. A version 3
+    ``daemon.json`` advertises nothing: the key signs and the daemon decides. The client never signs with another
+    key in place of the selected one; a key of the identity's ring that the daemon accepts is only named, for an
+    explicit ``--operator SHORT#sha256:FINGERPRINT``.
 
     :param live: The validated live ``daemon.json`` (:meth:`Endpoint.live`).
     :param identity: The selected identity; it signs with its ``seed_path``.
-    :param explicit: Whether one key was selected explicitly.
-    :return: The signer.
-    :raises ValueError: If the identity has no signing key, or the daemon accepts it neither now nor after the one
-        rotation this allows.
+    :raises ValueError: If the identity has no signing key here, or the daemon does not accept its key.
     """
 
     if identity.seed_path is None:
@@ -945,84 +846,38 @@ def select_signer(live: Mapping[str, object], identity: OperatorIdentity, *, exp
         raise ValueError(f"the selected identity has no signing key at {identity.seed_path}")
     accepted = live.get("accepted_keys")
     if accepted is None:
-        return DaemonSigner(identity)
+        return
     accepted = cast(tuple[str, ...], accepted)
     fingerprint = PublicKey.from_text(key).fingerprint
     if fingerprint in accepted:
-        return DaemonSigner(identity)
-    if explicit:
-        raise ValueError(
-            f"the daemon does not accept the selected key {fingerprint}: {_AUTHORIZE_HINT}, or select a key it accepts"
-        )
+        return
     short = identity_for_key(key)
-    ring = () if short is None else identity_ring(short)
-    others = [item for item in ring if item.fingerprint in accepted and item.public_key != key]
-    if not others:
-        raise ValueError(f"the daemon accepts no key of identity {short!r}; for {fingerprint}, {_AUTHORIZE_HINT}")
-    if len(others) > 1:
-        listed = ", ".join(item.fingerprint for item in others)
-        raise ValueError(
-            f"the daemon does not accept {fingerprint}, the default key of identity {short!r}, but accepts several "
-            f"of its other keys ({listed}): sign with one (--operator {short}#sha256:FINGERPRINT), or rotate one to "
-            f"the default key (httk manager rotate-key -w REMOTE:WS --operator {short}#sha256:FINGERPRINT)"
-        )
-    (old,) = others
-    if live.get("key_rotation") is not True:
-        raise ValueError(
-            f"the daemon does not accept {fingerprint}, the default key of identity {short!r}, and does not rotate "
-            f"keys: sign with the key it accepts (--operator {old.selector}), or {_AUTHORIZE_HINT}"
-        )
-    if old.seed_path is None or old.ambiguous:
-        raise ValueError(
-            f"the daemon accepts only {old.fingerprint} of identity {short!r}, which cannot sign here (verify-only or "
-            f"ambiguous); for {fingerprint}, {_AUTHORIZE_HINT}"
-        )
-    return DaemonSigner(identity, old.seed_path)
-
-
-def rotation_intent(endpoint: "Endpoint", request_id: str, *, old_seed: Path, new_seed: Path) -> Request:
-    """Build the unsigned ``rotate_key`` request that rotates one key to another: the new key signs its statement
-    here; the old key signs the request (:func:`prepare_request` with *old_seed*).
-
-    :param endpoint: The pinned daemon endpoint.
-    :param request_id: The request's identifier.
-    :param old_seed: The seed of the key the daemon accepts now.
-    :param new_seed: The seed of the key it is rotated to.
-    :return: The request intent.
-    :raises ValueError: If a seed is missing, the keys are the same, or the daemon is not pinned.
-    """
-
-    enrollment_id, _ = endpoint.require_daemon()
-    old_key, new_key = identity_public_key(old_seed), identity_public_key(new_seed)
-    if old_key is None or new_key is None:
-        raise ValueError("a key rotation needs the seeds of both keys")
-    if old_key == new_key:
-        raise ValueError("a key rotation needs two different keys")
-    statement = sign_document(
-        rotation_statement(
-            old_key=old_key,
-            new_key=new_key,
-            workspace_id=endpoint.workspace_id,
-            enrollment_id=enrollment_id,
-            request_id=request_id,
-        ),
-        seed_path=new_seed,
-    )
-    return Request(
-        request_id,
-        endpoint.workspace_id,
-        "rotate_key",
-        enrollment_id=enrollment_id,
-        rotation={name: str(value) for name, value in statement.items()},
+    others = [
+        item.selector
+        for item in (() if short is None else identity_ring(short))
+        if item.fingerprint in accepted and item.public_key != key and item.seed_path is not None
+    ]
+    alternative = "" if not others else f"; or sign with a key of the ring it accepts (--operator {others[0]})"
+    raise ValueError(
+        f"the daemon does not accept the key {fingerprint} that signs here: ask the daemon's operator to authorize "
+        f"{fingerprint} {_AUTHORIZE_HINT}{alternative}"
     )
 
 
-def prepare_request(endpoint: "Endpoint", intent: Request, *, seed_path: Path | None = None) -> Request:
+def prepare_request(
+    endpoint: "Endpoint",
+    intent: Request,
+    *,
+    seed_path: Path | None = None,
+    live: Mapping[str, object] | None = None,
+) -> Request:
     """Sign and durably cache one request, or return its exact cached retry.
 
     :param endpoint: Endpoint whose identities and response pin bind the request.
     :param intent: Unsigned request identity and operation fields.
     :param seed_path: Explicit operator identity seed, or the configured default identity.
+    :param live: The validated ``daemon.json`` the caller just read for this request (:meth:`Endpoint.live`),
+        which spares reading it again; read here when omitted.
     :return: The exact initially signed request, including its original timestamps.
     :raises ValueError: If the intent, endpoint, cache, or local signer conflicts.
     :raises OSError: If the private cache cannot be written durably.
@@ -1059,7 +914,8 @@ def prepare_request(endpoint: "Endpoint", intent: Request, *, seed_path: Path | 
     if cached is not None:
         return _adopt_cached(endpoint, cached, intent, seed_path)
 
-    live = endpoint.live()
+    if live is None:
+        live = endpoint.live()
     if intent.operation == "start_manager":
         approved = cast(Mapping[str, Mapping[str, object]], live["configurations"]).get(intent.profile or "")
         if approved is None:
@@ -1069,13 +925,6 @@ def prepare_request(endpoint: "Endpoint", intent: Request, *, seed_path: Path | 
     elif intent.operation == "job_request" and intent.configuration_digest != live["configuration_digest"]:
         raise ValueError("daemon configuration digest does not match the active endpoint snapshot")
     _require_algorithms(live, endpoint, seed_path)
-    if intent.rotation is not None:
-        algorithm = PublicKey.from_text(intent.rotation["new_key"]).algorithm
-        if algorithm not in cast(tuple[str, ...], live["signature_algorithms"]):
-            raise ValueError(
-                f"the daemon at {endpoint.exchange} cannot verify the requests of a {algorithm} key: upgrade httk on "
-                "the daemon host and restart the daemon, or rotate to a key of an algorithm it verifies"
-            )
     signed = sign_request(intent, seed_path=seed_path, lifetime=min(3600, cast(int, live["request_max_age"])))
     current_key = identity_public_key(seed_path)
     if current_key is None or signed.operator_key != current_key:
@@ -1409,17 +1258,13 @@ def exchange(endpoint: Endpoint, request: Request, *, wait_seconds: float = 10) 
 
 
 __all__ = [
-    "DaemonSigner",
     "Endpoint",
-    "cached_request",
     "decode_matching_response",
     "exchange",
     "prepare_job_request",
     "prepare_request",
     "read_daemon",
     "read_exchange",
-    "rotated_as_intended",
-    "rotation_intent",
-    "select_signer",
+    "require_accepted",
     "take_back",
 ]

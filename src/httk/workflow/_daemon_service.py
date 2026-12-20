@@ -12,26 +12,22 @@ import stat
 import sys
 import threading
 import time
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
 from typing import TypedDict, cast
 
-from httk.core.crypto import SIGNATURE_ALGORITHMS, signature_algorithm_available
-
-from . import _fs, _kernel
-from ._daemon_activation import activation_document, policy_digest, read_active_snapshot, verify_active_snapshot
+from . import _kernel
+from ._daemon_activation import activation_document, read_active_snapshot, verify_active_snapshot
 from ._daemon_auth import CLOCK_SKEW_SECONDS, check_request_time, sign_response, verify_request
-from ._daemon_document import DAEMON_DOCUMENT, accepted_keys, daemon_document
 from ._daemon_jobs import JobExecutor
 from ._daemon_keys import (
     REKEY_OWNERSHIP_HINT,
     read_response_seed,
     require_request_verification,
     require_response_signing,
-    response_public_key,
     response_seed_path,
 )
 from ._daemon_mailbox import MAX_DIRECTORY_ENTRIES, MAX_SCANNED_ENTRIES, MailboxDirectory
@@ -40,20 +36,6 @@ from ._daemon_protocol import Request, Response, decode_request, encode_response
 from ._daemon_scope import read_execution_scope
 from ._daemon_slurm import KILL_GRACE_SECONDS, SchedulerError, SlurmGateway, Submission, excerpt
 from ._daemon_state import CapacityError, ConflictError, Entry, Ledger, LedgerError, refusal_response
-from ._daemon_succession import (
-    Succession,
-    Successions,
-    check_rotation,
-    clear_succession,
-    clearing_markers,
-    clearing_refusal,
-    heal_successions,
-    key_fingerprint,
-    ownership,
-    pending_clearings,
-    read_successions,
-    record_succession,
-)
 from ._durations import effective_time_limit
 from ._exchange import ExchangeUnavailableError, publish_file
 from .models import LAUNCHERS_DIRECTORY
@@ -269,36 +251,6 @@ class ExchangePublisher:
         if self._publish("managers.json", data):
             self._managers = managers
 
-    def publish_daemon_document(self, data: bytes) -> bool:
-        """Publish ``daemon.json`` again, after the accepted keys changed.
-
-        :param data: The document (:func:`httk.workflow._daemon_document.daemon_document`).
-        :return: Whether the file was installed; a failure is logged.
-        """
-
-        return self._publish(DAEMON_DOCUMENT, data)
-
-    def daemon_document_installed(self, data: bytes) -> bool:
-        """Return whether ``daemon.json`` holds exactly *data* now.
-
-        The only read of the exchange: the published document is compared with the one this instance would install,
-        so whichever instance or operator installed another one (a stale set of accepted keys, or a client's file),
-        the next poll installs it again. It is opened by descriptor without following a symlink or blocking on a
-        FIFO, and read up to one byte more than *data*; anything unreadable, larger or different is not current.
-
-        :param data: The document this instance would install.
-        :return: Whether the installed document is byte for byte *data*.
-        """
-
-        try:
-            exchange = _open_directory(self._exchange)
-            try:
-                return _fs.read_bounded(_fs.anchored(exchange, DAEMON_DOCUMENT), len(data), nonblock=True) == data
-            finally:
-                os.close(exchange)
-        except (OSError, ValueError, _fs.UnsafePath, _fs.TooLarge):
-            return False
-
     def publish_log(self, handle: str, data: bytes) -> bool:
         """Publish one manager's Slurm (launcher) output tail as ``launchers/<handle>.log``.
 
@@ -396,38 +348,6 @@ class Broker:
         self._retired_at: float | None = None
         self._warned: set[tuple[str, str]] = set()
         self._counts: tuple[int, ...] | None = None
-        #: Why ``daemon.json`` could not be built at the last attempt, logged once until it changes or clears.
-        self._unpublishable: str | None = None
-        #: The succession conflicts last logged, logged again only when they change.
-        self._conflicts: dict[str, tuple[str, ...]] = {}
-
-    def _successions(self) -> Successions:
-        """Return the recorded key successions; none for a version 6 policy, which honours none. A version 7 policy
-        honours them whether or not ``key_rotation`` admits new rotations.
-
-        :return: The successions.
-        :raises LedgerError: If a record is invalid: protected state is damaged.
-        """
-
-        if self.policy.key_epochs is None:
-            return Successions()
-        try:
-            return read_successions(self.ledger.directory)
-        except ValueError as exc:
-            raise LedgerError(f"invalid daemon key successions: {exc}") from exc
-
-    def owns(self, request_key: str | None, owner_key: str | None) -> bool:
-        """Return whether a request signed by *request_key* controls what *owner_key* owns: the same key, or a key
-        the daemon rotated it to (:meth:`httk.workflow._daemon_succession.Successions.owns`).
-
-        :param request_key: The key that signed the request.
-        :param owner_key: The key that signed the start of the manager.
-        :return: Whether the request controls it.
-        """
-
-        if request_key is None or owner_key is None:
-            return False
-        return request_key == owner_key or self._successions().owns(request_key, owner_key, self.policy.listings)
 
     @staticmethod
     def _response(request: Request, outcome: str, **fields: str | None) -> Response:
@@ -441,13 +361,10 @@ class Broker:
         )
 
     @classmethod
-    def _request_refusal(
-        cls, request: Request, reason: str, detail: str | None = None, **rotation: str | None
-    ) -> Response:
-        """Build a refusal with the command identity required by job operations, and the *rotation* fields of a
-        ``key_rotated`` refusal (:meth:`_rotation_fields`)."""
+    def _request_refusal(cls, request: Request, reason: str, detail: str | None = None) -> Response:
+        """Build a refusal with the command identity required by job operations."""
 
-        fields: dict[str, str | None] = {"reason": reason, "detail": detail, **rotation}
+        fields: dict[str, str | None] = {"reason": reason, "detail": detail}
         if request.operation == "job_request":
             fields["command_id"] = request.request_id
             fields["detail"] = detail or reason.replace("_", " ")
@@ -561,14 +478,12 @@ class Broker:
             raise LedgerError("finished request has no response")
         return stored
 
-    def _refuse(self, entry: Entry, reason: str, detail: str | None = None, **rotation: str | None) -> Response:
+    def _refuse(self, entry: Entry, reason: str, detail: str | None = None) -> Response:
         request = entry.request
         handle = request.handle
         return self._finish(
             entry,
-            self._response(
-                request, "refused", reason=reason, detail=detail, **rotation, **({"handle": handle} if handle else {})
-            ),
+            self._response(request, "refused", reason=reason, detail=detail, **({"handle": handle} if handle else {})),
         )
 
     @staticmethod
@@ -585,35 +500,6 @@ class Broker:
         )
         return detail
 
-    def _rotation_fields(self, key: str | None, successions: Successions) -> dict[str, str | None]:
-        """Return the structured rotation fields of a response about *key*: the fingerprints of its honoured
-        successor and of its chain's accepted tip; empty when *key* was not rotated."""
-
-        successor = successions.successor(key, self.policy.listings)
-        if successor is None:
-            return {}
-        tip = successions.tip(key, self.policy.listings)
-        return {"successor": key_fingerprint(successor), "chain_tip": None if tip is None else key_fingerprint(tip)}
-
-    def _rotated(self, request: Request) -> tuple[str, dict[str, str | None]] | None:
-        """Return the refusal detail and rotation fields of a request whose signing key the daemon rotated, or
-        ``None`` when it was not.
-
-        A rotated key signs nothing new: its request is refused before it is admitted, and an admitted one that
-        nothing was decided for yet (an instance crashed after admitting it) is refused before it is decided.
-        """
-
-        successions = self._successions()
-        successor = successions.rotated_to(request.operator_key, self.policy.listings)
-        if successor is None:
-            return None
-        fingerprint = key_fingerprint(successor)
-        detail = (
-            f"this key was rotated to {fingerprint}: sign with that key (--operator SHORT#{fingerprint}; "
-            "'httk identity show' lists the ring)"
-        )
-        return detail, self._rotation_fields(request.operator_key, successions)
-
     def _refusal_reason(self, request: Request) -> str | None:
         """Return why a start must be refused, or ``None`` when it may be submitted."""
 
@@ -622,8 +508,6 @@ class Broker:
             check_request_time(request, max_age=self.policy.request_max_age)
         except ValueError:
             return "request_expired"
-        if self._rotated(request) is not None:
-            return "key_rotated"
         try:
             launcher = self.policy.launcher(request.profile)
         except ValueError:
@@ -670,24 +554,13 @@ class Broker:
         assert handle is not None and request.profile is not None
         if request.operator_key is None:
             raise LedgerError("admitted manager start has no operator key")
-        # The manager claims the jobs of the key and of every key the daemon rotated to it.
-        predecessors = self._successions().predecessors(request.operator_key, self.policy.listings)
         time_limit: str | None = None
         try:
             launcher = self.policy.launcher(request.profile)
             time_limit = effective_time_limit(dict(launcher.settings), request.time_limit)
-            if predecessors:
-                submission = self.gateway.submit(
-                    launcher,
-                    handle,
-                    operator_key=request.operator_key,
-                    time_limit=request.time_limit,
-                    predecessors=predecessors,
-                )
-            else:
-                submission = self.gateway.submit(
-                    launcher, handle, operator_key=request.operator_key, time_limit=request.time_limit
-                )
+            submission = self.gateway.submit(
+                launcher, handle, operator_key=request.operator_key, time_limit=request.time_limit
+            )
             if (
                 type(submission) is not Submission
                 or _JOB_ID.fullmatch(submission.job_id) is None
@@ -732,17 +605,11 @@ class Broker:
             check_request_time(request, max_age=self.policy.request_max_age)
         except ValueError:
             return self._refuse(entry, "request_expired")
-        # Only the key that signed the start, and the keys the daemon rotated it to, control the manager. Every
-        # admitted start was verified, so its stored request carries the key; a stored start without one (none is
-        # known) would be controlled by any key.
-        if manager.request.operator_key is not None and not self.owns(
-            request.operator_key, manager.request.operator_key
-        ):
+        # Only the key that signed the start controls the manager. Every admitted start was verified, so its stored
+        # request carries the key; a stored start without one (none is known) would be controlled by any key.
+        if manager.request.operator_key is not None and manager.request.operator_key != request.operator_key:
             return self._refuse(
-                entry,
-                "not_owner",
-                f"only the key that started the manager, or a key the daemon rotated it to, may control it; "
-                f"{REKEY_OWNERSHIP_HINT}",
+                entry, "not_owner", f"only the key that started the manager may control it; {REKEY_OWNERSHIP_HINT}"
             )
 
         if request.operation == "manager_status":
@@ -770,36 +637,14 @@ class Broker:
             return self._refuse(entry, "scheduler_unavailable", self._scheduler_failed(request, request.handle, exc))
         return self._finish(entry, self._response(request, "cancel_requested", handle=request.handle))
 
-    def _undecided(self, entry: Entry) -> bool:
-        """Whether nothing was decided for an admitted request without a response: it is to be executed afresh, not
-        recovered. A start's decision (:meth:`_start`) and a job command's execution decision are recovered, and a
-        rotation (:meth:`_rotate`) checks its own preconditions again."""
-
-        operation = entry.request.operation
-        if operation in ("start_manager", "rotate_key"):
-            return False
-        if operation == "job_request":
-            return self.job_executor is not None and self.ledger.execution_decision(entry) is None
-        return True
-
     def _execute(self, entry: Entry) -> Response | None:
         if entry.response is not None:
-            if entry.request.operation == "rotate_key":
-                # The retry of a rotation whose response or advertisement was lost: install daemon.json again.
-                self._advertise(force=True)
             return entry.response
         # Nothing executes, and no start is decided, for a configuration that is no longer active.
         self._fence()
         request = entry.request
         if request.operation == "start_manager":
             return self._start(entry)
-        # A replay of an admitted request is recovered only from what was completed or decided; anything still to
-        # be done is authorized again first, so a key rotated since its admission executes nothing new.
-        if self._undecided(entry) and (rotated := self._rotated(request)) is not None:
-            detail, fields = rotated
-            if request.operation == "job_request":
-                return self._finish(entry, self._request_refusal(request, "key_rotated", detail, **fields))
-            return self._refuse(entry, "key_rotated", detail, **fields)
         try:
             check_request_time(request, max_age=self.policy.request_max_age)
         except ValueError:
@@ -815,8 +660,6 @@ class Broker:
             return self._refuse(entry, "request_expired")
         if request.operation == "health":
             return self._finish(entry, self._response(request, "ready"))
-        if request.operation == "rotate_key":
-            return self._rotate(entry)
         if request.operation == "job_request":
             if self.job_executor is None:
                 return self._finish(
@@ -832,276 +675,9 @@ class Broker:
             return self._finish(entry, self.job_executor.execute(entry))
         return self._manager(entry)
 
-    def _rotate(self, entry: Entry) -> Response:
-        """Record that the request's key was rotated to the key its rotation statement names, once.
-
-        The preconditions: key rotation is enabled; the statement binds this request and its signing key and the new
-        key signed it; the old key is accepted (listed, or the tip of a chain rooted in a listed key) and was not
-        rotated; the new key has no live succession; and the whole chain through the new succession, from every
-        listed key that reaches it, stays sound (:meth:`httk.workflow._daemon_succession.Successions.defect`). The
-        record is then published exclusively, under the listing epochs of every listed key whose chain reaches the
-        old key: of two rotations of one key, racing on any brokers, exactly one is recorded, and the other is
-        refused. A rotation of a key whose clearing is under way (an operator's ``httk daemon succession clear``,
-        maybe interrupted) is refused as ``rotation_unavailable`` until the clearing is completed, since no healing
-        carries a succession of that key. The records are then read again, and a rotation that a concurrent one made
-        unsound (a cycle, a conflict, a chain beyond its bound) is withdrawn and refused; so is one recorded while a
-        clearing of the old key started, and one recorded while an activation published another policy
-        (:meth:`_withdraw`), which the client retries under the new policy. A sound one is healed with
-        the others (:meth:`_heal`), so every succession carries the epochs of every listing that reaches it now.
-        ``daemon.json`` is published again with the accepted keys, also when an identical retry is replayed. A
-        ``rotated`` response, and a ``key_rotated`` refusal, carry the fingerprints of the old key's successor and of
-        its chain's accepted tip.
-        """
-
-        request = entry.request
-        rotation, old = request.rotation, request.operator_key
-        assert rotation is not None and old is not None
-        if not self.policy.rotation_enabled:
-            return self._refuse(
-                entry,
-                "key_rotation_disabled",
-                "this daemon does not rotate keys (key_rotation is off); ask the operator to authorize the new key",
-            )
-        listed = self.policy.listings
-        successions = self._successions()
-        try:
-            new = check_rotation(
-                rotation,
-                old_key=old,
-                workspace_id=request.workspace_id,
-                enrollment_id=request.enrollment_id,
-                request_id=request.request_id,
-            )
-        except ValueError as exc:
-            return self._refuse(entry, "invalid_rotation", excerpt(str(exc), 1000))
-        current = successions.successor(old, listed)
-        if current == new:
-            # A crash or a failed publication may have left the records unhealed or the advertisement stale.
-            self._heal(listed)
-            self._advertise(force=True)
-            return self._finish(entry, self._rotated_response(request, new, successions))
-        if current is not None:
-            return self._refuse(
-                entry,
-                "key_rotated",
-                f"this key was rotated to {key_fingerprint(current)} already",
-                **self._rotation_fields(old, successions),
-            )
-        if not successions.authorized(old, listed):
-            return self._refuse(
-                entry,
-                "not_authorized",
-                "the signing key is neither in authorized_keys nor the tip of a chain rooted there",
-            )
-        if successions.retired(new, listed):
-            return self._refuse(entry, "invalid_rotation", f"the new key {key_fingerprint(new)} was rotated already")
-        # No succession of a key whose clearing is under way: no healing would carry it. The markers are read before
-        # the recording, so a clearing that starts meanwhile withdraws it below.
-        try:
-            clearings = clearing_markers(self.ledger.directory, old)
-            refusal = clearing_refusal(self.ledger.directory, old)
-        except OSError as exc:
-            _LOGGER.warning("daemon_rotation_unrecorded request_id=%s reason=%s", request.request_id, exc)
-            return self._refuse(entry, "rotation_unavailable", "the daemon could not record the rotation; retry")
-        if refusal is not None:
-            return self._refuse(entry, "rotation_unavailable", refusal)
-        try:
-            succession = Succession(old, new, successions.epochs(old, listed), rotation)
-        except ValueError as exc:
-            return self._refuse(entry, "invalid_rotation", excerpt(str(exc), 1000))
-        if (defect := successions.with_record(succession).defect(old, new, listed)) is not None:
-            return self._refuse(entry, *defect)
-        try:
-            won, recorded = record_succession(self.ledger.directory, succession)
-        except (OSError, ValueError) as exc:
-            # A record that was published all the same still takes effect: daemon.json and every later request
-            # name the successor.
-            _LOGGER.warning("daemon_rotation_unrecorded request_id=%s reason=%s", request.request_id, exc)
-            return self._refuse(entry, "rotation_unavailable", "the daemon could not record the rotation; retry")
-        if recorded.new_key != new:
-            return self._refuse(
-                entry,
-                "key_rotated",
-                f"this key was rotated to {key_fingerprint(recorded.new_key)} meanwhile",
-                **self._rotation_fields(old, self._successions()),
-            )
-        # A concurrent recording (another broker, or the operator) may have closed a cycle, given the old key another
-        # successor, or pushed a chain through it beyond its bound: then this rotation is withdrawn and refused.
-        if (defect := self._successions().defect(old, new, listed)) is not None:
-            if won:
-                clear_succession(self.ledger.directory, old, succession)
-            _LOGGER.warning(
-                "daemon_rotation_withdrawn request_id=%s reason=%s: %s", request.request_id, defect[0], defect[1]
-            )
-            return self._refuse(
-                entry, defect[0], f"a concurrent rotation made this one unsound: {defect[1]}; it was withdrawn"
-            )
-        # The operator's clearing of the old key wins over a rotation recorded while it started.
-        try:
-            refusal = clearing_refusal(self.ledger.directory, old, clearings)
-        except OSError as exc:
-            refusal = f"the daemon could not check for a clearing of the key ({excerpt(str(exc), 200)})"
-        if refusal is not None:
-            if won:
-                clear_succession(self.ledger.directory, old, succession)
-            _LOGGER.warning("daemon_rotation_withdrawn request_id=%s reason=clearing: %s", request.request_id, refusal)
-            return self._refuse(entry, "rotation_unavailable", f"{refusal}; it was withdrawn")
-        # An activation that published another policy after this broker's check may have carried the records over
-        # to it before this one was recorded: then it is withdrawn, and the retry runs under the new policy.
-        if (changed := self._configuration_changed()) is not None:
-            return self._withdraw(entry, succession, won, changed)
-        _LOGGER.info(
-            "daemon_key_rotated old=%s new=%s request_id=%s",
-            key_fingerprint(old),
-            key_fingerprint(new),
-            request.request_id,
-        )
-        self._heal(listed)
-        self._advertise(force=True)
-        return self._finish(entry, self._rotated_response(request, new, self._successions()))
-
-    def _configuration_changed(self) -> str | None:
-        """Return why the active snapshot is no longer the one this broker serves, or ``None`` while it is."""
-
-        try:
-            self._fence()
-        except _ActivationChanged as exc:
-            return str(exc)
-        return None
-
-    def _withdraw(self, entry: Entry, succession: Succession, won: bool, reason: str) -> Response:
-        """Withdraw a rotation recorded while an activation published another policy, and refuse it for a retry.
-
-        The activation carries over to the new policy what was recorded before it published, and reads the records
-        again after it published (:func:`httk.workflow._daemon_setup._carry_successions`); this broker recorded
-        before it saw the change, so the activation may have missed the record. The record is withdrawn (when this
-        broker published it) and the request refused as ``rotation_unavailable``: the client's retry is decided
-        under the new policy. A twin an activation already carried over stays, and the retry finds the rotation
-        recorded. When another instance, serving the new policy, answered the request first relying on the same
-        record, the record is restored: the answer that counts is that instance's.
-        """
-
-        if won:
-            clear_succession(self.ledger.directory, succession.old_key, succession)
-        _LOGGER.warning(
-            "daemon_rotation_withdrawn request_id=%s reason=configuration_changed: %s",
-            entry.request.request_id,
-            excerpt(reason, 1000),
-        )
-        response = self._refuse(
-            entry,
-            "rotation_unavailable",
-            "the daemon configuration changed while the rotation was recorded, so it was withdrawn; retry",
-        )
-        if won and response.outcome == "rotated":
-            try:
-                record_succession(self.ledger.directory, succession)
-            except (OSError, ValueError) as exc:
-                _LOGGER.warning("daemon_rotation_unrestored request_id=%s reason=%s", entry.request.request_id, exc)
-        return response
-
-    def _heal(self, listed: Mapping[str, str]) -> None:
-        """Record again, under every listing that reaches it now, each honoured succession that lacks one
-        (:func:`httk.workflow._daemon_succession.heal_successions`).
-
-        This runs after the rotation's own record was read back with the others: of two rotations recorded at once
-        from one snapshot (A -> B by one broker, B -> C by another), the one published last reads both, so B -> C
-        then also carries the epoch of A's listing, and removing B's listing later never un-retires B. A failure is
-        logged: the rotation is recorded all the same, and the next activation heals the records before it
-        publishes its policy.
-        """
-
-        try:
-            heal_successions(self.ledger.directory, listed)
-        except (OSError, ValueError) as exc:
-            _LOGGER.warning("daemon_succession_unhealed reason=%s", excerpt(str(exc), 1000))
-
-    def _rotated_response(self, request: Request, new: str, successions: Successions) -> Response:
-        """Return the ``rotated`` response of a rotation to *new*: its ``successor`` is *new* whatever was recorded
-        since, and its ``chain_tip`` the accepted key at the end of the old key's chain, if any."""
-
-        tip = successions.tip(request.operator_key, self.policy.listings) or (
-            new if successions.authorized(new, self.policy.listings) else None
-        )
-        return self._response(
-            request,
-            "rotated",
-            successor=key_fingerprint(new),
-            chain_tip=None if tip is None else key_fingerprint(tip),
-        )
-
-    def _advertise(self, *, force: bool = False) -> bool:
-        """Install ``daemon.json`` again unless the exchange holds exactly the document this instance would install.
-
-        Every poll calls this, so the advertisement converges also after a crash between the recording of a
-        succession and its publication, after a failed publication, after a succession another instance or the
-        operator recorded or cleared, and after another instance, still serving a superseded policy or an older
-        state of the records, installed its stale document. The installed document is read back and compared
-        (:meth:`ExchangePublisher.daemon_document_installed`), never a memory of what this instance installed. An
-        instance whose policy is no longer active installs nothing: it retires.
-
-        :param force: Install the document without comparing, as after a rotation and its replay.
-        :return: Whether the installed advertisement is current; a failure is logged once until its reason changes,
-            and retried at the next poll.
-        """
-
-        if self.exchange is None or self.retired:
-            return True
-        try:
-            successions = self._successions()
-            self._warn_conflicts(successions)
-            data = daemon_document(
-                self.policy,
-                public_key=response_public_key(self.response_seed),
-                configuration_digest=policy_digest(self.policy),
-                algorithms=[name for name in SIGNATURE_ALGORITHMS if signature_algorithm_available(name)],
-                accepted_keys=accepted_keys(self.policy, successions),
-            )
-        except (OSError, ValueError, LedgerError) as exc:
-            reason = excerpt(str(exc))
-            if reason != self._unpublishable:
-                _LOGGER.warning("daemon_document_unpublishable reason=%s", reason)
-            self._unpublishable = reason
-            return False
-        if self._unpublishable is not None:
-            _LOGGER.info("daemon_document_publishable: the earlier reason cleared")
-            self._unpublishable = None
-        if not force and self.exchange.daemon_document_installed(data):
-            return True
-        try:
-            self._fence()  # a superseded instance must not install its stale document over the active one's
-        except _ActivationChanged as exc:
-            self._retire(exc)
-            return False
-        return self.exchange.publish_daemon_document(data)  # a failure is logged by the publisher
-
-    def _warn_conflicts(self, successions: Successions) -> None:
-        """Log every key whose live successions name different successors, once until the conflicts change."""
-
-        if self.policy.key_epochs is None:
-            return
-        conflicts = successions.conflicts(self.policy.listings)
-        if conflicts == self._conflicts:
-            return
-        self._conflicts = conflicts
-        for old, successors in sorted(conflicts.items()):
-            _LOGGER.warning(
-                "daemon_succession_conflict old=%s successors=%s: neither is honoured and its chain authorizes "
-                "nothing; clear them (httk daemon succession clear OLD WORKSPACE) and declare the right one again "
-                "(httk daemon succession add OLD NEW WORKSPACE)",
-                key_fingerprint(old),
-                ",".join(key_fingerprint(successor) for successor in successors),
-            )
-
-    def _known_keys(self, successions: Successions) -> Collection[str]:
-        """Return the keys whose signatures are verified: listed ones and the keys of their honoured chains."""
-
-        return successions.known(self.policy.listings)
-
     def _process(self, publication: str, request: Request) -> None:
-        successions = self._successions()
         try:
-            verify_request(request, self._known_keys(successions))
+            verify_request(request, self.policy.authorized_keys)
         except ValueError:
             self._discard_invalid(publication, "request_unauthorized")
             return
@@ -1115,12 +691,6 @@ class Broker:
             return
         if request.enrollment_id != self.policy.enrollment_id:
             self._publish(publication, request, self._request_refusal(request, "wrong_enrollment"))
-            return
-        # A rotated key signs nothing new; the exact retry of a request it signed before is replayed above all, and
-        # executed only as far as it was completed or decided (:meth:`_execute`).
-        if existing is None and (rotated := self._rotated(request)) is not None:
-            detail, fields = rotated
-            self._publish(publication, request, self._request_refusal(request, "key_rotated", detail, **fields))
             return
         if request.operation == "job_request_status":
             try:
@@ -1294,8 +864,6 @@ class Broker:
             except _ActivationChanged as exc:
                 self._retire(exc)
                 break
-        if self.exchange is not None and not self.retired:
-            self._advertise()
         if self.exchange is not None:
             try:
                 rows = self.ledger.managers()
@@ -1535,32 +1103,6 @@ class Broker:
                 return
 
 
-def _report_successions(state: Path, policy: Policy, successions: Successions) -> None:
-    """Log what ``daemon check`` reports about the successions: every conflict (a running broker logs them at its
-    first poll, :meth:`Broker._advertise`), and every clearing under way or interrupted
-    (:func:`httk.workflow._daemon_succession.pending_clearings`); a version 6 policy has neither."""
-
-    if policy.key_epochs is None:
-        return
-    for old, successors in sorted(successions.conflicts(policy.listings).items()):
-        _LOGGER.warning(
-            "daemon_succession_conflict old=%s successors=%s: neither is honoured and its chain authorizes "
-            "nothing; clear them (httk daemon succession clear OLD WORKSPACE) and declare the right one again "
-            "(httk daemon succession add OLD NEW WORKSPACE)",
-            key_fingerprint(old),
-            ",".join(key_fingerprint(successor) for successor in successors),
-        )
-    for old in pending_clearings(state):
-        _LOGGER.warning(
-            "daemon_succession_clearing_pending old=%s: a succession clear of the key is under way or was "
-            "interrupted; no succession of it is recorded until it is completed (httk daemon succession clear %s "
-            "%s)",
-            old,
-            old,
-            policy.workspace,
-        )
-
-
 def _activation_check(daemon: Path, snapshot: Path, policy: Policy) -> Callable[[], None]:
     """Return the check a broker runs before each admission and decision.
 
@@ -1637,14 +1179,9 @@ def _run(arguments: argparse.Namespace) -> int:
                     raise
                 _LOGGER.info("daemon_stopped reason=activation_changed workspace=%s", policy.workspace_id)
                 return RELOAD_EXIT_STATUS
-            # Every record is validated whenever it is read; 'daemon check' also validates the ledger's. The keys a
-            # chain made acceptable must be verifiable here too.
             if arguments.check:
+                # Every record is validated whenever it is read; 'daemon check' also validates them all.
                 ledger.verify()
-            successions = read_successions(_STATE_DIRECTORY) if policy.key_epochs is not None else Successions()
-            require_request_verification(accepted_keys(policy, successions))
-            if arguments.check:
-                _report_successions(_STATE_DIRECTORY, policy, successions)
             try:
                 gateway.check()
             except SchedulerError as exc:
@@ -1688,7 +1225,6 @@ def _run(arguments: argparse.Namespace) -> int:
                 ledger,
                 owner,
                 configuration_digest=cast(str, activation_document(policy_source, policy)["digest"]),
-                owns=ownership(_STATE_DIRECTORY, None if policy.key_epochs is None else policy.listings),
             )
             broker = Broker(
                 policy,

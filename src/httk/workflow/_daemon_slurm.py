@@ -6,7 +6,6 @@ import selectors
 import signal
 import subprocess
 import time
-from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -178,18 +177,16 @@ def _purged(code: int, stderr: bytes) -> bool:
     return code == 1 and b"Invalid job id specified" in stderr
 
 
-def manager_argv(policy: Policy, operator_key: str, predecessors: Sequence[str] = ()) -> list[str]:
+def manager_argv(policy: Policy, operator_key: str) -> list[str]:
     """Return the manager command of every daemon submission, before the launcher's own additions.
 
     :param policy: Validated runtime policy.
     :param operator_key: The authorized key that signed the start request.
-    :param predecessors: The keys the daemon rotated to *operator_key*, whose jobs it owns too.
     :return: The approved interpreter running a manager on the real workspace path that claims only the jobs
-        of the exchange pools of the key and its predecessors, serves the exchange (adoption, returns and status
-        are global), and exits when it has nothing left to do.
+        of the key's exchange pool, serves the exchange (adoption, returns and status are global), and exits
+        when it has nothing left to do.
     """
 
-    pools = [item for key in (operator_key, *predecessors) for item in ("--pool", exchange_pool(key))]
     return [
         str(policy.python),
         "-I",
@@ -199,18 +196,13 @@ def manager_argv(policy: Policy, operator_key: str, predecessors: Sequence[str] 
         "--by-path",
         "--workspace",
         str(policy.workspace),
-        *pools,
+        "--pool",
+        exchange_pool(operator_key),
     ]
 
 
 def submission(
-    policy: Policy,
-    launcher: ApprovedLauncher,
-    handle: str,
-    time_limit: str | None = None,
-    *,
-    operator_key: str,
-    predecessors: Sequence[str] = (),
+    policy: Policy, launcher: ApprovedLauncher, handle: str, time_limit: str | None = None, *, operator_key: str
 ) -> tuple[list[str], bytes]:
     """Build the ``sbatch`` command and script of one manager from the frozen launcher content.
 
@@ -221,14 +213,13 @@ def submission(
     :param handle: The broker's opaque manager handle, which names the job and its launcher log.
     :param time_limit: A checked Slurm ``--time`` replacing the launcher's ``slurm.time_limit``.
     :param operator_key: The authorized key that signed the start request; the manager runs only its jobs.
-    :param predecessors: The keys the daemon rotated to *operator_key*: the manager runs their jobs too.
     :return: The ``sbatch`` argument vector and the script bytes for its standard input.
     :raises ValueError: If a frozen setting cannot be expressed in the script.
     """
 
     argv, script = slurm_submission(
         settings=dict(launcher.settings),
-        argv=manager_argv(policy, operator_key, predecessors),
+        argv=manager_argv(policy, operator_key),
         workspace=str(policy.workspace),
         identity=SubmissionIdentity(
             job_name=f"httk-{handle}",
@@ -273,13 +264,7 @@ class SlurmGateway:
                 )
 
     def submit(
-        self,
-        launcher: ApprovedLauncher,
-        handle: str,
-        *,
-        operator_key: str,
-        time_limit: str | None = None,
-        predecessors: Sequence[str] = (),
+        self, launcher: ApprovedLauncher, handle: str, *, operator_key: str, time_limit: str | None = None
     ) -> Submission:
         """Submit one manager through the frozen launcher content, under the handle's job name.
 
@@ -287,15 +272,12 @@ class SlurmGateway:
         :param handle: The broker's newly reserved opaque handle.
         :param operator_key: The authorized key that signed the start request.
         :param time_limit: A checked Slurm ``--time`` replacing the launcher's ``slurm.time_limit``.
-        :param predecessors: The keys the daemon rotated to *operator_key*, whose jobs the manager runs too.
         :return: The confirmed scheduler job identity.
         :raises UncertainSubmission: If acceptance cannot be confirmed.
         """
 
         try:
-            argv, script = submission(
-                self.policy, launcher, handle, time_limit, operator_key=operator_key, predecessors=predecessors
-            )
+            argv, script = submission(self.policy, launcher, handle, time_limit, operator_key=operator_key)
         except ValueError as exc:
             raise SchedulerError(f"cannot build the submission: {exc}") from exc
         try:

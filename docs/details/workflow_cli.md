@@ -1718,17 +1718,18 @@ mounted `EXCHANGE/exchange.json` and, when present, the daemon identities in
 | `manager status REMOTE` | print passive status, inspect a manager with `--handle`, or inspect an original job command with `--request-id` | mutually exclusive `--handle` / `--request-id`; `--wait-seconds`, `--operator` |
 | `manager cancel REMOTE` | request manager cancellation | required `--handle`; `--request-id`, `--wait-seconds`, `--operator` |
 | `manager log REMOTE` | print a manager's published log | required `--handle` |
-| `manager rotate-key -w REMOTE:WS` | rotate the daemon's authorization from another accepted key of the identity's ring to its default key; `--request-id` of a cached rotation resends it before any key is selected | `--operator SHORT[#SELECTOR]`, `--request-id`, `--wait-seconds` |
 
 Every signed command to a daemon (`run`, `manager status` with `--handle` or
 `--request-id`, `manager cancel`, and the job commands) takes `--operator
 SHORT[#SELECTOR]`: `SHORT` signs with the identity's default key,
 `SHORT#ALGORITHM` or `SHORT#sha256:FINGERPRINT` with that key of its ring.
-Before sending, the client compares the key with the `accepted_keys` the
-daemon publishes: when the default key is not accepted but exactly one other
-key of the ring is, it first rotates that key to the default key; otherwise it
-fails at once and names the fingerprint to authorize. A key selected
-explicitly is never rotated to; see {doc}`workspace_daemon` (key rotation).
+Before signing, the client compares that key with the `accepted_keys` the
+daemon publishes, and fails at once when it is not accepted, naming the
+fingerprint to ask the operator to authorize. It never signs with another key
+of the ring by itself. Before you change your default key, make sure that no
+daemon-controlled job is still owned by the old key, and have each daemon's
+operator list the new one; see {doc}`workspace_daemon` (changing a client
+key).
 
 The daemon itself is set up on its host with `httk daemon` (see
 {doc}`workspace_daemon`):
@@ -1737,10 +1738,8 @@ The daemon itself is set up on its host with `httk daemon` (see
 | --- | --- | --- |
 | `daemon init WORKSPACE [KEY=VALUE...]` | approve global `slurm` launchers, create and enable the exchange when it is not enabled and enroll the workspace, then check the sandbox | `--add KEY=VALUE` |
 | `daemon set WORKSPACE KEY=VALUE...` | change the daemon configuration (values, then `--add`, then `--remove`), activated by `reload` or when the daemon next starts | `--add KEY=VALUE`, `--remove KEY=VALUE` |
-| `daemon unset WORKSPACE KEY...` | clear `sacct` or `slurm_conf`, or reset `max_submissions`, `force` or `key_rotation` to its default | |
-| `daemon show WORKSPACE` | describe the enrollment, its key successions (inert and conflicting ones marked), its pending succession clearings and its daemon configuration | `--json` |
-| `daemon succession add OLD NEW WORKSPACE` | declare that the accepted key OLD was rotated to NEW, which then signs in its place and owns what it owned; needs a version 7 policy, also with `key_rotation=false` | `--json` |
-| `daemon succession clear OLD WORKSPACE` | remove the successions of OLD (also conflicting ones); warns about managers its successors started that still claim OLD's jobs; run again, it completes an interrupted clear (also by the fingerprint `daemon show` lists as pending) | `--json` |
+| `daemon unset WORKSPACE KEY...` | clear `sacct` or `slurm_conf`, or reset `max_submissions` or `force` to its default | |
+| `daemon show WORKSPACE` | describe the enrollment and its daemon configuration | `--json` |
 | `daemon check WORKSPACE` | activate the configuration and check the real sandbox and scheduler clients | |
 | `daemon run WORKSPACE` | activate the configuration and run the confined Slurm broker | `--once` |
 | `daemon reload WORKSPACE` | activate the changed configuration and launcher bundles; a running daemon restarts on it | |

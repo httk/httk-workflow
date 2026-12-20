@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 import pytest
+from httk.core.crypto import PublicKey
 from httk.core.identity import add_identity, identity_public_key
 
 from httk.workflow._daemon_auth import sign_request, sign_response
@@ -37,6 +38,14 @@ def _identity(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     add_identity("tester", "Test Operator", "test@example.test")
 
 
+def _default_fingerprint() -> str:
+    """The fingerprint of the default identity's default key: the key the daemon fixture accepts."""
+
+    key = identity_public_key()
+    assert key is not None
+    return PublicKey.from_text(key).fingerprint
+
+
 def _endpoint(tmp_path: Path) -> Endpoint:
     exchange = tmp_path / "exchange"
     for name in ("requests", "responses", "inbox", "outbox", "launchers"):
@@ -60,8 +69,7 @@ def _endpoint(tmp_path: Path) -> Endpoint:
         "configurations": {"cpu": {"digest": CONFIGURATION_DIGEST, "settings": {}}},
         "request_max_age": 3600,
         "signature_algorithms": ["ed25519", "mldsa87-ed448-shake256"],
-        "key_rotation": True,
-        "accepted_keys": [],
+        "accepted_keys": [_default_fingerprint()],
     }
     (exchange / "daemon.json").write_text(json.dumps(document, sort_keys=True, separators=(",", ":")), encoding="utf-8")
     return Endpoint(exchange, WORKSPACE_ID, ENROLLMENT_ID, public_key)
@@ -210,8 +218,18 @@ def test_install_rejects_pending_settings_before_publication(tmp_path: Path) -> 
     assert not list(endpoint.requests.iterdir())
 
 
-def test_install_sends_only_health_and_reports_ready(tmp_path: Path) -> None:
+@pytest.mark.parametrize("version", [4, 3])
+def test_install_sends_only_health_and_reports_ready(tmp_path: Path, version: int) -> None:
     endpoint = _endpoint(tmp_path)
+    if version == 3:
+        # A version 3 daemon.json advertises no accepted keys (and verifies Ed25519 only): the default key signs,
+        # although the daemon never listed it, and the daemon decides.
+        add_identity("legacy", "Legacy Operator", "legacy@example.test", make_default=True, algorithm="ed25519")
+        path = endpoint.exchange / "daemon.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        for name in ("signature_algorithms", "accepted_keys"):
+            del document[name]
+        path.write_text(json.dumps({**document, "format_version": 3}), encoding="utf-8")
     bundle = _bundle(tmp_path, endpoint)
     observed: list[str] = []
     errors: list[BaseException] = []
@@ -254,6 +272,23 @@ def test_install_sends_only_health_and_reports_ready(tmp_path: Path) -> None:
     assert errors == []
     assert observed == ["health"]
     assert result["returncode"] == 0
+
+
+def test_install_with_a_key_the_daemon_does_not_accept_fails_fast_and_sends_nothing(tmp_path: Path) -> None:
+    endpoint = _endpoint(tmp_path)
+    path = endpoint.exchange / "daemon.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**document, "accepted_keys": ["sha256:" + "0" * 64]}), encoding="utf-8")
+    bundle = _bundle(tmp_path, endpoint)
+
+    started = time.monotonic()
+    with pytest.raises(
+        RuntimeError, match=rf"ask the daemon's operator to authorize {_default_fingerprint()} .*httk daemon reload"
+    ):
+        run_adapter(bundle, "install", {"settings": {}}, timeout=15)
+    # Refused before anything was signed or published, not after the mailbox deadline.
+    assert time.monotonic() - started < 10
+    assert not list(endpoint.requests.iterdir())
 
 
 def test_real_adapter_subprocess_preserves_confirmed_refusal(tmp_path: Path) -> None:

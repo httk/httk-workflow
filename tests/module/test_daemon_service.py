@@ -11,7 +11,6 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
@@ -72,7 +71,6 @@ class RecordingGateway(SlurmGateway):
         self.submissions: list[tuple[ApprovedLauncher, str]] = []
         self.time_limits: list[str | None] = []
         self.operator_keys: list[str] = []
-        self.predecessors: list[tuple[str, ...]] = []
         self.statuses: list[tuple[str, str, str]] = []
         self.cancellations: list[tuple[str, str, str]] = []
         self.submit_error = False
@@ -84,16 +82,9 @@ class RecordingGateway(SlurmGateway):
         pass
 
     def submit(
-        self,
-        launcher: ApprovedLauncher,
-        handle: str,
-        *,
-        operator_key: str,
-        time_limit: str | None = None,
-        predecessors: Sequence[str] = (),
+        self, launcher: ApprovedLauncher, handle: str, *, operator_key: str, time_limit: str | None = None
     ) -> Submission:
         self.submissions.append((launcher, handle))
-        self.predecessors.append(tuple(predecessors))
         self.time_limits.append(time_limit)
         self.operator_keys.append(operator_key)
         if self.stop is not None:
@@ -1761,18 +1752,11 @@ def test_recovery_answers_a_crashed_submission_and_a_late_winner_keeps_the_sched
         original_submit = gateway.submit
 
         def slow_submit(
-            launcher: ApprovedLauncher,
-            handle: str,
-            *,
-            operator_key: str,
-            time_limit: str | None = None,
-            predecessors: Sequence[str] = (),
+            launcher: ApprovedLauncher, handle: str, *, operator_key: str, time_limit: str | None = None
         ) -> Submission:
             clock[0] += 3600
             second.process_once(threading.Event())
-            return original_submit(
-                launcher, handle, operator_key=operator_key, time_limit=time_limit, predecessors=predecessors
-            )
+            return original_submit(launcher, handle, operator_key=operator_key, time_limit=time_limit)
 
         monkeypatch.setattr(gateway, "submit", slow_submit)
         _publish(first, slow)
@@ -1907,17 +1891,10 @@ def test_an_activation_change_retires_an_instance_at_its_next_admission_without_
     original_submit = gateway.submit
 
     def submit_during_activation(
-        launcher: ApprovedLauncher,
-        handle: str,
-        *,
-        operator_key: str,
-        time_limit: str | None = None,
-        predecessors: Sequence[str] = (),
+        launcher: ApprovedLauncher, handle: str, *, operator_key: str, time_limit: str | None = None
     ) -> Submission:
         changed.append(None)  # the operator activates a new configuration while sbatch runs
-        return original_submit(
-            launcher, handle, operator_key=operator_key, time_limit=time_limit, predecessors=predecessors
-        )
+        return original_submit(launcher, handle, operator_key=operator_key, time_limit=time_limit)
 
     gateway.submit = submit_during_activation  # type: ignore[method-assign]
     broker.activation = activation
@@ -2124,17 +2101,10 @@ def test_the_decision_is_durable_before_sbatch_and_the_response_before_publicati
     original_submit, original_replace = gateway.submit, broker.responses.replace
 
     def submit(
-        launcher: ApprovedLauncher,
-        handle: str,
-        *,
-        operator_key: str,
-        time_limit: str | None = None,
-        predecessors: Sequence[str] = (),
+        launcher: ApprovedLauncher, handle: str, *, operator_key: str, time_limit: str | None = None
     ) -> Submission:
         events.append("sbatch")
-        return original_submit(
-            launcher, handle, operator_key=operator_key, time_limit=time_limit, predecessors=predecessors
-        )
+        return original_submit(launcher, handle, operator_key=operator_key, time_limit=time_limit)
 
     def replace_response(name: str, data: bytes) -> None:
         events.append("publish")

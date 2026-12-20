@@ -248,9 +248,9 @@ def test_composite_owner_controls_its_root_and_another_key_is_told_about_rekeyed
             applied = executor.execute(owned)
         assert (refused.outcome, refused.reason) == ("refused", "not_owner")
         assert refused.detail is not None and "httk identity rekey" in refused.detail
-        # The old key stays in the identity's ring: a selector signs with it, or a rotation moves ownership on.
+        # The old key stays in the identity's ring and keeps ownership: a selector signs with it.
         assert "--operator SHORT#sha256:FINGERPRINT" in refused.detail
-        assert "httk manager rotate-key" in refused.detail
+        assert "rotate" not in refused.detail
         assert (applied.outcome, applied.current_state) == ("applied", "paused")
         target = ledger.read_target(owned)
         assert target is not None and _Target.decode(target).operator_key == owner_key
@@ -1349,7 +1349,7 @@ class _UnusedGateway(SlurmGateway):
         pass
 
     def submit(
-        self, launcher, handle, *, operator_key, time_limit=None, predecessors=()
+        self, launcher, handle, *, operator_key, time_limit=None
     ):  # pragma: no cover - a job command never submits
         raise AssertionError((launcher, handle))
 

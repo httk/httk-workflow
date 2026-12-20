@@ -8,7 +8,6 @@ import re
 import socket
 import sys
 import uuid
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -27,10 +26,7 @@ _TARGET_FORMAT = "httk-daemon-job-target"
 _TARGET_VERSION = 1
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _LOGGER = logging.getLogger(__name__)
-_NOT_OWNER_DETAIL = (
-    "only the key that submitted the job through the exchange, or a key the daemon rotated it to, may control it; "
-    f"{REKEY_OWNERSHIP_HINT}"
-)
+_NOT_OWNER_DETAIL = f"only the key that submitted the job through the exchange may control it; {REKEY_OWNERSHIP_HINT}"
 
 
 def _ascii_detail(value: object) -> str:
@@ -146,10 +142,6 @@ class _Target:
         )
 
 
-def _same_key(request_key: str | None, owner_key: str | None) -> bool:
-    return request_key is not None and request_key == owner_key
-
-
 class _NotOwner(Exception):
     """The signed command key does not own the indexed exchange root."""
 
@@ -161,9 +153,6 @@ class JobExecutor:
     :param ledger: The daemon's command ledger, which freezes targets, decisions and results.
     :param owner: The daemon's registered ``kind="daemon"`` workspace owner.
     :param configuration_digest: The digest of the active daemon configuration that new commands must sign.
-    :param owns: The daemon's ownership rule, ``owns(request_key, owner_key)``: whether a command's signing key
-        controls what another key owns (:func:`httk.workflow._daemon_succession.ownership`). ``None`` lets only the
-        same key own. Attribution stays exact: a command is attributed to the key that signed it.
     """
 
     def __init__(
@@ -173,13 +162,11 @@ class JobExecutor:
         owner: _kernel.Owner,
         *,
         configuration_digest: str,
-        owns: Callable[[str | None, str | None], bool] | None = None,
     ) -> None:
         self.workspace = workspace
         self.ledger = ledger
         self.owner = owner
         self.configuration_digest = configuration_digest
-        self.owns = owns if owns is not None else _same_key
 
     def _public_detail(self, command: Request, detail: object) -> str:
         """Remove server paths and identify an eject destination in client-visible terms."""
@@ -246,9 +233,9 @@ class JobExecutor:
         ref, placement, doc, exchange_name, adoption_nonce = next(iter(matches.values()))
         if exchange_name is None or adoption_nonce is None:
             raise _NotOwner
-        if not self.owns(
-            request.operator_key,
-            _kernel.exchange_owner_key(self.workspace, exchange_name, job_id=ref.job_id, nonce=adoption_nonce),
+        if (
+            _kernel.exchange_owner_key(self.workspace, exchange_name, job_id=ref.job_id, nonce=adoption_nonce)
+            != request.operator_key
         ):
             raise _NotOwner
 
@@ -322,14 +309,14 @@ class JobExecutor:
         )
 
     def _owner_changed(self, target: _Target) -> bool:
-        return not self.owns(
-            target.operator_key,
+        return (
             _kernel.exchange_owner_key(
                 self.workspace,
                 target.exchange_name,
                 job_id=target.job_id,
                 nonce=target.adoption_nonce,
-            ),
+            )
+            != target.operator_key
         )
 
     def _pre_execution(self, target: _Target) -> None:
@@ -603,14 +590,13 @@ class JobExecutor:
         return self._response(request, "refused", "unknown_command", "the original job command is unknown")
 
     def status(self, request: Request) -> Response:
-        """Observe only commands signed by the same key or one it was rotated from, without admitting or executing
-        this status request."""
+        """Observe only commands signed by the same key, without admitting or executing this status request."""
 
         assert request.command_id is not None
         entry = self.ledger.lookup_request(request.command_id)
         if (
             entry is None
-            or not self.owns(request.operator_key, entry.request.operator_key)
+            or entry.request.operator_key != request.operator_key
             or entry.request.operation != "job_request"
         ):
             return self._unknown_command(request)

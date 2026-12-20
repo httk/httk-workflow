@@ -151,33 +151,6 @@ def test_a_job_round_trips_through_the_exchange(
     assert status["format"] == "httk-workspace-exchange-status" and status["workspace_id"] == server.workspace_id
 
 
-def test_a_job_queued_under_a_rotated_key_runs_under_its_successors_manager(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sandboxes: list[Mapping[str, Any]]
-) -> None:
-    server, policy = _enroll(tmp_path, monkeypatch)
-    exchange = server.root / "exchange"
-    installed = install(server, tmp_path / "package")
-    queued = job_mapping(installed, {"start": "succeed"}, tag="queued", placement="client/queued")
-    write_bundle(
-        exchange / "inbox" / "queued",
-        [queued],
-        dataclasses.replace(manifest_of([queued]), owner_key=AUTHORIZED_KEY),
-    )
-    # After AUTHORIZED_KEY was rotated to OTHER_KEY, the successor's manager claims both keys' pools.
-    _argv, script = submission(
-        policy, policy.launcher("confined"), HANDLE, operator_key=OTHER_KEY, predecessors=(AUTHORIZED_KEY,)
-    )
-    argv = shlex.split(script.decode("utf-8").splitlines()[-1])
-    pools = [argv[index + 1] for index, word in enumerate(argv) if word == "--pool"]
-    assert pools == [exchange_pool(OTHER_KEY), exchange_pool(AUTHORIZED_KEY)]
-    pins = dict(argv[index + 1].split("=", 1) for index, word in enumerate(argv) if word == "--setting")
-    with TaskManager(server, pools=pools, heartbeat_interval=0.01, setting_overrides=pins) as manager:
-        manager.run_until_idle(timeout=120.0, poll_interval=0.05, idle_grace=0.2)
-    assert len(sandboxes) == 1
-    manifest = BundleManifest.from_json((exchange / "outbox" / f"queued--{queued['id']}" / "bundle.json").read_bytes())
-    assert [member.state for member in manifest.members] == ["succeeded"]
-
-
 def test_a_corrupt_bundle_is_rejected_back_to_the_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     server, _policy = _enroll(tmp_path, monkeypatch)
     exchange = server.root / "exchange"

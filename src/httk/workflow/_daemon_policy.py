@@ -9,18 +9,13 @@ import re
 import shlex
 import stat
 import uuid
-from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
 
 #: The largest runtime policy snapshot, in bytes: room for well over a hundred composite authorized keys.
 MAX_POLICY_BYTES = 512 * 1024
 _FORMAT = "httk-workspace-daemon-policy"
-#: The version written: version 7 adds ``key_rotation`` and ``key_epochs``.
-_FORMAT_VERSION = 7
-#: The released version, which predates key rotation: still read, and kept byte for byte with rotation off.
-_ROTATIONLESS_VERSION = 6
+_FORMAT_VERSION = 6
 _HEX_ID = re.compile(r"[0-9a-f]{32}\Z")
 _LAUNCHER_NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 _SLURM_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
@@ -346,15 +341,6 @@ class Policy:
     :param max_output_bytes: Maximum captured command output in bytes.
     :param request_max_age: Maximum signed request lifetime in seconds.
     :param sacct: Optional Slurm accounting executable, used only to report how manager jobs ended.
-    :param key_rotation: Whether a client may rotate its authorized key to a successor (a ``rotate_key`` request),
-        which then signs in its place and controls what it owned; ``None`` is a version 6 policy, which predates key
-        rotation and keeps it off until an activation by this version writes version 7. A version 7 policy honours
-        its recorded successions either way: ``false`` refuses only new rotation requests.
-    :param key_epochs: The listing epoch of each authorized key, in ``authorized_keys`` order: 32 lowercase
-        hexadecimal digits an activation draws when the key becomes listed and keeps while it stays listed. A
-        succession is honoured only under the listing epoch it was recorded in, so removing a key and listing it
-        again leaves its earlier successions inert. Required with ``key_rotation``; ``None`` in a version 6 policy,
-        which honours no succession.
     """
 
     workspace: Path
@@ -376,8 +362,6 @@ class Policy:
     max_output_bytes: int = 65_536
     request_max_age: int = 3600
     sacct: Path | None = None
-    key_rotation: bool | None = None
-    key_epochs: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         _path(self.workspace, "workspace")
@@ -420,32 +404,6 @@ class Policy:
         _number(self.command_timeout, "command_timeout", 0.1, 600.0)
         _integer(self.max_output_bytes, "max_output_bytes", 1024, 1_048_576)
         _integer(self.request_max_age, "request_max_age", 1, 86_400)
-        if self.key_rotation is not None and type(self.key_rotation) is not bool:
-            raise ValueError("key_rotation must be a boolean or None")
-        if self.key_rotation is None:
-            if self.key_epochs is not None:
-                raise ValueError("key_epochs require key_rotation (a version 7 policy)")
-        elif (
-            not isinstance(self.key_epochs, tuple)
-            or len(self.key_epochs) != len(self.authorized_keys)
-            or not all(type(epoch) is str and _HEX_ID.fullmatch(epoch) is not None for epoch in self.key_epochs)
-            or len(set(self.key_epochs)) != len(self.key_epochs)
-        ):
-            raise ValueError("key_epochs must be one unique 32-digit lowercase hexadecimal epoch per authorized key")
-
-    @property
-    def rotation_enabled(self) -> bool:
-        """Whether clients may rotate their authorized keys: only a version 7 policy that allows it."""
-
-        return self.key_rotation is True
-
-    @property
-    def listings(self) -> Mapping[str, str]:
-        """Each authorized key with its listing epoch, in ``authorized_keys`` order; the epoch is empty in a version
-        6 policy, which no succession record matches."""
-
-        epochs = self.key_epochs if self.key_epochs is not None else ("",) * len(self.authorized_keys)
-        return MappingProxyType(dict(zip(self.authorized_keys, epochs, strict=True)))
 
     @property
     def exchange(self) -> Path:
@@ -608,16 +566,13 @@ def _json_path(value: object, name: str) -> Path:
 def policy_document(policy: Policy) -> dict[str, object]:
     """Return the complete canonicalizable runtime policy document.
 
-    A policy without ``key_rotation`` is the version 6 document it was read from, byte for byte once canonical;
-    every other policy is version 7, with ``key_rotation`` and ``key_epochs``.
-
     :param policy: Validated runtime policy.
     :return: JSON-compatible policy object with explicit defaults.
     """
 
     result: dict[str, object] = {
         "format": _FORMAT,
-        "format_version": _ROTATIONLESS_VERSION if policy.key_rotation is None else _FORMAT_VERSION,
+        "format_version": _FORMAT_VERSION,
         "workspace": str(policy.workspace),
         "workspace_id": policy.workspace_id,
         "enrollment_id": policy.enrollment_id,
@@ -643,9 +598,6 @@ def policy_document(policy: Policy) -> dict[str, object]:
         result["slurm_conf"] = str(policy.slurm_conf)
     if policy.sacct is not None:
         result["sacct"] = str(policy.sacct)
-    if policy.key_rotation is not None:
-        result["key_rotation"] = policy.key_rotation
-        result["key_epochs"] = list(policy.key_epochs or ())
     return result
 
 
@@ -703,19 +655,12 @@ def _decode_policy(data: bytes) -> Policy:
     }
     if "authorized_keys" not in value:
         raise ValueError("policy authorized_keys is required and must be a nonempty array")
-    version = value.get("format_version")
     if (
         value.get("format") != _FORMAT
-        or type(version) is not int
-        or version not in (_ROTATIONLESS_VERSION, _FORMAT_VERSION)
+        or type(value.get("format_version")) is not int
+        or value["format_version"] != _FORMAT_VERSION
     ):
         raise ValueError("unsupported policy format or version")
-    if version == _FORMAT_VERSION:
-        required.update(("key_rotation", "key_epochs"))
-        if type(value.get("key_rotation")) is not bool:
-            raise ValueError("policy key_rotation must be a boolean")
-        if not isinstance(value.get("key_epochs"), list):
-            raise ValueError("policy key_epochs must be an array")
     if not required <= set(value) or not set(value) <= required | optional:
         raise ValueError("policy fields are missing or unknown")
     for name in ("workspace_id", "enrollment_id", "cluster"):
@@ -753,8 +698,6 @@ def _decode_policy(data: bytes) -> Policy:
         authorized_keys=_authorized_keys(tuple(raw_authorized_keys)),
         slurm_conf=_json_path(value["slurm_conf"], "slurm_conf") if "slurm_conf" in value else None,
         sacct=_json_path(value["sacct"], "sacct") if "sacct" in value else None,
-        key_rotation=value.get("key_rotation"),
-        key_epochs=tuple(value["key_epochs"]) if "key_epochs" in value else None,
         **kwargs,
     )
 

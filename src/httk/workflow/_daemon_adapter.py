@@ -10,7 +10,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
 
-from ._daemon_client import Endpoint, exchange, prepare_request
+from httk.core.identity import configured_operator_identity
+
+from ._daemon_client import Endpoint, exchange, prepare_request, require_accepted
 from ._daemon_protocol import Request, decode_request, encode_response
 
 _REQUEST_FORMAT = "httk-computer-request"
@@ -18,7 +20,7 @@ _RESULT_FORMAT = "httk-computer-result"
 _METADATA_FILE = "remote.json"
 _MAX_ADAPTER_DOCUMENT_BYTES = 64 * 1024
 _COMMON_FIELDS = frozenset({"format", "format_version", "operation", "adapter_dir", "remote_settings"})
-_POSITIVE_OUTCOMES = frozenset({"ready", "submitted", "status", "cancel_requested", "applied", "queued", "rotated"})
+_POSITIVE_OUTCOMES = frozenset({"ready", "submitted", "status", "cancel_requested", "applied", "queued"})
 _BOMS = (b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00", b"\xef\xbb\xbf", b"\xfe\xff", b"\xff\xfe")
 
 
@@ -248,6 +250,13 @@ def _install(request: Mapping[str, object]) -> None:
         endpoint.check()  # exchange.json only: without daemon pins there is nothing to sign for
         _result("install", returncode=0, stdout="", stderr="")
         return
+    # The health request signs with the default identity: a key the daemon does not accept fails fast, since the
+    # daemon would never answer it.
+    identity = configured_operator_identity()
+    if identity is None:
+        raise ValueError("no operator identity is configured; run httk setup to establish one")
+    live = endpoint.live()
+    require_accepted(live, identity)
     health = prepare_request(
         endpoint,
         Request(
@@ -256,6 +265,8 @@ def _install(request: Mapping[str, object]) -> None:
             "health",
             enrollment_id=endpoint.enrollment_id,
         ),
+        seed_path=identity.seed_path,
+        live=live,
     )
     response = exchange(endpoint, health)
     _result(
