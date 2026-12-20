@@ -112,6 +112,10 @@ class LaunchContext:
         added, in every rendered launch prefix.
     :param pin: The CPUs the attempt is pinned to, which every launch process is pinned to before its gate opens,
         or ``None``.
+    :param gpu_environment: The GPU visibility variables of the attempt's binding, laid over every launch
+        process's environment. For a placement of the manager's node alone: the attempt's GPU ids, or the empty
+        value that hides the node's GPUs from an attempt given none. Empty for any other placement, whose launch
+        process keeps the manager's values (``srun`` sets each task's own).
     """
 
     placement: Placement
@@ -124,6 +128,7 @@ class LaunchContext:
     confinement: LaunchConfinement
     launch_arguments: tuple[str, ...] = ()
     pin: frozenset[int] | None = None
+    gpu_environment: tuple[tuple[str, str], ...] = ()
 
 
 def launch_confinement(settings: ConfineSettings, *, block_userns: bool) -> LaunchConfinement:
@@ -529,8 +534,15 @@ def _refuse(manager: Any, attempt: Any, directory: int, request_id: str, reason:
 _LAUNCH_GATE = ("/bin/sh", "-c", 'IFS= read -r _ || exit 125; exec "$@" </dev/null', "httk-launch-gate")
 
 
-def _launch_environment() -> dict[str, str]:
-    return {name: value for name, value in os.environ.items() if not name.startswith("HTTK_WORKFLOW_")}
+def _launch_environment(context: LaunchContext) -> dict[str, str]:
+    """Return the environment of a launch process: the manager's, without ``HTTK_WORKFLOW_*``, and the binding's GPUs.
+
+    Launch requests never carry GPU variables, so as for an unconfined runner's launch, a local template's ranks
+    see the attempt's GPUs, and a scheduler step (``srun``) gives each rank its own task's value.
+    """
+
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("HTTK_WORKFLOW_")}
+    return environment | dict(context.gpu_environment)
 
 
 def write_process_record(
@@ -650,7 +662,7 @@ def _start(manager: Any, attempt: Any, state: AttemptLaunches, directory: int, r
                     stdout=streams[0],
                     stderr=streams[1],
                     start_new_session=True,
-                    env=_launch_environment(),
+                    env=_launch_environment(context),
                     cwd="/",
                 )
             except BaseException:

@@ -68,6 +68,11 @@ RESERVED_ENVIRONMENT_PREFIXES = (
     "SALLOC_",
     "HTTK_",
 )
+#: GPU visibility variables a request and ``confine.environment`` never carry: a rank gets them from its launcher
+#: (``srun`` sets each task's own value), and the launch process from the manager's binding of the attempt.
+RESERVED_ENVIRONMENT_NAMES = frozenset(
+    {"CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ZE_AFFINITY_MASK", "GPU_DEVICE_ORDINAL"}
+)
 #: The states of a launch status.
 LAUNCH_STATES = ("refused", "exited", "stopped", "uncertain")
 
@@ -204,10 +209,11 @@ def is_reserved_environment(name: str) -> bool:
     """Return whether a request may not carry the environment variable *name*.
 
     :param name: The variable name.
-    :return: Whether the name has one of :data:`RESERVED_ENVIRONMENT_PREFIXES`.
+    :return: Whether the name has one of :data:`RESERVED_ENVIRONMENT_PREFIXES` or is one of
+        :data:`RESERVED_ENVIRONMENT_NAMES`.
     """
 
-    return name.startswith(RESERVED_ENVIRONMENT_PREFIXES)
+    return name.startswith(RESERVED_ENVIRONMENT_PREFIXES) or name in RESERVED_ENVIRONMENT_NAMES
 
 
 def is_environment_name(name: str) -> bool:
@@ -606,6 +612,11 @@ class LaunchConfinement:
             object.__setattr__(self, name, _path_list(texts, f"confine.{name}"))
         object.__setattr__(self, "shm_root", _absolute_path(_path_text(self.shm_root), "confine.shm_root"))
         object.__setattr__(self, "environment", _environment(self.environment, "confine.environment", reserved=False))
+        for name, _value in self.environment:
+            if name in RESERVED_ENVIRONMENT_NAMES:
+                raise ValueError(
+                    f"reserved confine.environment name {name!r}: ranks get GPU visibility from their launcher"
+                )
 
 
 def _path_text(value: object) -> object:

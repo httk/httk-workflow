@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from httk.workflow._allocation import GPU_VARIABLES
 from httk.workflow._launch_protocol import (
     MAX_ARGUMENT_BYTES,
     MAX_ARGUMENTS,
@@ -14,6 +15,7 @@ from httk.workflow._launch_protocol import (
     MAX_ENVIRONMENT_VALUE_BYTES,
     MAX_ERROR_BYTES,
     MAX_REQUEST_BYTES,
+    RESERVED_ENVIRONMENT_NAMES,
     RESERVED_ENVIRONMENT_PREFIXES,
     LaunchConfinement,
     LaunchRequest,
@@ -26,6 +28,7 @@ from httk.workflow._launch_protocol import (
     encode_status,
     encode_trusted,
     is_environment_name,
+    is_reserved_environment,
     lock_name,
     new_request_id,
     read_bounded,
@@ -222,6 +225,18 @@ def test_request_refuses_reserved_environment(prefix: str) -> None:
         decode_request(_canonical(document))
 
 
+@pytest.mark.parametrize("name", sorted(RESERVED_ENVIRONMENT_NAMES))
+def test_request_refuses_gpu_visibility_variables(name: str) -> None:
+    with pytest.raises(ValueError, match="reserved"):
+        _request(environment=((name, "0"),))
+    with pytest.raises(ValueError, match="reserved"):
+        decode_request(_canonical(_document(environment=[[name, "0"]])))
+    # Only the exact names: a longer name, or an MPS client variable, is an ordinary variable.
+    for other in (name + "_X", "X" + name, "CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"):
+        assert not is_reserved_environment(other)
+        assert decode_request(encode_request(_request(environment=((other, "0"),)))).environment == ((other, "0"),)
+
+
 def test_reserved_prefixes_are_exactly_the_protocol_list() -> None:
     assert RESERVED_ENVIRONMENT_PREFIXES == (
         "PMI_",
@@ -235,6 +250,16 @@ def test_reserved_prefixes_are_exactly_the_protocol_list() -> None:
         "SALLOC_",
         "HTTK_",
     )
+    assert RESERVED_ENVIRONMENT_NAMES == frozenset(
+        {
+            "CUDA_VISIBLE_DEVICES",
+            "ROCR_VISIBLE_DEVICES",
+            "HIP_VISIBLE_DEVICES",
+            "ZE_AFFINITY_MASK",
+            "GPU_DEVICE_ORDINAL",
+        }
+    )
+    assert set(GPU_VARIABLES) <= RESERVED_ENVIRONMENT_NAMES
     assert is_environment_name("_A1")
     assert not is_environment_name("A-B")
     assert not is_environment_name("")
@@ -383,6 +408,21 @@ def test_trusted_refusals(changes: dict[str, object]) -> None:
 def test_confinement_refusals(changes: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         _confinement(**changes)
+
+
+@pytest.mark.parametrize("name", sorted(RESERVED_ENVIRONMENT_NAMES))
+def test_confinement_refuses_gpu_visibility_variables(name: str) -> None:
+    # The settings refuse them; a trusted launch carrying one (an older or faulty manager) is refused as well.
+    with pytest.raises(ValueError, match=f"reserved confine.environment name {name!r}"):
+        _confinement(environment=((name, "0"),))
+    value = json.loads(encode_trusted(_trusted()))
+    value["confine"]["environment"] = [[name, "0"]]
+    with pytest.raises(ValueError, match="reserved confine.environment name"):
+        decode_trusted(_canonical(value))
+    # Other names, MPS client variables among them, are site settings.
+    assert _confinement(environment=(("CUDA_MPS_PIPE_DIRECTORY", "/p"),)).environment == (
+        ("CUDA_MPS_PIPE_DIRECTORY", "/p"),
+    )
 
 
 def test_trusted_decode_refusals() -> None:

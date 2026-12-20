@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -29,8 +30,9 @@ from test_manager_confinement import find, submit_runner
 from fake_bwrap import require_namespaces, write_wrapper
 from httk.workflow import TaskManager, Workspace, _confine, _confine_rank, _kernel, _manager_launches
 from httk.workflow._allocation import Allocation, Node
-from httk.workflow._launch_protocol import trusted_name
+from httk.workflow._launch_protocol import RESERVED_ENVIRONMENT_NAMES, trusted_name
 from httk.workflow._logging import reset_logging
+from httk.workflow._manager_binding import Placement
 from httk.workflow._sandbox import PreparedSandbox
 from httk.workflow._state import read_state_unowned
 from httk.workflow.errors import ConfinementUnavailableError
@@ -198,13 +200,13 @@ class _Bench:
 
     def manager(self, *, confined: bool = True, **options: Any) -> TaskManager:
         options.setdefault("heartbeat_interval", 0.01)
+        options.setdefault("resources", self.allocation.capacity())
         return TaskManager(
             self.workspace,
-            resources=self.allocation.capacity(),
             allocation=self.allocation,
             setting_overrides=self.settings
             if confined
-            else {"manager.launch_template": self.settings["manager.launch_template"]},
+            else {key: value for key, value in self.settings.items() if key == "manager.launch_template"},
             **options,
         )
 
@@ -878,3 +880,251 @@ def test_a_real_bubblewrap_launch_runs_its_ranks_confined(tmp_path: Path, monkey
     assert result["real"]["stdout"] == "hi\nrefused\n"
     assert result["out"] == "ok\n"
     assert not (workspace.root / "planted.txt").exists()
+
+
+# -- GPU visibility of launches --------------------------------------------------------------------------
+
+#: A fake ``srun`` on ``PATH`` for the built-in Slurm prefix. It records the step's GPU variable and its options,
+#: then runs ``--ntasks`` tasks. With ``--gpus`` each task gets its own GPU in the step's own numbering (task ``i``
+#: gets ``i``, as with ``--gpu-bind=per_task:1``); otherwise the tasks inherit the step's environment.
+_FAKE_SRUN = """#!/bin/sh
+tasks=1
+gpus=
+options=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --ntasks=*) tasks=${1#--ntasks=} ;;
+        --gpus=*) gpus=${1#--gpus=} ;;
+        --*) ;;
+        *) break ;;
+    esac
+    options="$options $1"
+    shift
+done
+printf '%s|%s\\n' "${__VARIABLE__-unset}" "$options" >> __RECORD__
+task=0
+pids=
+while [ "$task" -lt "$tasks" ]; do
+    if [ -n "$gpus" ]; then
+        __VARIABLE__=$task SLURM_PROCID=$task PMI_RANK=$task "$@" &
+    else
+        SLURM_PROCID=$task PMI_RANK=$task "$@" &
+    fi
+    pids="$pids $!"
+    task=$((task + 1))
+done
+status=0
+for pid in $pids; do
+    wait "$pid" || status=$?
+done
+exit $status
+"""
+
+#: A runner that records its own GPUs, optionally exports another value, and launches ranks that print theirs.
+_GPUS = """
+variable = __VARIABLE__
+result["runner"] = os.environ.get(variable)
+if __EXPORT__ is not None:
+    os.environ[variable] = __EXPORT__
+rank = 'echo "rank=${SLURM_PROCID-0} gpus=${%s-unset}"' % variable
+result["ranks"] = run([*launch, "sh", "-c", rank])
+"""
+
+#: The manager's own mask (the whole allocation's), the node's GPU ids, and what a runner exports.
+_MANAGER_MASK = "0,1,2,3"
+_NODE_IDS = ("2", "3")
+_EXPORTED = "7"
+_VARIABLES = ["CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"]
+
+
+@dataclass
+class _GpuBench:
+    bench: _Bench
+    variable: str
+    steps: Path
+
+    def submit(self, tag: str, gpus: int, *, export: str | None = _EXPORTED) -> str:
+        body = _GPUS.replace("__VARIABLE__", repr(self.variable)).replace("__EXPORT__", repr(export))
+        return self.bench.submit(tag, body, resources={"procs": max(gpus, 1), **({"gpus": gpus} if gpus else {})})
+
+    def ranks(self, job_id: str) -> tuple[str | None, list[str]]:
+        """Return the runner's own GPU value and the sorted rank lines of its launch."""
+
+        assert self.bench.outcome(job_id) == ("succeeded", None)
+        result = self.bench.result(job_id)
+        assert result["ranks"]["code"] == 0, result["ranks"]
+        return result["runner"], sorted(result["ranks"]["stdout"].splitlines())
+
+    def recorded(self) -> list[tuple[str, list[str]]]:
+        """Return and forget the GPU value and options each fake step was started with."""
+
+        if not self.steps.exists():
+            return []
+        lines = self.steps.read_text(encoding="utf-8").splitlines()
+        self.steps.unlink()
+        return [(value, options.split()) for value, options in (line.split("|", 1) for line in lines)]
+
+
+def _gpu_bench(
+    bench: _Bench, monkeypatch: pytest.MonkeyPatch, template: str, variable: str, *, host: str | None = None
+) -> _GpuBench:
+    """Give *bench* a two-GPU node and the built-in Slurm step (``srun``) or a pass-through template (``local``)."""
+
+    for name in RESERVED_ENVIRONMENT_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(variable, _MANAGER_MASK)
+    local = host is None
+    node = Node(host or socket.gethostname(), 4, 1000, 2, gpu_ids=_NODE_IDS, gpu_variable=variable, local=local)
+    steps = bench.root / "steps.log"
+    if template == "srun":
+        srun = bench.root / "bin" / "srun"
+        srun.write_text(
+            _FAKE_SRUN.replace("__RECORD__", shlex.quote(str(steps))).replace("__VARIABLE__", variable),
+            encoding="utf-8",
+        )
+        srun.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{srun.parent}{os.pathsep}{os.environ['PATH']}")
+        del bench.settings["manager.launch_template"]
+        bench.allocation = Allocation("slurm", None, (node,), {})
+    else:
+        bench.allocation = Allocation("host", None, (node,), {})
+    return _GpuBench(bench, variable, steps)
+
+
+@pytest.mark.parametrize("variable", _VARIABLES)
+def test_an_srun_step_of_a_confined_attempt_gives_each_rank_its_own_gpu(
+    bench: _Bench, monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    require_namespaces()
+    gpu = _gpu_bench(bench, monkeypatch, "srun", variable)
+    # The runner exports its own narrowing before the launch: it reaches neither the step nor the ranks.
+    job_id = gpu.submit("srun", 2)
+    with bench.manager() as manager:
+        manager.run_until_idle(timeout=_TIMEOUT)
+    assert gpu.ranks(job_id) == ("2,3", ["rank=0 gpus=0", "rank=1 gpus=1"])
+    ((step_value, options),) = gpu.recorded()
+    assert step_value == "2,3" and "--gpus=2" in options and "--ntasks=2" in options
+
+
+@pytest.mark.parametrize("variable", _VARIABLES)
+def test_a_local_template_of_a_confined_attempt_gives_the_attempts_gpus_or_hides_them(
+    bench: _Bench, monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    require_namespaces()
+    gpu = _gpu_bench(bench, monkeypatch, "local", variable)
+    one = gpu.submit("one", 1)
+    none = gpu.submit("none", 0)
+    with bench.manager() as manager:
+        manager.run_until_idle(timeout=_TIMEOUT)
+    runner, ranks = gpu.ranks(one)
+    assert runner in _NODE_IDS and ranks == [f"rank=0 gpus={runner}"]
+    # An attempt given no GPUs keeps the hiding empty value, not the manager's mask or the runner's export.
+    assert gpu.ranks(none) == ("", ["rank=0 gpus="])
+
+
+@pytest.mark.parametrize("variable", _VARIABLES)
+@pytest.mark.parametrize("template", ["srun", "local"])
+def test_confined_launches_see_the_gpus_of_unconfined_ones(
+    bench: _Bench, monkeypatch: pytest.MonkeyPatch, template: str, variable: str
+) -> None:
+    require_namespaces()
+    gpu = _gpu_bench(bench, monkeypatch, template, variable)
+    seen: dict[bool, tuple[tuple[str | None, list[str]], list[tuple[str, list[str]]]]] = {}
+    for confined in (True, False):
+        job_id = gpu.submit("confined" if confined else "unconfined", 2, export=None)
+        with bench.manager(confined=confined) as manager:
+            manager.run_until_idle(timeout=_TIMEOUT)
+        recorded = [(value, [word for word in options if word.startswith("--")]) for value, options in gpu.recorded()]
+        seen[confined] = (gpu.ranks(job_id), recorded)
+    assert seen[True] == seen[False]
+    if template == "srun":
+        assert seen[True][0] == ("2,3", ["rank=0 gpus=0", "rank=1 gpus=1"]) and seen[True][1][0][0] == "2,3"
+    else:
+        assert seen[True] == (("2,3", ["rank=0 gpus=2,3"]), [])
+
+
+@pytest.mark.parametrize("confined", [True, False])
+@pytest.mark.parametrize("template", ["srun", "local"])
+@pytest.mark.parametrize("variable", _VARIABLES)
+def test_an_attempt_without_gpus_sees_none_when_the_worker_capacity_has_none(
+    bench: _Bench, monkeypatch: pytest.MonkeyPatch, template: str, variable: str, confined: bool
+) -> None:
+    if confined:
+        require_namespaces()
+    gpu = _gpu_bench(bench, monkeypatch, template, variable)
+    # The node has GPUs, but the worker capacity (--worker-resource gpus 0) gives this manager none of them.
+    resources = {**bench.allocation.capacity(), "gpus": 0}
+    # An unconfined runner's own export reaches its local launch; a confined one's never does.
+    job_id = gpu.submit("cpu", 0, export=_EXPORTED if confined else None)
+    with bench.manager(confined=confined, resources=resources) as manager:
+        manager.run_until_idle(timeout=_TIMEOUT)
+    assert gpu.ranks(job_id) == ("", ["rank=0 gpus="])
+    if template == "srun":
+        # The step asks Slurm for no GPUs, and its task inherits the hiding value.
+        ((step_value, options),) = gpu.recorded()
+        assert step_value == "" and "--gres=none" in options and not any(o.startswith("--gpus") for o in options)
+
+
+@pytest.mark.parametrize("confined", [True, False])
+@pytest.mark.parametrize("worker_gpus", [None, 0])
+def test_a_level_zero_attempt_without_gpus_keeps_the_managers_mask(
+    bench: _Bench, monkeypatch: pytest.MonkeyPatch, worker_gpus: int | None, confined: bool
+) -> None:
+    if confined:
+        require_namespaces()
+    # An empty ZE_AFFINITY_MASK does not hide Level Zero devices, so it is never set: the manager's is inherited.
+    gpu = _gpu_bench(bench, monkeypatch, "local", "ZE_AFFINITY_MASK")
+    resources = bench.allocation.capacity() if worker_gpus is None else {**bench.allocation.capacity(), "gpus": 0}
+    job_id = gpu.submit("cpu", 0, export=_EXPORTED if confined else None)
+    with bench.manager(confined=confined, resources=resources) as manager:
+        manager.run_until_idle(timeout=_TIMEOUT)
+    assert gpu.ranks(job_id) == (_MANAGER_MASK, [f"rank=0 gpus={_MANAGER_MASK}"])
+
+
+def test_a_placement_on_another_node_keeps_the_managers_gpus_for_the_launch(
+    bench: _Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    require_namespaces()
+    variable = "CUDA_VISIBLE_DEVICES"
+    gpu = _gpu_bench(bench, monkeypatch, "srun", variable, host="other-node")
+    environments: list[tuple[tuple[tuple[str, str], ...], str | None]] = []
+    original = _manager_launches._launch_environment
+
+    def spy(context: _manager_launches.LaunchContext) -> dict[str, str]:
+        environment = original(context)
+        environments.append((context.gpu_environment, environment.get(variable)))
+        return environment
+
+    monkeypatch.setattr(_manager_launches, "_launch_environment", spy)
+    job_id = gpu.submit("remote", 2)
+    with bench.manager() as manager:
+        manager.run_until_idle(timeout=_TIMEOUT)
+    # The binding exports nothing for another node: the launch process keeps the manager's mask, and srun sets
+    # each task's own value.
+    assert environments == [((), _MANAGER_MASK)]
+    assert gpu.ranks(job_id) == (_MANAGER_MASK, ["rank=0 gpus=0", "rank=1 gpus=1"])
+    assert gpu.recorded()[0][0] == _MANAGER_MASK
+
+
+def test_the_launch_environment_lays_the_binding_gpus_over_the_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", _MANAGER_MASK)
+    monkeypatch.setenv("HTTK_WORKFLOW_CONTROL_DIR", "/elsewhere")
+    monkeypatch.setenv("HTTK_TEST_KEPT", "1")
+    confinement = _manager_launches.launch_confinement(
+        _confine.confine_settings({"manager.confine": "bwrap", "confine.bwrap": "/usr/bin/bwrap"}), block_userns=False
+    )
+    context = _manager_launches.LaunchContext(
+        placement=Placement((), None),
+        template=None,
+        kind="slurm",
+        gpus_present=True,
+        cpus_per_proc=1,
+        mem=None,
+        mpi=None,
+        confinement=confinement,
+    )
+    environment = _manager_launches._launch_environment(context)
+    assert environment["CUDA_VISIBLE_DEVICES"] == _MANAGER_MASK and environment["HTTK_TEST_KEPT"] == "1"
+    assert not any(name.startswith("HTTK_WORKFLOW_") for name in environment)
+    hidden = _manager_launches._launch_environment(replace(context, gpu_environment=(("CUDA_VISIBLE_DEVICES", ""),)))
+    assert hidden == {**environment, "CUDA_VISIBLE_DEVICES": ""}

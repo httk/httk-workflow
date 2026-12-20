@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, get_args
 from . import _confine, _kernel, _manager_scheduling, _topology
 from ._allocation import bind_cpus_setting, format_cpulist
 from ._attempt_scope import scope_pids, set_affinity
+from ._launch_protocol import RESERVED_ENVIRONMENT_NAMES
 from ._manager_binding import (
     Inventory,
     NodeShare,
@@ -95,14 +96,20 @@ class Steering:
 
 
 def confined_environment_problem(environment: Mapping[str, str]) -> str | None:
-    """Return which extra variables a confined attempt's environment filter would drop or replace, if any.
+    """Return which extra variables a confined attempt would drop or replace, if any.
+
+    These are the variables its environment filter drops or replaces, and the GPU visibility variables, which the
+    ranks of its launches get from their launcher instead.
 
     :param environment: The extra variables.
     :return: The problem, or ``None``.
     """
 
     filtered = _confine.filtered_attempt_environment(environment)
-    changed = sorted(name for name, value in environment.items() if filtered.get(name) != value)
+    # The ranks of confined launches get GPU visibility from their launcher, never from the runner.
+    changed = sorted(
+        name for name, value in environment.items() if filtered.get(name) != value or name in RESERVED_ENVIRONMENT_NAMES
+    )
     return f"confinement drops or replaces {', '.join(changed)}" if changed else None
 
 

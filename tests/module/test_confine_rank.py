@@ -5,6 +5,7 @@ import ctypes
 import ctypes.util
 import fcntl
 import io
+import json
 import os
 import secrets
 import shutil
@@ -27,9 +28,10 @@ from test_pmi_proxy import INIT, REPLIES, SPAWN, serve_slurm
 
 from conftest import time_limit
 from fake_bwrap import require_namespaces, write_wrapper
-from httk.workflow import Workspace, _confine_exec, _confine_keeper, _confine_rank, _fs, _kernel
+from httk.workflow import Workspace, _confine_exec, _confine_keeper, _confine_rank, _fs, _kernel, _launch_client
 from httk.workflow._confine import ConfinementUnavailableError, confine_settings, default_readonly_paths, probe_bwrap
 from httk.workflow._launch_protocol import (
+    RESERVED_ENVIRONMENT_NAMES,
     LaunchConfinement,
     LaunchRequest,
     TrustedLaunch,
@@ -339,6 +341,19 @@ def test_rank_environment_refuses_invalid_captured_variables(launch: _Launch) ->
         _confine_rank.rank_environment({"PMI_A": "x" * (128 * 1024 + 1)}, launch.trusted)
 
 
+@pytest.mark.parametrize("name", sorted(RESERVED_ENVIRONMENT_NAMES))
+def test_rank_environment_keeps_the_launchers_gpu_visibility(launch: _Launch, name: str) -> None:
+    environment = _confine_rank.rank_environment({name: "1", "PMI_RANK": "1", "OTHER": "x"}, launch.trusted)
+    assert environment[name] == "1" and environment["PMI_RANK"] == "1" and "OTHER" not in environment
+    # Set but empty (a step given no GPUs) stays empty; absent stays absent, never the runner's value.
+    assert _confine_rank.rank_environment({name: ""}, launch.trusted)[name] == ""
+    assert name not in _confine_rank.rank_environment({}, launch.trusted)
+    with pytest.raises(ValueError, match="exceeds"):
+        _confine_rank.rank_environment({name: "0," * (64 * 1024) + "0"}, launch.trusted)
+    with pytest.raises(ValueError, match="invalid"):
+        _confine_rank.rank_environment({name: "0\0"}, launch.trusted)
+
+
 def test_pmix_directory_is_bound_only_below_an_approved_root(launch: _Launch, opened: _Opened) -> None:
     step = launch.pmix_root / "spool" / "pmix.7.0"
     step.mkdir(parents=True)
@@ -620,6 +635,42 @@ def test_end_to_end_with_fake_bwrap(launch: _Launch) -> None:
     assert process.returncode == 7, stderr
     assert stdout.decode().splitlines() == [str(launch.job / "sub"), "bar|3|none|/tmp/home||"]
     assert launch.shm.is_dir()
+
+
+def test_each_rank_sees_its_own_helpers_gpus(launch: _Launch) -> None:
+    require_namespaces()
+    script = 'echo "${CUDA_VISIBLE_DEVICES-unset}|${ROCR_VISIBLE_DEVICES-unset}|${HIP_VISIBLE_DEVICES-unset}"'
+    # The client built the request from a runner that exported its own GPU narrowing: it is not carried.
+    runner = {
+        "PATH": os.environ["PATH"],
+        "CUDA_VISIBLE_DEVICES": "7",
+        "ROCR_VISIBLE_DEVICES": "7",
+        "HIP_VISIBLE_DEVICES": "7",
+    }
+    environment = dict(_launch_client._request_environment(runner))
+    assert environment == {"PATH": os.environ["PATH"]}
+    launch.request(("sh", "-c", script), environment=environment)
+    helpers = [
+        _run_helper(
+            launch,
+            {"PMI_RANK": "0", "CUDA_VISIBLE_DEVICES": "0", "ROCR_VISIBLE_DEVICES": "2", "HIP_VISIBLE_DEVICES": "4"},
+            wait=False,
+        ),
+        _run_helper(launch, {"PMI_RANK": "1", "CUDA_VISIBLE_DEVICES": "1", "ROCR_VISIBLE_DEVICES": "3"}, wait=False),
+        _run_helper(launch, {"PMI_RANK": "2"}, wait=False),
+    ]
+    outputs = []
+    try:
+        for helper in helpers:
+            stdout, stderr = helper.communicate(timeout=_TIMEOUT)
+            assert helper.returncode == 0, stderr
+            outputs.append(stdout.decode())
+    finally:
+        for helper in helpers:
+            if helper.poll() is None:
+                helper.kill()
+                helper.communicate()
+    assert outputs == ["0|2|4\n", "1|3|unset\n", "unset|unset|unset\n"]
 
 
 def test_helper_refuses_pmix_outside_the_roots(launch: _Launch) -> None:
@@ -1171,6 +1222,21 @@ def test_inner_exec_refusals(
     launch_directory.symlink_to(moved)
     launch.request(("true",))
     assert _exec(launch, monkeypatch) == 2
+
+
+@pytest.mark.parametrize("name", sorted(RESERVED_ENVIRONMENT_NAMES))
+def test_inner_exec_refuses_a_crafted_request_with_gpu_visibility(
+    launch: _Launch, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    # The client never writes it and the request type refuses it, so the job forges the document itself.
+    launch.request(("true",))
+    document = json.loads(launch.request_path.read_bytes())
+    document["environment"] = sorted([*document["environment"], [name, "7"]])
+    launch.request_path.write_bytes(
+        json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    )
+    assert _exec(launch, monkeypatch) == 2
+    assert f"reserved environment name {name!r}" in capsys.readouterr().err
 
 
 def test_open_pmi_relay_needs_an_open_socket(tmp_path: Path) -> None:

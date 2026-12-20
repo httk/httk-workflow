@@ -360,6 +360,15 @@ def test_envelope_rules_are_strict(envelope: object) -> None:
         allocation_from_envelope(envelope)
 
 
+@pytest.mark.parametrize("variable", ["MY_GPUS", "HIP_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL", "PATH"])
+def test_envelope_gpu_variable_is_a_supported_visibility_variable(variable: str) -> None:
+    # The binding exports the attempt's ids in it, and confined launches overlay it: only the announce names.
+    with pytest.raises(FormatError, match="gpu_variable must be one of CUDA_VISIBLE_DEVICES, ROCR_VISIBLE_DEVICES"):
+        allocation_from_envelope(_node(gpu_variable=variable))
+    for supported in ("CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "ZE_AFFINITY_MASK"):
+        assert allocation_from_envelope(_node(gpu_variable=supported)).nodes[0].gpu_variable == supported
+
+
 def test_exec_allocation_runs_a_site_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     probe = tmp_path / "allocation"
     probe.write_text(f"#!/bin/sh\ncat <<'EOF'\n{json.dumps(_ENVELOPE)}\nEOF\n", encoding="utf-8")

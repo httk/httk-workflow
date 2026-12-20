@@ -210,6 +210,18 @@ def test_bad_environment_names_are_refused(name: str) -> None:
         confine_settings({f"confine.environment.{name}": "1"})
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ZE_AFFINITY_MASK", "GPU_DEVICE_ORDINAL"],
+)
+def test_gpu_visibility_names_are_refused(name: str) -> None:
+    with pytest.raises(ValueError, match=f"confine.environment.{name} is refused: it would override every rank's GPU"):
+        confine_settings({f"confine.environment.{name}": "0"})
+    # MPS client variables and longer names are ordinary.
+    for other in ("CUDA_MPS_PIPE_DIRECTORY", name + "_X"):
+        assert confine_settings({f"confine.environment.{other}": "0"}).environment == ((other, "0"),)
+
+
 @pytest.mark.parametrize("value", ["x" * 4097, "a\0b", True, None, ["list"]])
 def test_bad_environment_values_are_refused(value: object) -> None:
     with pytest.raises(ValueError, match="confine.environment.NAME"):

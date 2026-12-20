@@ -249,12 +249,18 @@ def test_an_environment_confinement_would_change_is_refused(tmp_path: Path, monk
     assert confined_environment_problem({"OMP_NUM_THREADS": "4"}) is None
     problem = confined_environment_problem({"HOME": "/elsewhere", "SLURM_JOB_ID": "7", "OMP_NUM_THREADS": "4"})
     assert problem == "confinement drops or replaces HOME, SLURM_JOB_ID"
+    # The ranks of confined launches get GPU visibility from their launcher, so steering it is refused too.
+    problem = confined_environment_problem({"CUDA_VISIBLE_DEVICES": "1", "HIP_VISIBLE_DEVICES": "1", "CUDA_MPS_X": "1"})
+    assert problem == "confinement drops or replaces CUDA_VISIBLE_DEVICES, HIP_VISIBLE_DEVICES"
     ws, _records, (job_id,) = _queue(tmp_path, {})
     monkeypatch.setattr(ManagerSchedulingInterface, "_confined", lambda self, settings=None: True)
     algorithm = _Scripted({})
     with TaskManager(ws, heartbeat_interval=0.01, scheduling=algorithm) as manager:
         error = _pass(manager, algorithm, _start_with(options=LaunchOptions(environment={"PMI_RANK": "0"})))
         assert isinstance(error, ValueError) and "PMI_RANK" in str(error)
+        gpus = LaunchOptions(environment={"CUDA_VISIBLE_DEVICES": "1"})
+        error = _pass(manager, algorithm, _start_with(options=gpus))
+        assert isinstance(error, ValueError) and "drops or replaces CUDA_VISIBLE_DEVICES" in str(error)
         assert manager._scheduling_interface.latched is None and find(ws, job_id).state == "ready"
 
 

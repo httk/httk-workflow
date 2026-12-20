@@ -281,8 +281,10 @@ validated before the claim:
   as `PATH`, or the `CUDA_VISIBLE_DEVICES` that hides GPUs from an attempt
   given none). Names must not start with `HTTK_`. For a confined attempt, a
   variable the confinement would drop or replace (`HOME`, `TMPDIR`, `SLURM_*`,
-  `PMI_*`, ...) raises `ValueError`; the variables do not reach the ranks of
-  confined parallel launches.
+  `PMI_*`, ..., and the GPU visibility variables such as
+  `CUDA_VISIBLE_DEVICES`, which its ranks get from their launcher) raises
+  `ValueError`; the variables do not reach the ranks of confined parallel
+  launches.
 - `wrapper`: an argv the launcher execs after its gate opens and before the
   sandbox and the command (`launcher → wrapper → [bwrap …] → command`), in the
   same process and session with the same descriptors, outside the sandbox.

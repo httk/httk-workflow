@@ -47,7 +47,6 @@ GPU_VARIABLES = ("CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "ZE_AFFINITY_MA
 #: ``ZE_AFFINITY_MASK`` does not hide Level Zero devices.
 GPU_HIDING_VARIABLES = frozenset({"CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"})
 _CPULIST = re.compile(r"[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*")
-_VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _TRUE = frozenset({"true", "1", "yes"})
 
 type Run = Callable[..., subprocess.CompletedProcess[str]]
@@ -376,8 +375,8 @@ def _envelope_node(value: object, name: str) -> Node:
     if gpu_ids is not None and len(set(gpu_ids)) != len(gpu_ids):
         raise FormatError(f"{name}.gpu_ids must not contain duplicate device ids")
     variable = item.get("gpu_variable")
-    if variable is not None and (not isinstance(variable, str) or not _VARIABLE.fullmatch(variable)):
-        raise FormatError(f"{name}.gpu_variable must be an environment variable name")
+    if variable is not None and variable not in GPU_VARIABLES:
+        raise FormatError(f"{name}.gpu_variable must be one of {', '.join(GPU_VARIABLES)}")
     if gpu_ids is not None and variable is None:
         raise FormatError(f"{name}.gpu_variable is required with gpu_ids")
     local = item.get("local", False)

@@ -23,6 +23,7 @@ from typing import Literal
 
 import httk
 
+from ._launch_protocol import RESERVED_ENVIRONMENT_NAMES
 from ._sandbox import (
     BWRAP_USERNS_BLOCK,
     O_PATH,
@@ -234,6 +235,12 @@ def _environment(settings: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
         name = key.removeprefix(_ENVIRONMENT_PREFIX)
         if _ENVIRONMENT_NAME.fullmatch(name) is None or name.startswith("HTTK_"):
             raise ValueError(f"setting {key} must name a variable matching {_ENVIRONMENT_NAME.pattern} outside HTTK_*")
+        if name in RESERVED_ENVIRONMENT_NAMES:
+            raise ValueError(
+                f"setting {key} is refused: it would override every rank's GPU visibility, which the launcher sets per "
+                "task (srun) or the manager sets to the attempt's GPUs; narrow GPUs in the launched command instead, "
+                f"such as env {name}=0 APP"
+            )
         value = settings[key]
         if isinstance(value, bool) or not isinstance(value, (str, int, float)):
             raise ValueError(f"setting {key} must be a string or number")

@@ -66,7 +66,7 @@ from ._embedded import embedded_digest, embedded_problem
 from ._exchange import ExchangeService
 from ._job import JobDefinition
 from ._kernel import OwnedJob, Release
-from ._launch_protocol import LaunchConfinement
+from ._launch_protocol import RESERVED_ENVIRONMENT_NAMES, LaunchConfinement
 from ._manager_binding import (
     Inventory,
     NodeShare,
@@ -2585,7 +2585,7 @@ class TaskManager:
                     placement=placement,
                     template=template if isinstance(template, str) else None,
                     kind=self.allocation.kind,
-                    gpus_present=self.resources.get("gpus", 0) > 0,
+                    gpus_present=self._gpus_present,
                     cpus_per_proc=self.allocation.cpus_per_proc,
                     mem=requirement.get("mem"),
                     # Already validated by the binding above, which rendered the prefix.
@@ -2594,6 +2594,15 @@ class TaskManager:
                     # The binding above refused static words a template has no place for, so they lead.
                     launch_arguments=(*static_arguments, *launch_arguments),
                     pin=None if pin_cpus is None else frozenset(pin_cpus),
+                    # The binding's GPU visibility, which launch requests never carry (never an MPS share's here:
+                    # shares are not confined).
+                    gpu_environment=tuple(
+                        sorted(
+                            (name, value)
+                            for name, value in binding_environment.items()
+                            if name in RESERVED_ENVIRONMENT_NAMES
+                        )
+                    ),
                 )
                 binding_environment["HTTK_WORKFLOW_LAUNCH"] = _manager_launches.client_prefix()
             context = attempt_context(
@@ -3092,6 +3101,24 @@ class TaskManager:
         gpu = local[0].gpu_ids[0]
         return None if self._mps.running(gpu) else gpu
 
+    @property
+    def _gpus_present(self) -> bool:
+        """Whether the allocation physically has GPUs, whatever the worker capacity leaves this manager."""
+
+        if self.allocation is None:
+            return self.resources.get("gpus", 0) > 0
+        return (
+            self.resources.get("gpus", 0) > 0
+            or self.allocation.resources.get("gpus", 0) > 0
+            or any(node.gpus or node.gpu_ids for node in self.allocation.nodes)
+        )
+
+    def _node_has_gpus(self, host: str) -> bool:
+        """Return whether the allocation's node *host* physically has GPUs, whatever the worker capacity leaves."""
+
+        nodes = () if self.allocation is None else self.allocation.nodes
+        return any(node.gpus > 0 or bool(node.gpu_ids) for node in nodes if node.host == host)
+
     def _local_share(self, placement: Placement) -> tuple[NodeShare, Node] | None:
         """Return a placement's only share and its node when that is this manager's host, else ``None``."""
 
@@ -3144,7 +3171,7 @@ class TaskManager:
                     kind=self.allocation.kind,
                     template=template,
                     nodefile=str(nodefile),
-                    gpus_present=self.resources.get("gpus", 0) > 0,
+                    gpus_present=self._gpus_present,
                     cpus_per_proc=self.allocation.cpus_per_proc,
                     mem=mem,
                     mpi=mpi,
@@ -3188,8 +3215,14 @@ class TaskManager:
                 environment.update(self._mps.client_environment(share.gpu_ids[0], share.gpu_share))
             elif share.gpus and share.gpu_ids and placement.gpu_variable:
                 environment[placement.gpu_variable] = ",".join(share.gpu_ids)
-            elif not share.gpus and not share.gpu_share and node.gpu_ids and node.gpu_variable in GPU_HIDING_VARIABLES:
-                # An attempt given no GPUs must not see those given to others; a GPU share is not hidden from its GPU.
+            elif (
+                not share.gpus
+                and not share.gpu_share
+                and node.gpu_variable in GPU_HIDING_VARIABLES
+                and self._node_has_gpus(node.host)
+            ):
+                # An attempt given no GPUs must not see those given to others, nor those the worker capacity left
+                # out (whose ids the inventory drops); a GPU share is not hidden from its GPU.
                 environment[node.gpu_variable] = ""
             if share.cpu_slots and (explicit or bind_cpus_setting(settings)):
                 pin = set[int]().union(*(parse_cpulist(slot) for slot in share.cpu_slots))

@@ -334,7 +334,7 @@ stdout:
 | `nodes[].gpus` | no | GPUs on the node, default `0` |
 | `nodes[].cpus` | no | One Linux cpulist (`0-7`, `0,2,4-6`) per processor slot, `procs` entries |
 | `nodes[].gpu_ids` | no | One non-empty device id per GPU, `gpus` entries |
-| `nodes[].gpu_variable` | with `gpu_ids` | The environment variable the ids belong in, such as `CUDA_VISIBLE_DEVICES` |
+| `nodes[].gpu_variable` | with `gpu_ids` | The environment variable the ids belong in: `CUDA_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES` or `ZE_AFFINITY_MASK` |
 | `nodes[].local` | no | Whether this is the manager's host, default `false`; at most one node may set it to `true` |
 | `resources` | no | Extra non-negative integer capacities; not `procs`, `mem`, `gpus`, `nodes`, `maxtime`, `mintime`, `warntime` or `gpu_share` |
 

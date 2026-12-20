@@ -685,7 +685,8 @@ passes neither (a custom `manager.launch_template` using
 `--distribution=arbitrary` must not either). A one-node attempt with `mem` gets
 `--mem` (its share); a multi-node one gets `--mem-per-cpu`. `--gpus=G` is added
 when it has GPUs and `--gres=none` when the allocation has GPUs it does not
-get. This built-in prefix still needs acceptance on a real Slurm cluster. The
+get, including when the worker capacity (`--worker-resource gpus 0`) leaves
+this manager none. This built-in prefix still needs acceptance on a real Slurm cluster. The
 workspace setting `manager.launch_template` replaces it for every kind of
 allocation; it is split like shell words, and the placeholders are substituted
 in each word:
@@ -753,8 +754,17 @@ locally, so the manager also binds it to its devices:
 - When the share has GPUs whose ids are known, the runner environment sets the
   variable the ids came from (`CUDA_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`
   or `ZE_AFFINITY_MASK`) to exactly those ids. A local attempt that requests no
-  GPUs on a node with known GPUs sees none (except for Level Zero, whose empty
-  mask does not hide devices).
+  GPUs on a node with GPUs sees none (except for Level Zero, whose empty mask
+  does not hide devices). A worker started with `--worker-resource gpus 0` on
+  a node with GPUs therefore gives its attempts no GPUs: they see none, and
+  in a Slurm job their steps ask for `--gres=none`, so that GPU
+  autodetection does not pick up the node's GPUs. In a confined attempt,
+  every parallel launch the manager starts for it gets the same values, and
+  its ranks get the GPU variables their launcher sets, never the runner's; see
+  [rank sandboxes](workspace_daemon.md#rank-sandboxes). An attempt placed on
+  other nodes gets no GPU values: a `manager.launch_template` that forwards to
+  remote or several nodes must set or clear GPU visibility on each target
+  itself, as `srun` does per task.
 - With `manager.bind_cpus` true, the `slurm` (batch host only) and `host`
   probes split the manager's CPU affinity into equal slots, one per processor
   slot (along NUMA domains where it can, see

@@ -110,7 +110,18 @@ def clients() -> Iterator[list[subprocess.Popen[bytes]]]:
 def test_streams_are_reproduced_separately_and_exit_code_returned(
     attempt: _Attempt, clients: list[subprocess.Popen[bytes]]
 ) -> None:
-    process = _start(attempt, "mpi_app", "a b", "", FOO="bar", PMI_RANK="0", HTTK_X="1", SLURM_JOB_ID="7")
+    process = _start(
+        attempt,
+        "mpi_app",
+        "a b",
+        "",
+        FOO="bar",
+        PMI_RANK="0",
+        HTTK_X="1",
+        SLURM_JOB_ID="7",
+        CUDA_VISIBLE_DEVICES="7",
+        ROCR_VISIBLE_DEVICES="7",
+    )
     clients.append(process)
     request = _wait_for_request(attempt, process)
     assert request.attempt_id == attempt.attempt_id
@@ -119,6 +130,7 @@ def test_streams_are_reproduced_separately_and_exit_code_returned(
     names = dict(request.environment)
     assert names["FOO"] == "bar"
     assert not any(name.startswith(("PMI_", "HTTK_", "SLURM_")) for name in names)
+    assert "CUDA_VISIBLE_DEVICES" not in names and "ROCR_VISIBLE_DEVICES" not in names
     out = _create_stream(attempt, stdout_name(request.request_id))
     err = _create_stream(attempt, stderr_name(request.request_id))
     try:
@@ -136,6 +148,24 @@ def test_streams_are_reproduced_separately_and_exit_code_returned(
     assert process.returncode == 3
     assert stdout == b"first \xff\nsecond\n"
     assert stderr == b"warning 1\nwarning 2\n"
+
+
+def test_the_request_environment_drops_reserved_and_unrepresentable_names() -> None:
+    environ = {
+        "PATH": "/usr/bin",
+        "CUDA_VISIBLE_DEVICES": "7",
+        "ROCR_VISIBLE_DEVICES": "7",
+        "HIP_VISIBLE_DEVICES": "7",
+        "ZE_AFFINITY_MASK": "7",
+        "GPU_DEVICE_ORDINAL": "7",
+        "CUDA_MPS_PIPE_DIRECTORY": "/tmp/pipe",
+        "PMIX_RANK": "0",
+        "BASH_FUNC_f%%": "() { :; }",
+    }
+    assert _launch_client._request_environment(environ) == (
+        ("CUDA_MPS_PIPE_DIRECTORY", "/tmp/pipe"),
+        ("PATH", "/usr/bin"),
+    )
 
 
 def test_request_from_the_job_directory_itself(attempt: _Attempt, clients: list[subprocess.Popen[bytes]]) -> None:

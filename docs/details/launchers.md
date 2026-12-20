@@ -241,7 +241,7 @@ launcher or as workspace settings:
 | `confine.devices` | none | Colon-separated device nodes below `/dev` bound into attempts and ranks, such as GPU or InfiniBand devices. |
 | `confine.pmix_roots` | none | Colon-separated approved parents of the per-step PMIx directory exposed to ranks. |
 | `confine.shm_root` | `/dev/shm` | Node-local parent of the per-launch directories `httk-<token>/`, whose `shm/` is the ranks' `/dev/shm`; it must be a tmpfs, which the manager checks at start and each rank helper checks before joining. |
-| `confine.environment.<NAME>` | none | A variable set in every rank's environment, such as site MPI tuning; `NAME` is a portable identifier outside `HTTK_*`, the value at most 4096 bytes. |
+| `confine.environment.<NAME>` | none | A variable set in every rank's environment, such as site MPI tuning; `NAME` is a portable identifier outside `HTTK_*`, the value at most 4096 bytes. The GPU visibility variables `CUDA_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, `ZE_AFFINITY_MASK` and `GPU_DEVICE_ORDINAL` are refused: they would override every rank's own (see [rank sandboxes](workspace_daemon.md#rank-sandboxes)). |
 
 Values are strings; an unknown `confine.*` key or a malformed value refuses the
 manager's start, and is refused already by `launcher add` and

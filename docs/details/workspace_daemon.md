@@ -1120,7 +1120,10 @@ sandbox with:
   Bubblewrap supports it.
 
 Each rank keeps its own environment: its process-manager variables (`PMI_*`,
-`PMIX_*`, `OMPI_*`, `OPAL_*` and the Slurm step identity), then
+`PMIX_*`, `OMPI_*`, `OPAL_*` and the Slurm step identity) and the GPU
+visibility variables its launcher set for it (`CUDA_VISIBLE_DEVICES`,
+`ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, `ZE_AFFINITY_MASK`,
+`GPU_DEVICE_ORDINAL`), then
 `confine.environment.<NAME>` values, and `HOME=/tmp/home`, `TMPDIR=/tmp`.
 A rank stays a descendant of its own rank helper, so it keeps the CPU binding,
 cgroup and signals the launcher gave that task. It enters the keeper's
@@ -1130,10 +1133,40 @@ empty capability bounding set, and dies with its helper.
 Inside the sandbox the rank reads the request, changes to the client's working
 directory and adds the attempt's environment, without names starting with
 `PMI_`, `PMIX_`, `OMPI_`, `OPAL_`, `SLURM_`, `SLURMD_`, `SRUN_`, `SBATCH_`,
-`SALLOC_` or `HTTK_`, and without names that are not portable identifiers,
+`SALLOC_` or `HTTK_`, without the GPU visibility variables
+`CUDA_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`,
+`ZE_AFFINITY_MASK` and `GPU_DEVICE_ORDINAL`, and without names that are not portable identifiers,
 such as exported Bash functions. Module-derived variables such as `PATH` and
 `LD_LIBRARY_PATH` therefore reach the ranks, but MPI tuning variables set in
 the attempt do not: set them as `confine.environment.<NAME>`.
+
+A rank sees the GPUs it would see in an unconfined launch. The launch process
+(the rendered template) gets the manager's environment with the attempt's GPU
+binding laid over it, as the runner of an unconfined attempt does. For a
+placement of the manager's node alone, that is the attempt's GPU ids, or the
+empty value that hides the node's GPUs from an attempt given none. A local
+template such as `mpirun` passes them to its ranks; an `srun` step gives each
+rank its own task's value, in the step's own device numbering, which the
+helper passes on. A placement on other or several nodes keeps the manager's
+own values for the launch process; `srun` sets each task's value again, but a
+template that forwards to remote nodes must set or clear GPU visibility on
+each target itself. A helper started without one of the variables gives a
+rank without it. The MPS client variables of GPU shares are not involved:
+shares are never confined.
+`HIP_VISIBLE_DEVICES` is protected from job requests and
+`confine.environment` like the others, but neither the binding nor a
+launcher sets it per task: a rank keeps the manager's value, if any, and the
+`ROCR_VISIBLE_DEVICES` narrowing is what applies.
+
+Accepted limitation: a runner that narrows the GPUs by exporting one of these
+variables before `$HTTK_WORKFLOW_LAUNCH` loses that narrowing in a confined
+attempt (in an unconfined `srun` step, Slurm overrides it as well). Narrow in
+the launched command instead, so that each rank sets it itself:
+`$HTTK_WORKFLOW_LAUNCH env CUDA_VISIBLE_DEVICES=0 ./program`. For the same
+reason `confine.environment.<NAME>` refuses these names: it would override
+every rank's GPU visibility. The variables only select among the devices a
+rank can open; they are not an access boundary. `confine.devices` and the
+scheduler's device cgroups are, and they are unchanged.
 
 ### Namespace scope
 

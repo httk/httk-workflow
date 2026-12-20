@@ -44,6 +44,7 @@ from ._launch_protocol import (
     MAX_ENVIRONMENT_ENTRIES,
     MAX_ENVIRONMENT_VALUE_BYTES,
     MAX_TRUSTED_BYTES,
+    RESERVED_ENVIRONMENT_NAMES,
     TrustedLaunch,
     decode_trusted,
     is_environment_name,
@@ -71,9 +72,11 @@ from .models import (
 #: The trusted launch description inside the launch directory.
 LAUNCH_FILE = "launch.json"
 _WORKSPACE_DIRECTORY = ".httk-workspace"
-# The rank's process-manager variables, and the Slurm step identity the old daemon rank sandbox passed on.
-_RANK_EXACT_ENVIRONMENT = frozenset(
-    {"SLURM_PROCID", "SLURM_LOCALID", "SLURM_NODEID", "SLURM_NTASKS", "SLURM_JOB_ID", "SLURMD_NODENAME"}
+# The rank's process-manager variables, the Slurm step identity the old daemon rank sandbox passed on, and the
+# GPU visibility variables the launcher set for this task (requests never carry them).
+_RANK_EXACT_ENVIRONMENT = (
+    frozenset({"SLURM_PROCID", "SLURM_LOCALID", "SLURM_NODEID", "SLURM_NTASKS", "SLURM_JOB_ID", "SLURMD_NODENAME"})
+    | RESERVED_ENVIRONMENT_NAMES
 )
 _RANK_ENVIRONMENT_PREFIXES = ("PMI_", "PMIX_", "OMPI_", "OPAL_")
 _SANDBOX_ENVIRONMENT = _confine_keeper._SANDBOX_ENVIRONMENT
@@ -333,9 +336,12 @@ def sweep_shared_memory(workspace: Path, shm_root: Path) -> None:
 def rank_environment(environ: Mapping[str, str], launch: TrustedLaunch) -> dict[str, str]:
     """Return the environment of a rank sandbox.
 
-    It holds the rank's ``PMI_*``, ``PMIX_*``, ``OMPI_*`` and ``OPAL_*`` variables and its Slurm step
+    It holds the rank's ``PMI_*``, ``PMIX_*``, ``OMPI_*`` and ``OPAL_*`` variables, its Slurm step
     identity (``SLURM_PROCID``, ``SLURM_LOCALID``, ``SLURM_NODEID``, ``SLURM_NTASKS``, ``SLURM_JOB_ID``,
-    ``SLURMD_NODENAME``), then ``confine.environment``, then the sandbox's ``HOME`` and ``TMPDIR``.
+    ``SLURMD_NODENAME``) and the GPU visibility variables its launcher set
+    (``CUDA_VISIBLE_DEVICES``, ``ROCR_VISIBLE_DEVICES``, ``HIP_VISIBLE_DEVICES``, ``ZE_AFFINITY_MASK``,
+    ``GPU_DEVICE_ORDINAL``; a variable the helper lacks stays unset),
+    then ``confine.environment``, then the sandbox's ``HOME`` and ``TMPDIR``.
 
     :param environ: The helper's environment, as the launcher set it.
     :param launch: The trusted launch description.
@@ -355,7 +361,9 @@ def rank_environment(environ: Mapping[str, str], launch: TrustedLaunch) -> dict[
             )
         captured[name] = value
     if len(captured) > MAX_ENVIRONMENT_ENTRIES:
-        raise ValueError(f"the rank environment has more than {MAX_ENVIRONMENT_ENTRIES} process-manager variables")
+        raise ValueError(
+            f"the rank environment has more than {MAX_ENVIRONMENT_ENTRIES} process-manager, Slurm and GPU variables"
+        )
     return captured | dict(launch.confine.environment) | _SANDBOX_ENVIRONMENT
 
 
