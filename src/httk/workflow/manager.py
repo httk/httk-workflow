@@ -3105,13 +3105,9 @@ class TaskManager:
     def _gpus_present(self) -> bool:
         """Whether the allocation physically has GPUs, whatever the worker capacity leaves this manager."""
 
-        if self.allocation is None:
-            return self.resources.get("gpus", 0) > 0
-        return (
-            self.resources.get("gpus", 0) > 0
-            or self.allocation.resources.get("gpus", 0) > 0
-            or any(node.gpus or node.gpu_ids for node in self.allocation.nodes)
-        )
+        # A placement implies an inventory, hence nodes; the worker capacity never exceeds their GPUs.
+        nodes = () if self.allocation is None else self.allocation.nodes
+        return any(node.gpus or node.gpu_ids for node in nodes)
 
     def _node_has_gpus(self, host: str) -> bool:
         """Return whether the allocation's node *host* physically has GPUs, whatever the worker capacity leaves."""
