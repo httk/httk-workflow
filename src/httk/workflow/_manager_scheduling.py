@@ -14,7 +14,8 @@ from httk.core.requirements import parse_requirements, unmet_requirements
 from . import _kernel
 from ._durations import TIME_RESOURCES
 from ._job import JobDefinition
-from ._manager_binding import INVENTORY_LABELS, Inventory, can_assign, fits
+from ._manager_binding import INVENTORY_LABELS, Inventory, fits
+from ._resource_choice import consumable, fits_free
 from ._state import StateDoc, read_state_unowned
 from .errors import FormatError
 from .scheduling import GpuHealth
@@ -163,16 +164,6 @@ def _levels(job: JobDefinition, doc: StateDoc | None) -> list[Mapping[str, int]]
     step = job.step_resources.get(current_step(job, doc))
     candidates: list[object] = [None if doc is None else doc.resources, step, job.resources]
     return [mapping for mapping in candidates if isinstance(mapping, Mapping)]
-
-
-def consumable(requirement: Mapping[str, int]) -> dict[str, int]:
-    """Return the part of *requirement* counted against manager capacity.
-
-    :param requirement: A requirement.
-    :return: Its non-time labels.
-    """
-
-    return {name: value for name, value in requirement.items() if name not in TIME_RESOURCES}
 
 
 def unfit_resource(requirement: Mapping[str, int], capacity: Mapping[str, int]) -> str | None:
@@ -517,25 +508,6 @@ def fits_now(manager: "TaskManager", requirement: Mapping[str, int]) -> bool:
     """
 
     return fits_free(manager._available_resources(), manager._inventory, requirement)
-
-
-def fits_free(available: Mapping[str, int], inventory: Inventory | None, requirement: Mapping[str, int]) -> bool:
-    """Return whether *requirement* fits the given free counts and node inventory.
-
-    The labels the inventory places are planned on it instead of counted; ``gpu_share`` is never counted (without an
-    inventory, it is an explicit placement's, checked against the inventory by
-    :func:`~httk.workflow._manager_binding.validate_placement`).
-
-    :param available: The free counts.
-    :param inventory: The free part of the nodes, or ``None`` without an inventory.
-    :param requirement: The requirement.
-    :return: Whether it fits.
-    """
-
-    placed = {"gpu_share", *(() if inventory is None else inventory.labels)}
-    if any(value > available.get(name, 0) for name, value in consumable(requirement).items() if name not in placed):
-        return False
-    return inventory is None or can_assign(inventory, requirement)
 
 
 def work_census(manager: "TaskManager") -> "WorkCensus":
