@@ -712,7 +712,7 @@ def test_claim_path_pauses_a_ready_job_with_a_pending_request(tmp_path: Path) ->
     with TaskManager(workspace, heartbeat_interval=0.01) as manager:
         _post(workspace, job_id, "pause", reason="do not launch")
         # The claim itself honors the pending request: the job is paused, never launched.
-        assert manager._claim_and_launch(find(workspace, job_id)) is True
+        assert manager._claim_and_start(find(workspace, job_id))[0] != "lost"
         assert not manager._running
 
     assert _state(workspace, job_id) == "paused"

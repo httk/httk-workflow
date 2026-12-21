@@ -204,15 +204,18 @@ def test_a_child_inherits_alternatives_without_mintime_and_never_twice() -> None
     )
     # Without mintime the first two differ only by maxtime; capped at 50 they become equal: kept once, the first.
     spec = ChildSpec(step="start")._job_spec(parent, ("local:tests", "tests"), "child", 50)
-    assert spec.resources == [{"procs": 2, "maxtime": 50}, {"procs": [[1, 4]], "maxtime": 50}]
-    assert spec.step_resources == {"run": {"gpus": 1}}
-    uncapped = ChildSpec(step="start")._job_spec(parent, ("local:tests", "tests"), "child")
-    assert uncapped.resources == [{"procs": 2, "maxtime": 100}, {"procs": 2}, {"procs": [[1, 4]], "maxtime": 100}]
-    for value in (spec.resources, uncapped.resources, *spec.step_resources.values()):
-        validate_requirement(value, "resources")
     # The job.json the spec writes keeps the alternatives.
     written = spec.as_mapping()
-    assert (written["resources"], written["step_resources"]) == (spec.resources, {"run": {"gpus": 1}})
+    assert written["resources"] == [{"procs": 2, "maxtime": 50}, {"procs": [[1, 4]], "maxtime": 50}]
+    assert written["step_resources"] == {"run": {"gpus": 1}}
+    uncapped = ChildSpec(step="start")._job_spec(parent, ("local:tests", "tests"), "child")
+    assert uncapped.as_mapping()["resources"] == [
+        {"procs": 2, "maxtime": 100},
+        {"procs": 2},
+        {"procs": [[1, 4]], "maxtime": 100},
+    ]
+    for value in (spec.resources, uncapped.resources, *spec.step_resources.values()):
+        validate_requirement(value, "resources")
 
 
 @pytest.mark.parametrize(
@@ -478,16 +481,20 @@ def test_job_debug_runs_a_pinned_activation_with_exactly_its_pin(tmp_path: Path)
 
 
 @pytest.mark.usefixtures("_isolated_logging")
-def test_job_debug_takes_a_stored_list_that_only_differs_by_gpu_share(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("alternative", "expected"), [(None, (0, 1)), (1, (1, 1)), (2, (2, 2))])
+def test_job_debug_keeps_the_positions_of_stored_alternatives_that_only_differ_by_gpu_share(
+    tmp_path: Path, alternative: int | None, expected: tuple[int, int]
+) -> None:
     ws, installed = _workspace(tmp_path)
     ref = _submit(ws, installed, {"procs": 2})
-    # Without gpu_share the two stored alternatives are equal: the first is kept, not refused as invalid.
-    state = {**StateDoc.empty(ref.job_id).as_mapping(), "resources": [{"procs": 1, "gpu_share": 25}, {"procs": 1}]}
+    # Without gpu_share the first two stored alternatives are equal: neither refused nor merged, each keeps its index.
+    frame = [{"procs": 1, "gpu_share": 25}, {"procs": 1}, {"procs": 2}]
+    state = {**StateDoc.empty(ref.job_id).as_mapping(), "resources": frame}
     (ref.path / "state.json").write_text(json.dumps(state), encoding="utf-8")
-    assert _manager_scheduling.without_gpu_share(({"procs": 1, "gpu_share": 25}, {"procs": 1})) == {"procs": 1}
-    outcome = debug_job(ws, ref.job_id, emit=lambda line: None, timeout=60.0)
+    outcome = debug_job(ws, ref.job_id, emit=lambda line: None, timeout=60.0, alternative=alternative)
     assert outcome.exit_code == DEBUG_EXIT_SUCCEEDED and outcome.state == "succeeded"
-    assert _record(ws, ref.job_id)["resources"] == {"procs": 1}
+    record = _record(ws, ref.job_id)
+    assert (record["resource_alternative"], record["resources"]) == (expected[0], {"procs": expected[1]})
 
 
 @pytest.mark.usefixtures("_isolated_logging")

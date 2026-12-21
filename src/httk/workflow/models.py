@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from ._durations import TIME_RESOURCES, parse_slurm_duration
+from ._durations import TIME_RESOURCES
 from ._util import (
     DEFAULT_VISIBILITY_DEADLINE_SECONDS,
     json_bytes,
@@ -209,32 +209,6 @@ def validate_resources(value: object, name: str = "resources") -> dict[str, int]
     return result
 
 
-def normalize_resources(value: object, name: str = "resources") -> dict[str, int]:
-    """Convert one authored resource mapping to protocol form.
-
-    The time labels ``maxtime``, ``mintime`` and ``warntime`` must be Slurm ``--time``
-    strings and become seconds; other values pass through unchanged.
-
-    :param value: The authored resource mapping.
-    :param name: The field name used in validation errors.
-    :return: The validated resource mapping in protocol form.
-    :raises httk.workflow.errors.FormatError: If the mapping, names, or values are invalid.
-    """
-
-    mapping = require_mapping(value, name)
-    result: dict[str, object] = {}
-    for key, raw in mapping.items():
-        if key in TIME_RESOURCES:
-            if not isinstance(raw, str):
-                raise FormatError(f"{name}.{key} must be a Slurm duration such as 01:30:00")
-            try:
-                raw = parse_slurm_duration(raw)
-            except ValueError as exc:
-                raise FormatError(f"{name}.{key}: {exc}") from exc
-        result[key] = raw
-    return validate_resources(result, name)
-
-
 def validate_capacity(value: object, name: str) -> dict[str, int]:
     """Validate one manager resource-capacity mapping.
 
@@ -250,15 +224,6 @@ def validate_capacity(value: object, name: str) -> dict[str, int]:
     reserved = sorted(TIME_RESOURCES & result.keys())
     if reserved:
         raise FormatError(f"{name}.{reserved[0]} is a job requirement, not a manager capacity")
-    return result
-
-
-def _validate_step_resources(value: object, name: str = "step_resources") -> dict[str, dict[str, int]]:
-    mapping = require_mapping(value, name)
-    result: dict[str, dict[str, int]] = {}
-    for raw_step, raw_resources in mapping.items():
-        step = validate_step(raw_step, f"{name} step")
-        result[step] = validate_resources(raw_resources, f"{name}.{step}")
     return result
 
 

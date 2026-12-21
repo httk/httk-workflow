@@ -697,7 +697,7 @@ def test_launch_releases_the_claim_when_the_inventory_changed(tmp_path: Path, mo
     campaign.submit("raced", procs=4)
     with _manager(campaign) as manager:
         monkeypatch.setattr("httk.workflow.manager.assign", lambda *_args: None)
-        assert manager._claim_and_launch(find(campaign.workspace, campaign.jobs["raced"]))
+        assert manager._claim_and_start(find(campaign.workspace, campaign.jobs["raced"]))[0] != "lost"
         assert not manager._running
         raced = find(campaign.workspace, campaign.jobs["raced"])
         assert raced.state == "ready"

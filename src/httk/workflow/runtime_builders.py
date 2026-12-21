@@ -16,11 +16,13 @@ import uuid
 from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, Self
 
 from httk.core.digests import sha256_file, tree_digest
 
 from ._job import JOB_FORMAT, JOB_FORMAT_VERSION, JobDefinition
+from ._resource_model import Declared, normalize_requirement, requirement_json, validate_requirement
 from ._util import (
     fsync_directory,
     fsync_file,
@@ -35,7 +37,6 @@ from .models import (
     _UNSAFE_PATH_COMPONENTS,
     JOB_STATE_DIRECTORY,
     normalize_placement,
-    normalize_resources,
     placement_text,
     validate_failure,
     validate_label,
@@ -158,8 +159,10 @@ class JobSpec:
     :param maximum_total_attempts: Bound attempts across the job.
     :param maximum_activations: Bound job activations.
     :param retry_on: Name manager-detected failure codes eligible for retry.
-    :param resources: Supply resource requirements, time labels in seconds.
-    :param step_resources: Supply per-step resource requirements, time labels in seconds.
+    :param resources: Supply the resource requirement in protocol form: one mapping, or a sequence of 2 to 16
+        alternatives in preference order; time labels in seconds, a domain as a list of ``[min, max]`` pairs
+        (``max`` ``None`` when open).
+    :param step_resources: Supply per-step resource requirements, each in the form of *resources*.
     :param parameters: Supply opaque job parameters.
     :param environment: Supply declared environment metadata and overrides.
     :param declarations: Supply workflow declarations, keyed by name.
@@ -172,6 +175,8 @@ class JobSpec:
     :param persist_outputs: Name the call slot outputs the job records for its caller, name to output role.
     :param embedded: Freeze the trusted settings of the workflow the job embeds in its ``workflow/`` (the
         ``job.json`` ``embedded`` member); ``None`` for a job of an installed workflow.
+    :param reselect_resources: Let each attempt choose its resources afresh; ``False`` keeps the first running
+        attempt's choice for the rest of its activation (``job.json`` ``reselect_resources: false``).
     """
 
     name: str
@@ -188,8 +193,8 @@ class JobSpec:
     maximum_total_attempts: int | None = None
     maximum_activations: int | None = None
     retry_on: tuple[str, ...] = ()
-    resources: Mapping[str, int] = field(default_factory=dict)
-    step_resources: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
+    resources: Mapping[str, object] | Sequence[Mapping[str, object]] = field(default_factory=dict)
+    step_resources: Mapping[str, Mapping[str, object] | Sequence[Mapping[str, object]]] = field(default_factory=dict)
     parameters: Mapping[str, object] = field(default_factory=dict)
     environment: Mapping[str, object] = field(default_factory=dict)
     declarations: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
@@ -199,6 +204,22 @@ class JobSpec:
     calls: Mapping[str, Mapping[str, object]] | None = None
     persist_outputs: Mapping[str, str] | None = None
     embedded: Mapping[str, object] | None = None
+    reselect_resources: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reselect_resources, bool):
+            raise FormatError("reselect_resources must be a boolean")
+        object.__setattr__(self, "resources", _frozen_requirement(validate_requirement(self.resources, "resources")))
+        object.__setattr__(
+            self,
+            "step_resources",
+            MappingProxyType(
+                {
+                    step: _frozen_requirement(validate_requirement(value, f"step_resources.{step}"))
+                    for step, value in self.step_resources.items()
+                }
+            ),
+        )
 
     def as_mapping(self, *, parent: Mapping[str, object] | None = None) -> dict[str, object]:
         """Return the validated ``job.json`` mapping.
@@ -228,10 +249,8 @@ class JobSpec:
                 **{name: limit for name, limit in limits.items() if limit is not None},
                 "retry_on": list(self.retry_on),
             },
-            # ponytail: a list of alternatives (inherited by a ChildSpec) passes through as is, validated by
-            # JobDefinition below; JobSpec's typing and authoring of alternatives are phase 3.
-            "resources": _requirement(self.resources),
-            "step_resources": {step: _requirement(value) for step, value in self.step_resources.items()},
+            "resources": _requirement_json(self.resources),
+            "step_resources": {step: _requirement_json(value) for step, value in self.step_resources.items()},
             "parameters": dict(self.parameters),
             "declarations": {name: dict(value) for name, value in self.declarations.items()},
             "declared": dict(self.declared),
@@ -243,13 +262,24 @@ class JobSpec:
             **({"calls": self.calls} if self.calls else {}),
             **({"persist_outputs": self.persist_outputs} if self.persist_outputs else {}),
             **({"embedded": self.embedded} if self.embedded is not None else {}),
+            **({} if self.reselect_resources else {"reselect_resources": False}),
         }
         return JobDefinition.from_mapping(mapping).as_mapping()
 
 
-def _requirement(value: object) -> object:
-    # A requirement as job.json takes it: a mapping copied, anything else (a list of alternatives) as is.
-    return dict(value) if isinstance(value, Mapping) else value
+def _frozen_requirement(declared: Declared) -> Mapping[str, object] | tuple[Mapping[str, object], ...]:
+    """Return a validated requirement in the read-only form the builders hold: one mapping, or a tuple of them.
+
+    :param declared: The requirement's alternatives.
+    :return: The one alternative of the mapping form, else every alternative; a domain is a tuple of pairs.
+    """
+
+    return declared[0] if len(declared) == 1 else declared
+
+
+def _requirement_json(value: Mapping[str, object] | Sequence[Mapping[str, object]]) -> object:
+    # A frozen, already validated requirement as job.json takes it.
+    return requirement_json(validate_requirement(value, "resources"))
 
 
 def _staged_path(entry: object) -> str:
@@ -734,7 +764,7 @@ class OutcomeDraft:
         pause: Mapping[str, object] | None = None,
         message: str | None = None,
         runner_steps: Sequence[str] | None = None,
-        resources: Mapping[str, int | str] | None = None,
+        resources: Mapping[str, object] | Sequence[Mapping[str, object]] | None = None,
     ) -> Path:
         """Publish this outcome atomically.
 
@@ -749,8 +779,9 @@ class OutcomeDraft:
         :param pause: Supply pause details for ``pause``.
         :param message: Attach an optional human-readable message.
         :param runner_steps: Record the runner steps available to the manager.
-        :param resources: Set the requirement of the next activation for ``advance`` or ``wait``;
-            ``maxtime``, ``mintime`` and ``warntime`` are Slurm duration strings.
+        :param resources: Set the requirement of the next activation for ``advance`` or ``wait``: a mapping, or a
+            sequence of alternatives in preference order; ``maxtime``, ``mintime`` and ``warntime`` are Slurm
+            duration strings, another label's value an integer or domain text such as ``"16-32"``.
         :return: The authoritative published outcome path.
         :raises FileExistsError: If an outcome is already published.
         :raises ValueError: If the action's required details are invalid.
@@ -768,9 +799,10 @@ class OutcomeDraft:
             raise ValueError(f"{action} does not accept next_step")
         if resources is not None and action not in {"advance", "wait"}:
             raise ValueError(f"{action} does not accept resources")
+        requirement = None
         if resources is not None:
             try:
-                resources = normalize_resources(resources)
+                requirement = requirement_json(normalize_requirement(resources, "resources"))
             except FormatError as exc:
                 raise ValueError(str(exc)) from exc
         if action == "wait" and join is None:
@@ -805,7 +837,7 @@ class OutcomeDraft:
             # The step set of the runner that published this outcome, recorded by
             # the manager as evidence of what this job can still be advanced to.
             "runner_steps": None if runner_steps is None else [validate_step(item) for item in runner_steps],
-            "resources": resources,
+            "resources": requirement,
         }
         body.update({key: value for key, value in optional.items() if value is not None})
         if action in {"fail", "retry"} and (self.root / "children").exists():

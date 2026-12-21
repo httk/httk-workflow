@@ -9,7 +9,7 @@ import os
 import re
 import sys
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import fields, replace
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType, ModuleType
@@ -22,6 +22,7 @@ from httk.core.requirements import Requirement, parse_requirements
 
 from . import compat
 from ._embedded import embedded_digest
+from ._resource_model import normalize_requirement
 from ._slots import validate_interface
 from ._util import validate_inputs
 from .errors import FormatError
@@ -30,7 +31,6 @@ from .models import (
     RESERVED_WORKFLOW_ENVIRONMENT_PREFIX,
     RetryPolicy,
     environment_variable_name,
-    normalize_resources,
     runner_command_reference,
     validate_calls,
     validate_declarations,
@@ -438,14 +438,15 @@ def _validate_steps(
     directory: Path,
     *,
     language: str | None,
-) -> dict[str, Mapping[str, int | str]]:
-    """Validate per-step resource requirements from a workflow manifest, returning them as authored."""
+) -> dict[str, Mapping[str, object] | Sequence[Mapping[str, object]]]:
+    """Validate per-step resource requirements from a workflow manifest (a table, or an array of tables for
+    alternatives), returning them as authored."""
 
     if raw is None:
         return {}
     if language is not None:
         raise _error(directory, "[workflow.steps] requires [workflow.runner].steps")
-    result: dict[str, Mapping[str, int | str]] = {}
+    result: dict[str, Mapping[str, object] | Sequence[Mapping[str, object]]] = {}
     declared = ", ".join(executable_steps) or "none"
     for name, value in raw.items():
         path = f"[workflow.steps.{name}]"
@@ -455,10 +456,10 @@ def _validate_steps(
         _unknown(table, {"resources"}, path, directory)
         resources = table.get("resources", {})
         try:
-            normalize_resources(resources, f"{path}.resources")
+            normalize_requirement(resources, f"{path}.resources")
         except FormatError as exc:
             raise _error(directory, str(exc)) from exc
-        result[name] = cast(Mapping[str, int | str], resources)
+        result[name] = cast(Mapping[str, object] | Sequence[Mapping[str, object]], resources)
     return result
 
 
@@ -815,6 +816,7 @@ def parse_workflow_manifest(directory: str | Path, *, _uri: str | None = None) -
             "settings",
             "outputs",
             "resources",
+            "reselect_resources",
             "retry_policy",
             "steps",
             "requires",
@@ -951,11 +953,14 @@ def parse_workflow_manifest(directory: str | Path, *, _uri: str | None = None) -
         raise _error(root, "[workflow.runner].seal_succeeded must be a boolean")
 
     # Validated here for a manifest-located error; the provider converts the authored values.
-    resources = cast(Mapping[str, int | str], workflow.get("resources", {}))
+    resources = cast(Mapping[str, object] | Sequence[Mapping[str, object]], workflow.get("resources", {}))
     try:
-        normalize_resources(resources, "[workflow.resources]")
+        normalize_requirement(resources, "[workflow.resources]")
     except FormatError as exc:
         raise _error(root, str(exc)) from exc
+    reselect_resources = workflow.get("reselect_resources", True)
+    if not isinstance(reselect_resources, bool):
+        raise _error(root, "[workflow].reselect_resources must be a boolean")
     retry_policy: RetryPolicy | None = None
     if "retry_policy" in workflow:
         if recognize is not None:
@@ -1146,6 +1151,7 @@ def parse_workflow_manifest(directory: str | Path, *, _uri: str | None = None) -
         alias=alias,
         steps=steps,
         seal_succeeded=seal_succeeded,
+        reselect_resources=reselect_resources,
         retry_policy=retry_policy,
         summary=description,
         inputs=inputs,

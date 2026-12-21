@@ -3143,6 +3143,7 @@ def handle_job_debug(arguments: argparse.Namespace, context: CLIContext) -> int:
         follow_children=arguments.follow_children,
         timeout=arguments.timeout,
         cwd=context.cwd,
+        alternative=arguments.alternative,
     )
     return outcome.exit_code
 
@@ -3990,6 +3991,13 @@ def build_job_parser(
         help="placement of a freshly submitted payload (default: debug)",
     )
     debug.add_argument("--follow-children", action="store_true", help="drive spawned children depth first")
+    debug.add_argument(
+        "--alternative",
+        type=int,
+        metavar="N",
+        help="run the job's resource alternative N (its declared index) at its minimum (default: 0, or the one a "
+        "pinned activation keeps)",
+    )
     debug.add_argument(
         "--timeout",
         type=float,

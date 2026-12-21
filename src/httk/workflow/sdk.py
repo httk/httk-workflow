@@ -47,7 +47,7 @@ from ._children import newest_labeled
 from ._data import Transaction
 from ._durations import cap_maxtime
 from ._job import JobDefinition
-from ._resource_model import Declared, requirement_json
+from ._resource_model import Declared, normalize_requirement, requirement_json
 from ._state import StateDoc, _thaw, read_state_unowned
 from ._util import json_bytes, read_json, require_string, validate_inputs, write_json_atomic
 from .errors import FormatError, WorkflowError
@@ -57,7 +57,6 @@ from .models import (
     Failure,
     _matches_environment_type,
     environment_variable_name,
-    normalize_resources,
     parse_placement_text,
     placement_text,
     validate_declaration_name,
@@ -302,10 +301,11 @@ class ChildSpec:
     :param priority: The child's priority, or the parent's when omitted.
     :param claim_pool: The child's claim pool, or the parent's when omitted.
     :param required_capabilities: Capabilities required by the child.
-    :param resources: Resources requested by the child, or the parent's without ``mintime`` when
-        omitted; ``maxtime``, ``mintime`` and ``warntime`` are Slurm duration strings.
+    :param resources: Resources requested by the child, a mapping or a sequence of alternatives in preference
+        order, or the parent's without ``mintime`` (from any alternative) when omitted; ``maxtime``, ``mintime``
+        and ``warntime`` are Slurm duration strings, another label's value an integer or domain text.
     :param step_resources: Per-step resources requested by the child, or the parent's without
-        ``mintime`` when omitted; time labels are spelled as in *resources*.
+        ``mintime`` when omitted; each is spelled as *resources*.
     :param maximum_attempts_per_activation: The child's per-activation attempt budget, or the parent's
         policy when all four retry fields are omitted; ``1`` gives a child of a retrying parent no retries.
     :param maximum_total_attempts: The child's total attempt budget, or the parent's policy when all four
@@ -314,6 +314,8 @@ class ChildSpec:
         fields are omitted.
     :param retry_on: Failure codes eligible for manager-detected retry, or the parent's policy when all
         four retry fields are omitted.
+    :param reselect_resources: Whether each attempt of the child chooses its resources afresh, or the parent's
+        setting when omitted.
     """
 
     step: str
@@ -327,12 +329,13 @@ class ChildSpec:
     priority: int | None = None
     claim_pool: str | None = None
     required_capabilities: tuple[str, ...] = ()
-    resources: Mapping[str, int | str] | None = None
-    step_resources: Mapping[str, Mapping[str, int | str]] | None = None
+    resources: Mapping[str, object] | Sequence[Mapping[str, object]] | None = None
+    step_resources: Mapping[str, Mapping[str, object] | Sequence[Mapping[str, object]]] | None = None
     maximum_attempts_per_activation: int | None = None
     maximum_total_attempts: int | None = None
     maximum_activations: int | None = None
     retry_on: tuple[str, ...] = ()
+    reselect_resources: bool | None = None
 
     def _job_spec(
         self, parent: JobDefinition, workflow: tuple[str, str], label: str, maxtime_cap: int | None = None
@@ -352,14 +355,14 @@ class ChildSpec:
         if self.resources is None:
             resources = _without_mintime(parent.declared_resources)
         else:
-            resources = dict(normalize_resources(self.resources, "child resources"))
+            resources = requirement_json(normalize_requirement(self.resources, "child resources"))
         if self.step_resources is None:
             step_resources = {
                 step: _without_mintime(requirement) for step, requirement in parent.declared_step_resources.items()
             }
         else:
             step_resources = {
-                step: dict(normalize_resources(requirement, f"child step_resources.{step}"))
+                step: requirement_json(normalize_requirement(requirement, f"child step_resources.{step}"))
                 for step, requirement in self.step_resources.items()
             }
         resources, step_resources = cap_maxtime(resources, step_resources, maxtime_cap)
@@ -395,13 +398,14 @@ class ChildSpec:
             maximum_total_attempts=total,
             maximum_activations=activations,
             retry_on=retry_on,
-            # ponytail: JobSpec still types the mapping form; an inherited list of alternatives passes through it
-            # once JobSpec takes alternatives (the authoring phase).
-            resources=cast(Mapping[str, int], resources),
-            step_resources=cast(Mapping[str, Mapping[str, int]], step_resources),
+            resources=resources,
+            step_resources=step_resources,
             parameters=dict(self.parameters),
             declarations=validate_declarations(self.declarations, "child declarations"),
             seal_succeeded=parent.seal_succeeded,
+            reselect_resources=parent.reselect_resources
+            if self.reselect_resources is None
+            else self.reselect_resources,
             # The child runs the parent's workflow, so it keeps the parent's call slot bindings.
             calls=None if parent.calls is None else cast(Mapping[str, Mapping[str, object]], _thaw(parent.calls)),
             embedded=(
@@ -1619,7 +1623,7 @@ class Attempt:
         *,
         state: Mapping[str, object] | None = None,
         priority: int | None = None,
-        resources: Mapping[str, int | str] | None = None,
+        resources: Mapping[str, object] | Sequence[Mapping[str, object]] | None = None,
     ) -> Path:
         """Publish a new activation of this job at *step*.
 
@@ -1629,8 +1633,9 @@ class Attempt:
         :param step: The next registered step.
         :param state: State members to merge before publication.
         :param priority: The priority of the new activation, when changed.
-        :param resources: The requirement of the new activation, when changed; ``maxtime``,
-            ``mintime`` and ``warntime`` are Slurm duration strings such as ``"1:30:00"``.
+        :param resources: The requirement of the new activation, when changed: a mapping, or a sequence of
+            alternatives in preference order; ``maxtime``, ``mintime`` and ``warntime`` are Slurm duration strings
+            such as ``"1:30:00"``, another label's value an integer or domain text such as ``"16-32"``.
         :return: The path of the published outcome.
         :raises RuntimeError: If this attempt already published an outcome.
         """
@@ -1650,7 +1655,7 @@ class Attempt:
         on_impossible: str | None = None,
         rejoin: Iterable[str] = (),
         priority: int | None = None,
-        resources: Mapping[str, int | str] | None = None,
+        resources: Mapping[str, object] | Sequence[Mapping[str, object]] | None = None,
     ) -> Path:
         """Wait for this attempt's and optionally earlier children, then run *step*.
 
@@ -1668,8 +1673,8 @@ class Attempt:
         :param on_impossible: The step to run when the condition cannot be met.
         :param rejoin: Labels of children observed by an earlier join activation.
         :param priority: The priority of the join activation, when changed.
-        :param resources: The requirement of the join activation, when changed; ``maxtime``,
-            ``mintime`` and ``warntime`` are Slurm duration strings such as ``"1:30:00"``.
+        :param resources: The requirement of the join activation, when changed, in the forms :meth:`advance`
+            takes.
         :return: The path of the published wait outcome.
         :raises ValueError: If no children were spawned, reused or rejoined, a rejoined label is unknown or names
             a child already joined, or a named step is invalid.
@@ -1896,7 +1901,7 @@ class Attempt:
         retry: Mapping[str, object] | None = None,
         join: Mapping[str, object] | None = None,
         pause: Mapping[str, object] | None = None,
-        resources: Mapping[str, int | str] | None = None,
+        resources: Mapping[str, object] | Sequence[Mapping[str, object]] | None = None,
     ) -> Path:
         draft = self._require_draft()
         declared = self._undeclared_steps()

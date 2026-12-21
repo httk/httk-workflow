@@ -19,8 +19,16 @@ from .._embedded import embedded_problem
 from .._job import JobDefinition
 from .._kernel import OWNED, JobRef, OwnerRecord
 from .._manager_commit import attempt_budget_failure
-from .._manager_scheduling import binding_problem, bound_workflows, effective_workflow, unmet_job_requirements
-from .._resource_model import resolve_levels
+from .._manager_scheduling import (
+    binding_problem,
+    bound_workflows,
+    effective_alternatives,
+    effective_workflow,
+    pinned_alternative,
+    resource_pin,
+    unmet_job_requirements,
+)
+from .._resource_model import Alternative, RequirementError, format_domain
 from .._state import TERMINAL_STATES, StateDoc
 from .._util import timestamp_seconds
 from ..errors import FormatError, RunnerResolutionError, WorkflowError
@@ -254,6 +262,34 @@ def _placement_covered(record: ManagerRecord, placement: str) -> bool:
     )
 
 
+def declared_alternatives(job: JobDefinition, doc: StateDoc | None) -> tuple[tuple[Alternative, ...], bool]:
+    """Return the alternatives the job's next attempt chooses from, as declared: no manager's fair share is added.
+
+    :param job: The job.
+    :param doc: Its ``state.json``, or ``None``.
+    :return: The alternatives in declared order (the pinned one alone when its activation is pinned), and whether
+        it is pinned.
+    :raises httk.workflow._resource_model.RequirementError: For an invalid stored requirement or pin.
+    """
+
+    pin = resource_pin(job, doc)
+    if pin is not None:
+        return (pinned_alternative(*pin),), True
+    return effective_alternatives(job, doc, {}, 1), False
+
+
+def alternative_text(alternative: Alternative) -> str:
+    """Describe one alternative: its labels sorted, domains as text (``procs=16-32``), time labels as durations.
+
+    :param alternative: The alternative.
+    :return: The description, ``fair share`` when it declares nothing.
+    """
+
+    labels = [f"{name}={format_domain(pairs)}" for name, pairs in sorted(alternative.allowed.items())]
+    labels += [f"{name}={format_duration(value)}" for name, value in sorted(alternative.times.items())]
+    return " ".join(labels) or "fair share"
+
+
 def manager_refusals(
     record: ManagerRecord,
     requirements: ClaimRequirements,
@@ -261,6 +297,7 @@ def manager_refusals(
     placement: str | None = None,
     owner_uid: int | None = None,
     job: JobDefinition | None = None,
+    doc: StateDoc | None = None,
 ) -> list[str]:
     """Return why *record* would not claim a job with *requirements*.
 
@@ -268,7 +305,9 @@ def manager_refusals(
     :param requirements: The pool and capabilities the job demands.
     :param placement: The job placement, when a placement restriction applies.
     :param owner_uid: The job directory's owning uid, when ownership is checked.
-    :param job: The job definition, when its time requirement is checked against the allocation end.
+    :param job: The job definition, when the ``mintime`` of each of its alternatives is checked against the
+        allocation end.
+    :param doc: The job's ``state.json``, whose stored requirement and pin the time check reads.
     :return: One human-readable reason per unmet precondition.
     """
 
@@ -282,17 +321,22 @@ def manager_refusals(
     if placement is not None and record.placement_prefixes and not _placement_covered(record, placement):
         reasons.append(f"does not scan placement {placement} (restricted to {','.join(record.placement_prefixes)})")
     if job is not None and record.end_time is not None:
-        # ponytail: reads the initial step's and the job's declarations, without the frame or a pin; a job past its
-        # first step may need another. Any alternative whose mintime fits will do.
-        declared = (job.declared_step_resources.get(job.initial_step), job.declared_resources)
-        mintime = min(alternative.times.get("mintime", 0) for alternative in resolve_levels(declared, {}, 1))
+        try:
+            alternatives = declared_alternatives(job, doc)[0]
+        except RequirementError:
+            alternatives = ()  # the resources check reports it
         left = record.end_time - time.time()
+        mintimes = [(alternative.index, alternative.times.get("mintime", 0)) for alternative in alternatives]
         if left <= 0:
             reasons.append("its allocation has ended")
-        elif mintime > left:
-            reasons.append(
-                f"its allocation ends in {format_duration(int(left))}; the job needs mintime {format_duration(mintime)}"
+        elif mintimes and all(mintime > left for _, mintime in mintimes):
+            needs = (
+                f"the job needs mintime {format_duration(mintimes[0][1])}"
+                if len(mintimes) == 1
+                else "no alternative's mintime fits: "
+                + ", ".join(f"alternative {index} needs {format_duration(mintime)}" for index, mintime in mintimes)
             )
+            reasons.append(f"its allocation ends in {format_duration(int(left))}; {needs}")
     return reasons
 
 
@@ -663,6 +707,7 @@ def _manager_checks(
     placement: str | None,
     owner_uid: int | None,
     job: JobDefinition | None,
+    doc: StateDoc | None = None,
 ) -> None:
     """Record which managers would serve the job; *claiming* also checks pool, capabilities and time."""
 
@@ -679,7 +724,7 @@ def _manager_checks(
         return
     accepting: list[ManagerRecord] = []
     for record in live:
-        reasons = manager_refusals(record, requirements, placement=placement, owner_uid=owner_uid, job=job)
+        reasons = manager_refusals(record, requirements, placement=placement, owner_uid=owner_uid, job=job, doc=doc)
         if not claiming:
             reasons = [reason for reason in reasons if "does not scan placement" in reason or "another user" in reason]
         if reasons:
@@ -701,6 +746,40 @@ def _manager_checks(
             + "".join(f" --capability {name}" for name in sorted(requirements.capabilities))
             + "'"
         )
+
+
+def _resources_check(job: JobDefinition, doc: StateDoc | None, report: _Diagnosing) -> None:
+    """Record the declared alternatives (domains as text) and the pin, when the job has more than one alternative,
+    a domain or a pin; whether one fits a manager's free resources is unknown here (no live inventory)."""
+
+    try:
+        alternatives, pinned = declared_alternatives(job, doc)
+    except RequirementError as exc:
+        report.check("resources", False, f"the stored resources or resource pin are invalid: {exc}")
+        report.hint("fix the job's stored resources or resource pin; no manager starts it as it is")
+        return
+    if pinned:
+        (alternative,) = alternatives
+        report.check(
+            "resources",
+            None,
+            f"pinned to alternative {alternative.index}: {alternative_text(alternative)}; every attempt of this "
+            "activation runs exactly it, on any manager, and waits until it fits",
+        )
+        report.hint("to choose resources afresh, pause the job, then override_step to its step")
+        return
+    if len(alternatives) == 1 and alternatives[0].fixed:
+        return  # one plain requirement: nothing beyond what job.json says
+    described = "; ".join(f"alternative {item.index}: {alternative_text(item)}" for item in alternatives)
+    keeps = (
+        "" if job.reselect_resources else "; reselect_resources is false: the first running attempt's choice is kept"
+    )
+    report.check(
+        "resources",
+        None,
+        f"{described}{keeps}; a manager runs the first whose minimum fits its free resources, scaled, which is not "
+        "known here",
+    )
 
 
 def _launch_exhausted(job: JobDefinition, doc: StateDoc | None) -> bool:
@@ -921,12 +1000,14 @@ def explain_job(workspace: Workspace, ref: JobRef) -> Diagnosis:
                 placement=placement_name,
                 owner_uid=owner_uid,
                 job=job,
+                doc=doc,
             )
 
     if state == "ready":
         summary = "this job is ready and waiting to be claimed; every claim precondition is listed below"
         if job is not None:
             _workflow_checks(workspace, job, doc, ref.path, report)
+            _resources_check(job, doc, report)
             manager_checks(claiming=True)
             _budget_checks(job, doc, report)
         _history_check(ref, report)

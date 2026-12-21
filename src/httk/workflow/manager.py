@@ -2259,14 +2259,6 @@ class TaskManager:
         if placement is not None and self._inventory is not None:
             release(self._inventory, placement)
 
-    def _claim_and_launch(self, ref: _kernel.JobRef) -> bool:
-        """Claim one ready job, reconcile it and launch its attempt while it is still eligible (``job debug``).
-
-        Returns whether the claim was won (and so the job changed).
-        """
-
-        return self._claim_and_start(ref)[0] != "lost"
-
     def _claim_and_start(self, ref: _kernel.JobRef, steering: Steering | None = None) -> tuple[StartStatus, str | None]:
         """Claim one ready job, reconcile it and launch its attempt while it is still eligible, saying how it ended
         (and why, when there is a detail).
@@ -2393,7 +2385,7 @@ class TaskManager:
         except _ConfinementBlocked as exc:
             self._report_confinement_blocked(str(exc))
             self._release(owned, doc, Release(owned.from_state, owned.from_priority))
-            return "held", None
+            return "held", str(exc)
         if requirement.get("gpu_share", 0) and checked.settings is not None:
             # Confinement was turned on since the tick read it: GPU shares are never confined.
             _manager_scheduling.report_gpu_sharing(self, "confined")

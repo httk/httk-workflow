@@ -48,12 +48,12 @@ from typing import cast
 
 from . import _fs
 from ._data import Transaction
-from ._durations import TIME_RESOURCES
+from ._resource_model import RequirementError, normalize_requirement
 from ._state import _thaw
 from ._util import json_bytes, read_json
 from .codes import BRIDGE_ABSENT, installed_codes
 from .errors import FormatError
-from .models import normalize_resources, placement_text
+from .models import placement_text
 from .runtime import _read_environment
 from .runtime_builders import (
     JobSpec,
@@ -223,14 +223,14 @@ def _parser() -> argparse.ArgumentParser:
     advance.add_argument("next_step")
     advance.add_argument("--state", action="append", default=[], dest="state")
     advance.add_argument("--priority", type=int)
-    advance.add_argument("--resource", action="append", default=[], dest="resources")
+    _add_resource_stream(advance)
     gather = commands.add_parser("gather")
     gather.add_argument("next_step")
     gather.add_argument("--when", choices=_JOIN_CONDITIONS, default="all_succeeded")
     gather.add_argument("--count", type=int)
     gather.add_argument("--on-impossible")
     gather.add_argument("--priority", type=int)
-    gather.add_argument("--resource", action="append", default=[], dest="resources")
+    _add_resource_stream(gather)
     commands.add_parser("succeed")
     fail = commands.add_parser("fail")
     fail.add_argument("code")
@@ -433,38 +433,67 @@ def _assignments(values: Sequence[str], name: str) -> dict[str, object]:
     return result
 
 
-def _resources(values: Sequence[str]) -> dict[str, int | str] | None:
-    """Parse repeatable ``NAME=VALUE`` resource arguments.
+#: What a bare ``--or`` records in the ``advance``/``gather`` resource stream.
+_OR = object()
 
-    A time label keeps its Slurm duration text, so the outcome draft performs
-    the one conversion to seconds; the mapping is validated here only to
-    refuse a bad spelling early.
+
+def _add_resource_stream(parser: argparse.ArgumentParser) -> None:
+    """Add ``--resource NAME=VALUE`` and ``--or``, recorded in one ordered stream."""
+
+    parser.add_argument("--resource", action="append", default=[], dest="resources")
+    parser.add_argument("--or", action="append_const", const=_OR, dest="resources")
+
+
+def _resources(values: Sequence[object]) -> dict[str, str] | list[dict[str, str]] | None:
+    """Parse the ``--resource NAME=VALUE`` stream, alternatives separated by a bare ``--or``.
+
+    Values stay text: a time label's is a Slurm duration, another's an integer or domain text such as ``16-32``, so
+    the outcome draft performs the one conversion; the requirement is validated here only to refuse a bad spelling
+    early. One group is the mapping form.
     """
 
     if not values:
         return None
-
-    result: dict[str, int | str] = {}
+    groups: list[dict[str, str]] = [{}]
     for item in values:
-        key, separator, text = item.partition("=")
-        refusal = (
-            "a resource must be spelled NAME=VALUE (an integer, or a Slurm duration for maxtime, mintime "
-            f"and warntime), not {item!r}"
-        )
-        if not separator or not key or not text:
-            raise _Refused(refusal)
-        if key in TIME_RESOURCES:
-            result[key] = text
+        if item is _OR:
+            if not groups[-1]:
+                raise _Refused("--or separates two groups of --resource arguments: none may be empty")
+            groups.append({})
             continue
-        try:
-            result[key] = int(text)
-        except ValueError as exc:
-            raise _Refused(refusal) from exc
+        key, separator, text = str(item).partition("=")
+        if not separator or not key or not text:
+            raise _Refused(
+                "a resource must be spelled NAME=VALUE (an integer or domain text such as 16-32, or a Slurm "
+                f"duration for maxtime, mintime and warntime), not {item!r}"
+            )
+        if key in groups[-1]:
+            raise _Refused(f"resource {key} is given twice in one alternative; separate alternatives with --or")
+        groups[-1][key] = text
+    if not groups[-1]:
+        raise _Refused("--or separates two groups of --resource arguments: none may be empty")
+    requirement = groups[0] if len(groups) == 1 else groups
     try:
-        normalize_resources(result)
-    except FormatError as exc:
+        normalize_requirement(requirement, "resources")
+    except RequirementError as exc:
         raise _Refused(str(exc)) from exc
-    return result
+    return requirement
+
+
+def _requirement_json(argument: str | None) -> Mapping[str, object] | Sequence[Mapping[str, object]] | None:
+    """Read a ``spawn --resources`` requirement file (``@`` optional): a JSON object, or an array of objects."""
+
+    if not argument:
+        return None
+    path = Path(argument.removeprefix("@"))
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise FormatError(f"cannot read JSON requirement {path}: {exc}") from exc
+    if not isinstance(value, (dict, list)):
+        raise FormatError(f"expected a JSON object or array in {path}")
+    # ChildSpec validates the requirement inside.
+    return cast(Mapping[str, object] | Sequence[Mapping[str, object]], value)
 
 
 def _child_spec(arguments: argparse.Namespace) -> ChildSpec:
@@ -472,7 +501,7 @@ def _child_spec(arguments: argparse.Namespace) -> ChildSpec:
 
     if not arguments.step:
         raise _Refused("a synthesized child needs --step, or --payload for a prepared payload directory")
-    resources = None if not arguments.resources else read_json(Path(str(arguments.resources).removeprefix("@")))
+    resources = _requirement_json(arguments.resources)
     step_resources = (
         None if not arguments.step_resources else read_json(Path(str(arguments.step_resources).removeprefix("@")))
     )

@@ -303,7 +303,7 @@ def test_malformed_advance_resource_option_is_refused(tmp_path: Path) -> None:
         )
     )
     assert completed.returncode == 2
-    assert "NAME=VALUE" in completed.stderr
+    assert "is not N, MIN-MAX or MIN-" in completed.stderr
 
 
 def test_advance_time_resource_options_are_slurm_durations(tmp_path: Path) -> None:
@@ -320,7 +320,7 @@ def test_advance_time_resource_options_are_slurm_durations(tmp_path: Path) -> No
     )
     assert completed.returncode == 0, completed.stderr
     assert fixture.outcome()["resources"] == {"maxtime": 5400, "procs": 2}
-    for option, message in (("maxtime=abc", "Slurm duration"), ("procs=1:00", "NAME=VALUE")):
+    for option, message in (("maxtime=abc", "Slurm duration"), ("procs=1:00", "is not N, MIN-MAX or MIN-")):
         fixture = _fixture(tmp_path / option, step="start")
         completed = fixture.run(
             _runner(

@@ -73,7 +73,7 @@ def test_already_exited_attempt_is_not_retried_as_a_timeout(tmp_path: Path, stat
         workspace, tmp_path, f"sys.exit({status})\n", tag="exited", resources={"maxtime": 1}, retry_on=("timeout",)
     )
     with TaskManager(workspace) as manager:
-        assert manager._claim_and_launch(find(workspace, job_id))
+        assert manager._claim_and_start(find(workspace, job_id))[0] != "lost"
         (attempt,) = manager._running.values()
         assert attempt.process.wait(timeout=10) == status
         # Model a delayed next tick after a known exit, without a timed sleep.

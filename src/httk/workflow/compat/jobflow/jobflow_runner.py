@@ -19,9 +19,10 @@ from typing import Any, cast
 
 from httk.workflow import Attempt, ChildSpec, Runner, Workspace, _fs, _kernel
 from httk.workflow._durations import TIME_RESOURCES, format_duration
+from httk.workflow._resource_model import normalize_requirement, requirement_json, validate_requirement
 from httk.workflow.codes import launch_command
 from httk.workflow.compat.jobflow import OUTPUTS_FILE, STAGED_DIRECTORY, _validate_overrides
-from httk.workflow.models import canonical_uuid, normalize_resources, parse_placement_text
+from httk.workflow.models import canonical_uuid, parse_placement_text
 
 WORKFLOW = "jobflow.workflow"
 STATE_FILE = "state.json"
@@ -665,39 +666,69 @@ def _decode_response(raw: object) -> Any:
     return Response(**cast(Any, fields))
 
 
-def _child_resources(a: Attempt, job: Any) -> dict[str, int | str] | None:
-    """Return one ready job's resources: the parent's overlaid by its table, or ``None`` to inherit.
+def _child_resources(a: Attempt, job: Any) -> dict[str, object] | list[dict[str, object]] | None:
+    """Return one ready job's resources, or ``None`` to inherit the parent's.
 
-    The table is the first ``jobflow_job_resources`` row whose glob matches the job name,
-    else the job's ``manager_config["httk"]["resources"]``.
+    The row is the first ``jobflow_job_resources`` row whose glob matches the job name, else the job's
+    ``manager_config["httk"]["resources"]``. Its authored type is the operation: a table overlays each of the
+    parent's alternatives (without ``mintime``), a list replaces the parent's requirement. Every resulting
+    alternative is validated here, so an invalid one fails the flow before any child spawns.
 
     :param a: The parent attempt.
     :param job: The ready jobflow job.
-    :return: The child's resources with Slurm duration strings, or ``None``.
-    :raises ValueError: If the job's ``manager_config`` resource table is malformed.
+    :return: The child's requirement with Slurm duration strings, one mapping or a list of alternatives, or ``None``.
+    :raises ValueError: If the job's ``manager_config`` resource table is malformed or a resulting alternative is
+        invalid.
     """
-    table: Mapping[str, int] | None = None
+    row: object = None
     for glob, resources in cast(list[list[Any]], a.parameter("jobflow_job_resources", [])):
         if fnmatch.fnmatchcase(str(job.name), str(glob)):
-            table = cast(Mapping[str, int], resources)
+            row = resources
             break
-    if table is None:
+    name = f"jobflow job {job.name!r} resources"
+    if row is None:
         namespace = (job.config.manager_config or {}).get("httk", {})
         if not isinstance(namespace, Mapping):
             raise ValueError(f"jobflow job {job.name!r}: manager_config['httk'] must be a mapping")
         if namespace.get("resources") is None:
             return None
-        table = normalize_resources(namespace["resources"], f"jobflow job {job.name!r} manager_config httk.resources")
+        authored = namespace["resources"]
+        rows = [
+            requirement_json((item,))
+            for item in normalize_requirement(authored, f"jobflow job {job.name!r} manager_config httk.resources")
+        ]
+        row = rows[0] if isinstance(authored, Mapping) else rows
+    if isinstance(row, Mapping):
+        inherited = [cast(dict[str, object], requirement_json((item,))) for item in a.job.declared_resources]
+        merged = [
+            {**{label: value for label, value in item.items() if label != "mintime"}, **row} for item in inherited
+        ]
+    else:
+        merged = [dict(item) for item in cast(list[Mapping[str, object]], row)]
+    # Alternatives an overlay made equal are kept once, the first.
+    kept: dict[str, dict[str, object]] = {}
+    for item in merged:
+        kept.setdefault(json.dumps(item, sort_keys=True), item)
+    alternatives = list(kept.values())
+    validate_requirement(alternatives[0] if len(alternatives) == 1 else alternatives, name)
     cap = a.context.resources.get("maxtime")
-    if cap is not None and table.get("maxtime", 0) > cap:
-        a.log.append(
-            "warning",
-            f"jobflow job {job.name!r} asks for maxtime {format_duration(table['maxtime'])}, but this flow's "
-            f"attempt has {format_duration(cap)}; the job gets {format_duration(cap)}",
-        )
-    inherited = cast(Mapping[str, int], a.job.resources)
-    merged = {**{name: value for name, value in inherited.items() if name != "mintime"}, **table}
-    return {name: format_duration(value) if name in TIME_RESOURCES else value for name, value in merged.items()}
+    # Only what the row asks for: an inherited maxtime is capped silently, as the parent's own children are.
+    asked = [row] if isinstance(row, Mapping) else cast(list[Mapping[str, object]], row)
+    for maxtime in sorted({cast(int, item["maxtime"]) for item in asked if isinstance(item.get("maxtime"), int)}):
+        if cap is not None and maxtime > cap:
+            a.log.append(
+                "warning",
+                f"jobflow job {job.name!r} asks for maxtime {format_duration(maxtime)}, but this flow's "
+                f"attempt has {format_duration(cap)}; the job gets {format_duration(cap)}",
+            )
+    authored_form = [
+        {
+            label: format_duration(cast(int, value)) if label in TIME_RESOURCES else value
+            for label, value in item.items()
+        }
+        for item in alternatives
+    ]
+    return authored_form[0] if len(authored_form) == 1 else authored_form
 
 
 def _failure_message(child: Any) -> str:

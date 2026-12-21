@@ -21,6 +21,7 @@ from ._resource_choice import choose, consumable, fits_free, unplaceable_label
 from ._resource_model import (
     MAXIMUM_ALTERNATIVES,
     Alternative,
+    Declared,
     RequirementError,
     resolve_levels,
     validate_stored_requirement,
@@ -168,10 +169,7 @@ def effective_alternatives(
     :raises httk.workflow._resource_model.RequirementError: For an invalid frame.
     """
 
-    frame: object = None if doc is None else doc.resources
-    if frame is not None and not keep_gpu_share:
-        frame = without_gpu_share(frame)
-    stored = None if frame is None else validate_stored_requirement(frame, "resources")
+    stored = stored_requirement(None if doc is None else doc.resources, keep_gpu_share=keep_gpu_share)
     step = job.declared_step_resources.get(current_step(job, doc))
     return resolve_levels(
         [stored, step, job.declared_resources],
@@ -182,25 +180,40 @@ def effective_alternatives(
     )
 
 
-def without_gpu_share(frame: object) -> object:
-    """Return a stored requirement with every alternative's ``gpu_share`` left out, the rest untouched.
+def stored_requirement(frame: object, *, keep_gpu_share: bool = True) -> Declared | None:
+    """Validate a state frame's opaque requirement, ``None`` when there is none.
 
-    Alternatives that become equal are kept once, the first; a single one left is the mapping form.
+    Without *keep_gpu_share* (``job debug``) a problem in ``gpu_share`` alone does not refuse the frame: each
+    alternative is then validated without its ``gpu_share``, at its own position, so alternatives that differ only
+    by it keep their declared indices (resolution leaves the label out either way).
 
     :param frame: The opaque stored requirement.
-    :return: The requirement without ``gpu_share``.
+    :param keep_gpu_share: Whether a ``gpu_share`` is kept.
+    :return: The requirement's alternatives, or ``None``.
+    :raises httk.workflow._resource_model.RequirementError: For an invalid frame.
     """
 
-    if isinstance(frame, Mapping):
-        return {name: value for name, value in frame.items() if name != "gpu_share"}
-    if isinstance(frame, tuple):
-        kept: list[object] = []
-        for item in frame:
-            stripped = without_gpu_share(item) if isinstance(item, Mapping) else item
-            if stripped not in kept:
-                kept.append(stripped)
-        return kept[0] if len(kept) == 1 and len(frame) > 1 else tuple(kept)
-    return frame
+    if frame is None:
+        return None
+    try:
+        return validate_stored_requirement(frame, "resources")
+    except RequirementError as exc:
+        if keep_gpu_share or exc.kind != "gpu_sharing":
+            raise
+        if isinstance(frame, Mapping):
+            return validate_stored_requirement(_without_share(frame), "resources")
+        if not isinstance(frame, (list, tuple)) or not 2 <= len(frame) <= MAXIMUM_ALTERNATIVES:
+            raise
+        return tuple(
+            validate_stored_requirement(_without_share(item), f"resources[{i}]")[0] for i, item in enumerate(frame)
+        )
+
+
+def _without_share(item: object) -> object:
+    # A stored alternative without its gpu_share; anything else as is, for validation to refuse.
+    if not isinstance(item, Mapping):
+        return item
+    return {name: value for name, value in cast(Mapping[str, object], item).items() if name != "gpu_share"}
 
 
 def pinned_alternative(index: int, requirement: Mapping[str, int], *, keep_gpu_share: bool = True) -> Alternative:

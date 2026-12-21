@@ -79,6 +79,7 @@ from . import _fs, _kernel, _pool
 from ._durations import cap_maxtime
 from ._embedded import embedded_digest, embedded_id
 from ._job import JobDefinition
+from ._resource_model import normalize_requirement, validate_requirement
 from ._util import interpreter_first_path, validate_inputs
 from .codes import code_environment
 from .errors import DuplicateTagError, FormatError, WorkflowError
@@ -91,14 +92,12 @@ from .models import (
     expand_runner_command,
     make_job_key,
     normalize_placement,
-    normalize_resources,
     parse_job_key,
     placement_text,
     validate_parameters,
-    validate_resources,
     validate_step,
 )
-from .runtime_builders import JobSpec, prepare_job_payload
+from .runtime_builders import JobSpec, _frozen_requirement, prepare_job_payload
 from .workspace import Workspace
 
 if TYPE_CHECKING:
@@ -236,9 +235,11 @@ class WorkflowProvider:
     :param initial_step: Select the default starting step.
     :param alias: Provide an alternate registered name.
     :param steps: Declare the steps the runner provides.
-    :param resources: Declare the default resource requirement; ``maxtime``, ``mintime`` and ``warntime``
-        are Slurm duration strings such as ``"24:00:00"``.
-    :param step_resources: Declare per-step resource requirements, time labels spelled as in *resources*.
+    :param resources: Declare the default resource requirement: a mapping, or a sequence of 1 to 16 alternatives
+        in preference order (a single one is the mapping form); ``maxtime``, ``mintime`` and ``warntime`` are Slurm
+        duration strings such as ``"24:00:00"``, another label's value an integer, domain text such as
+        ``"16-32"`` or a list of ``[min, max]`` pairs.
+    :param step_resources: Declare per-step resource requirements, each spelled as *resources*.
     :param seal_succeeded: Seal a succeeded job of it (``[workflow.runner] seal_succeeded``); ``None``
         leaves it to the workspace setting.
     :param retry_policy: Give the ``retry_policy`` every job of it is created with
@@ -270,6 +271,8 @@ class WorkflowProvider:
     :param slots: Declare the call slots whose targets a job's creator binds, alias to slot.
     :param recognize: Declare a recognized-calculation collector, a package that is collected but never run.
     :param references: Declare the literature references stored results cite, label to OPTIMADE reference table.
+    :param reselect_resources: Let each attempt of a job of it choose its resources afresh
+        (``[workflow] reselect_resources``); ``False`` keeps an activation's first running choice.
     """
 
     workflow_id: str
@@ -281,8 +284,8 @@ class WorkflowProvider:
     initial_step: str = "start"
     alias: str | None = None
     steps: tuple[str, ...] = ()
-    resources: Mapping[str, int | str] = field(default_factory=dict)
-    step_resources: Mapping[str, Mapping[str, int | str]] = field(default_factory=dict)
+    resources: Mapping[str, object] | Sequence[Mapping[str, object]] = field(default_factory=dict)
+    step_resources: Mapping[str, Mapping[str, object] | Sequence[Mapping[str, object]]] = field(default_factory=dict)
     seal_succeeded: bool | None = None
     retry_policy: RetryPolicy | None = None
     summary: str = ""
@@ -311,6 +314,7 @@ class WorkflowProvider:
     slots: Mapping[str, CallSlot] | None = None
     recognize: RecognizeSpec | None = None
     references: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
+    reselect_resources: bool = True
     _input_metadata: Mapping[str, Mapping[str, object]] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -357,14 +361,18 @@ class WorkflowProvider:
         object.__setattr__(self, "inputs", MappingProxyType(inputs))
         object.__setattr__(self, "runner_options", MappingProxyType(dict(self.runner_options)))
         object.__setattr__(self, "parameters", MappingProxyType(dict(self.parameters)))
+        if not isinstance(self.reselect_resources, bool):
+            raise ValueError("workflow reselect_resources must be a boolean")
         # The authored form is kept, so dataclasses.replace() never converts
         # seconds twice; _requirements() is the one conversion to seconds.
         self._requirements()
-        object.__setattr__(self, "resources", MappingProxyType(dict(self.resources)))
+        object.__setattr__(self, "resources", _frozen_authored(self.resources))
         object.__setattr__(
             self,
             "step_resources",
-            MappingProxyType({step: dict(requirement) for step, requirement in self.step_resources.items()}),
+            MappingProxyType(
+                {step: _frozen_authored(requirement) for step, requirement in self.step_resources.items()}
+            ),
         )
         object.__setattr__(self, "environment", MappingProxyType(dict(self.environment)))
         object.__setattr__(self, "settings", tuple(self.settings))
@@ -373,11 +381,18 @@ class WorkflowProvider:
         object.__setattr__(self, "references", MappingProxyType(dict(self.references)))
         object.__setattr__(self, "_input_metadata", MappingProxyType(dict(self._input_metadata)))
 
-    def _requirements(self) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
+    def _requirements(
+        self,
+    ) -> tuple[
+        Mapping[str, object] | Sequence[Mapping[str, object]],
+        dict[str, Mapping[str, object] | Sequence[Mapping[str, object]]],
+    ]:
         """Return the resource requirements in protocol form, time labels in seconds."""
 
-        return normalize_resources(self.resources, "workflow.resources"), {
-            validate_step(step, "workflow step"): normalize_resources(requirement, f"workflow.steps.{step}")
+        return _frozen_requirement(normalize_requirement(self.resources, "workflow.resources")), {
+            validate_step(step, "workflow step"): _frozen_requirement(
+                normalize_requirement(requirement, f"workflow.steps.{step}")
+            )
             for step, requirement in self.step_resources.items()
         }
 
@@ -392,6 +407,24 @@ class WorkflowProvider:
         """Whether jobs can be created from the package; a recognize collector is never run."""
 
         return self.recognize is None
+
+
+def _frozen_authored(
+    requirement: Mapping[str, object] | Sequence[Mapping[str, object]],
+) -> Mapping[str, object] | tuple[Mapping[str, object], ...]:
+    """Return a validated authored requirement read-only, as authored: a domain array's lists become tuples."""
+
+    def frozen(alternative: Mapping[str, object]) -> Mapping[str, object]:
+        return MappingProxyType(
+            {
+                name: tuple(tuple(pair) for pair in value) if isinstance(value, list) else value
+                for name, value in alternative.items()
+            }
+        )
+
+    if isinstance(requirement, Mapping):
+        return frozen(requirement)
+    return tuple(frozen(alternative) for alternative in requirement)
 
 
 #: Every registered workflow, keyed by name in registration order. The scaffold
@@ -645,8 +678,10 @@ class ResolvedWorkflow:
     :param initial_step: Select the step a job starts at.
     :param alias: Preserve the registered workflow alias.
     :param steps: Preserve the steps the runner provides.
-    :param resources: Preserve the default resource requirement, time labels in seconds.
-    :param step_resources: Preserve per-step resource requirements, time labels in seconds.
+    :param resources: Preserve the default resource requirement in protocol form: a mapping, or a sequence of 2 to
+        16 alternatives; time labels in seconds, a domain as a list of ``[min, max]`` pairs (``max`` ``None`` when
+        open).
+    :param step_resources: Preserve per-step resource requirements, each in the form of *resources*.
     :param retry_policy: Preserve the declared job retry policy, ``None`` when none is declared.
     :param packaged: Preserve the packaged runner file name when applicable.
     :param runner_package: Preserve the package containing packaged members.
@@ -677,6 +712,7 @@ class ResolvedWorkflow:
     :param slots: Declare the call slots whose targets a job's creator binds, alias to slot.
     :param recognize: Preserve the recognize declaration of a collector-only package.
     :param references: Preserve the declared literature references, label to OPTIMADE reference table.
+    :param reselect_resources: Preserve whether each attempt chooses its resources afresh.
     """
 
     source: Path
@@ -688,8 +724,8 @@ class ResolvedWorkflow:
     document_path: Path | None = None
     alias: str | None = None
     steps: tuple[str, ...] = ()
-    resources: Mapping[str, int] = field(default_factory=dict)
-    step_resources: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
+    resources: Mapping[str, object] | Sequence[Mapping[str, object]] = field(default_factory=dict)
+    step_resources: Mapping[str, Mapping[str, object] | Sequence[Mapping[str, object]]] = field(default_factory=dict)
     retry_policy: RetryPolicy | None = None
     packaged: str | None = None
     runner_package: str | None = None
@@ -720,6 +756,7 @@ class ResolvedWorkflow:
     slots: Mapping[str, CallSlot] | None = None
     recognize: RecognizeSpec | None = None
     references: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
+    reselect_resources: bool = True
     _input_metadata: Mapping[str, Mapping[str, object]] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -748,15 +785,19 @@ class ResolvedWorkflow:
         object.__setattr__(self, "references", MappingProxyType(dict(self.references)))
         object.__setattr__(self, "environment", MappingProxyType(dict(self.environment)))
         object.__setattr__(self, "settings", tuple(self.settings))
+        if not isinstance(self.reselect_resources, bool):
+            raise ValueError("workflow reselect_resources must be a boolean")
         object.__setattr__(
-            self, "resources", MappingProxyType(validate_resources(self.resources, "workflow.resources"))
+            self, "resources", _frozen_requirement(validate_requirement(self.resources, "workflow.resources"))
         )
         object.__setattr__(
             self,
             "step_resources",
             MappingProxyType(
                 {
-                    validate_step(step, "workflow step"): validate_resources(requirement, f"workflow.steps.{step}")
+                    validate_step(step, "workflow step"): _frozen_requirement(
+                        validate_requirement(requirement, f"workflow.steps.{step}")
+                    )
                     for step, requirement in self.step_resources.items()
                 }
             ),
@@ -1139,6 +1180,7 @@ def _provider_resolution(provider: WorkflowProvider) -> ResolvedWorkflow:
         resources=resources,
         step_resources=step_resources,
         retry_policy=provider.retry_policy,
+        reselect_resources=provider.reselect_resources,
         packaged=None if provider.directory is not None else provider.runner_file,
         registration_id=provider.workflow_id,
         summary=provider.summary,
@@ -1239,6 +1281,7 @@ def resolve_workflow(
                 resources=resources,
                 step_resources=step_resources,
                 retry_policy=provider.retry_policy,
+                reselect_resources=provider.reselect_resources,
                 instantiate=provider.instantiate,
                 declarations=provider.declarations,
                 collector=provider.collector,
@@ -4021,6 +4064,7 @@ def _build_payload(
         declarations=_merge_provenance_declaration(workflow.declarations, provenance),
         declared=declared_member,
         seal_succeeded=installed.provider().seal_succeeded,
+        reselect_resources=workflow.reselect_resources,
         maximum_attempts_per_activation=retry_policy.maximum_attempts_per_activation,
         maximum_total_attempts=retry_policy.maximum_total_attempts,
         maximum_activations=retry_policy.maximum_activations,

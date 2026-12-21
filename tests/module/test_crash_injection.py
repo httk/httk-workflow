@@ -537,7 +537,7 @@ def test_a_rename_that_failed_because_another_actor_won_is_reported_as_lost(
     with TaskManager(ws, heartbeat_interval=0.01) as manager:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(os, "rename", rename)
-            assert manager._claim_and_launch(submitted) is False
+            assert manager._claim_and_start(submitted)[0] == "lost"
         # The loser holds nothing: no attempt, no owned job, no state written.
         assert manager.running_attempts == 0 and not manager.owner.owned()
         (won,) = fired
@@ -581,7 +581,7 @@ def test_a_claim_whose_destination_is_not_visible_yet_is_adopted_by_self_healing
             owned = ws.jobs / "owned" / manager.manager_id
             hidden = _hide(patch, matches=lambda path: path.parent == owned, times=1)
             # Source gone, destination not visible yet: a claim decides without waiting, so it concludes LOST.
-            assert manager._claim_and_launch(submitted) is False
+            assert manager._claim_and_start(submitted)[0] == "lost"
         assert hidden == [1] and manager.running_attempts == 0
         # The won claim was not stranded: it is in owned/<self>/, where the next tick's self-healing adopts it.
         (stranded,) = manager.owner.owned()

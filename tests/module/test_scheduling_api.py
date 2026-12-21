@@ -274,7 +274,7 @@ def test_waiting_since_survives_a_foreign_claim_and_restarts_after_an_attempt(
         clock[0] = 2000.0
         assert since() == 1000.0
         # One attempt (it asks for a retry) runs on the other manager: a new waiting episode.
-        assert other._claim_and_launch(h.find(ws, job_id))
+        assert other._claim_and_start(h.find(ws, job_id))[0] != "lost"
         deadline = time.monotonic() + 30.0
         while h.find(ws, job_id).state != "ready":
             assert time.monotonic() < deadline
@@ -524,7 +524,7 @@ def test_the_waiting_table_forgets_a_job_unseen_for_two_rotations(tmp_path: Path
         manager.tick()
         assert job_id in manager._scheduling_interface._waiting
         # The job leaves ready: another manager runs it.
-        assert other._claim_and_launch(h.find(ws, job_id)) and other._running
+        assert other._claim_and_start(h.find(ws, job_id))[0] != "lost" and other._running
         manager.tick()
         # Not seen in one full rotation: kept.
         assert job_id in manager._scheduling_interface._waiting
@@ -590,7 +590,7 @@ def _legacy_claim_pass(manager: TaskManager) -> bool:
     for ref in sorted(candidates, key=lambda item: (item.priority, item.cursor)):
         if not _manager_scheduling.has_room(manager):
             break
-        changed |= manager._claim_and_launch(ref)
+        changed |= manager._claim_and_start(ref)[0] != "lost"
     return changed
 
 

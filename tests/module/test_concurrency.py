@@ -175,7 +175,7 @@ def test_a_lost_claim_race_leaves_exactly_one_winner_and_a_clean_loser(
     ):
         # Both managers saw the same ready job before either of them acted on it.
         seen = h.only(ws, "ready")
-        results = [manager._claim_and_launch(seen) for manager in (manager_a, manager_b)]
+        results = [manager._claim_and_start(seen)[0] != "lost" for manager in (manager_a, manager_b)]
         assert results == [True, False]
         # The loser holds nothing: no local attempt, no owned job, no half-written state.
         assert manager_b.running_attempts == 0 and not manager_b.owner.owned()

@@ -24,7 +24,8 @@ from test_job_creation import install, workspace_at
 from conftest import RELAX_PROVIDER, RELAX_RUNNER, register_ws
 from httk.workflow import FormatError, TaskManager, Workspace, _kernel, _store, job_records
 from httk.workflow._job import JobDefinition
-from httk.workflow.models import normalize_resources, validate_capacity, validate_label, validate_resources
+from httk.workflow._resource_model import normalize_requirement, requirement_json
+from httk.workflow.models import validate_capacity, validate_label, validate_resources
 from httk.workflow.postprocessing import run_postprocess_script
 from httk.workflow.runtime_builders import JobSpec
 from httk.workflow.scaffold import (
@@ -74,6 +75,10 @@ def test_protocol_time_resources_are_seconds_within_bounds(value: object, messag
     assert validate_resources({"maxtime": 60, "warntime": 120}) == {"maxtime": 60, "warntime": 120}
     with pytest.raises(FormatError, match=message):
         validate_resources(value)
+
+
+def normalize_resources(value: object) -> object:
+    return requirement_json(normalize_requirement(value, "resources"))
 
 
 def test_authored_time_resources_are_slurm_durations() -> None:

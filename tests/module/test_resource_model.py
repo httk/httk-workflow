@@ -23,7 +23,7 @@ from httk.workflow._resource_model import (
     validate_stored_requirement,
 )
 from httk.workflow.errors import FormatError
-from httk.workflow.models import normalize_resources, validate_resources
+from httk.workflow.models import validate_resources
 
 
 @pytest.mark.parametrize(
@@ -193,20 +193,23 @@ def test_frozen_input_is_accepted() -> None:
 
 
 @pytest.mark.parametrize(
-    "value",
+    ("value", "expected"),
     [
-        {},
-        {"procs": 4},
-        {"procs": 4, "mem": 2000, "maxtime": "01:30:00", "mintime": "10", "warntime": "0:30"},
-        {"maxtime": "1-00:00:00"},
-        {"gpu_share": 0, "gpus": 2},
-        {"gpu_share": 40, "procs": 1},
-        {"nodes": 2, "procs": 0},
-        {"licenses": 3},
+        ({}, {}),
+        ({"procs": 4}, {"procs": 4}),
+        (
+            {"procs": 4, "mem": 2000, "maxtime": "01:30:00", "mintime": "10", "warntime": "0:30"},
+            {"procs": 4, "mem": 2000, "maxtime": 5400, "mintime": 600, "warntime": 30},
+        ),
+        ({"maxtime": "1-00:00:00"}, {"maxtime": 86400}),
+        ({"gpu_share": 0, "gpus": 2}, {"gpu_share": 0, "gpus": 2}),
+        ({"gpu_share": 40, "procs": 1}, {"gpu_share": 40, "procs": 1}),
+        ({"nodes": 2, "procs": 0}, {"nodes": 2, "procs": 0}),
+        ({"licenses": 3}, {"licenses": 3}),
     ],
 )
-def test_normalize_matches_today_for_mappings(value: dict[str, object]) -> None:
-    expected = normalize_resources(value)
+def test_normalize_matches_today_for_mappings(value: dict[str, object], expected: dict[str, int]) -> None:
+    # The protocol forms the former mapping-only normalize_resources gave.
     declared = normalize_requirement(value, "resources")
     assert requirement_json(declared) == expected
     assert normalize_requirement([value], "resources") == declared

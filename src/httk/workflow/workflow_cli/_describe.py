@@ -26,7 +26,7 @@ from httk.core.git_sources import GitUri, parse_git_uri
 from .. import _fs, _kernel, _landing, _store
 from .._durations import TIME_RESOURCES, format_duration
 from .._manager_scheduling import bound_workflows, effective_workflow
-from .._resource_model import format_domain
+from .._resource_model import format_domain, requirement_json, validate_requirement
 from ..adapters import probe_remote_workspace, resolve_remote, run_adapter
 from ..errors import ResolutionMiss
 from ..introspection import iter_jobs, read_job, read_state
@@ -222,6 +222,8 @@ def _description(workflow: ResolvedWorkflow, source_document: Mapping[str, objec
         "initial_step": workflow.initial_step,
         "resources": _requirement_json(workflow.resources),
         "step_resources": {step: _requirement_json(resources) for step, resources in workflow.step_resources.items()},
+        # Only when set: the default keeps the description of a workflow that predates the setting.
+        **({} if workflow.reselect_resources else {"reselect_resources": False}),
         "retry_policy": (
             None
             if workflow.retry_policy is None
@@ -300,9 +302,10 @@ def _value(value: object) -> str:
 
 
 def _requirement_json(requirement: Mapping[str, object] | Sequence[Mapping[str, object]]) -> object:
-    """Return one requirement, a mapping or a list of alternatives, as plain JSON."""
+    """Return one requirement, a mapping or a list of alternatives, as plain JSON (a domain as ``[min, max]``
+    lists)."""
 
-    return dict(requirement) if isinstance(requirement, Mapping) else [dict(item) for item in requirement]
+    return requirement_json(validate_requirement(requirement, "resources"))
 
 
 def _resources_text(resources: Any) -> object:
@@ -384,6 +387,7 @@ def _render_text(description: Mapping[str, object]) -> str:
                 else ""
             ),
             f"retry_policy: {_value(description['retry_policy'])}" if description["retry_policy"] else "",
+            "reselect_resources: false" if description.get("reselect_resources") is False else "",
             "steps:",
         ]
     )

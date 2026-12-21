@@ -17,6 +17,7 @@ from importlib.machinery import ModuleSpec, PathFinder
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
+from httk.workflow._resource_model import normalize_requirement, requirement_json
 from httk.workflow.compat import (
     LanguagePorts,
     LanguageRequest,
@@ -27,7 +28,6 @@ from httk.workflow.compat import (
     _output_roles,
     _parameter,
 )
-from httk.workflow.models import normalize_resources
 from httk.workflow.scaffold import FILES_DIRECTORY, payload_relative
 
 if TYPE_CHECKING:
@@ -107,13 +107,20 @@ def _find_module_spec_without_import(module: str) -> ModuleSpec | None:
 
 
 def _job_resources(value: object) -> list[list[object]]:
-    """Return the ``[glob, resources]`` rows of ``[workflow.runner.resources]`` in manifest order, in seconds."""
+    """Return the ``[glob, resources]`` rows of ``[workflow.runner.resources]`` in manifest order, in protocol form.
+
+    A row's authored type is its operation, kept past canonicalization: a table (an object) overlays each of the
+    parent's alternatives, a list (of any length) replaces the parent's requirement.
+    """
     if not isinstance(value, Mapping):
         raise ValueError("runner option 'resources' must be a table of jobflow job-name globs")
-    return [
-        [str(glob), normalize_resources(table, f"[workflow.runner.resources.{glob!r}]")]
-        for glob, table in value.items()
-    ]
+    rows: list[list[object]] = []
+    for glob, table in value.items():
+        alternatives = [
+            requirement_json((item,)) for item in normalize_requirement(table, f"[workflow.runner.resources.{glob!r}]")
+        ]
+        rows.append([str(glob), alternatives[0] if isinstance(table, Mapping) else alternatives])
+    return rows
 
 
 #: The required and optional members of each ``jobflow_overrides`` kind.

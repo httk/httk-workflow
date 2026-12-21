@@ -5,13 +5,22 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .. import _fs, _joins, _kernel
 from .._durations import TIME_RESOURCES
 from .._job import JobDefinition
 from .._kernel import JobRef
-from .._manager_scheduling import effective_workflow, resource_pin, without_gpu_share
-from .._resource_model import RequirementError, Value, validate_stored_requirement
+from .._manager_scheduling import (
+    Assessment,
+    assess,
+    assessment_key,
+    effective_workflow,
+    resource_pin,
+    stored_requirement,
+)
+from .._resource_model import Alternative, RequirementError, Value
+from .._scheduling_interface import Steering
 from .._state import TERMINAL_STATES, StateDoc
 from ..errors import WorkflowError
 from ..models import LOGS_DIRECTORY, normalize_placement, placement_text, validate_step
@@ -19,6 +28,9 @@ from ..scaffold import submit_payload
 from ..workspace import Workspace
 from ._diagnosis import observe_join
 from ._reading import read_job, read_state, resolve_job, resolve_job_selectors
+
+if TYPE_CHECKING:
+    from ..manager import TaskManager
 
 DEBUG_EXIT_SUCCEEDED = 0
 DEBUG_EXIT_FAILED = 3
@@ -107,8 +119,12 @@ def debug_job(
     poll_interval: float = 0.05,
     emit: Callable[[str], None] | None = None,
     cwd: Path | None = None,
+    alternative: int | None = None,
 ) -> DebugOutcome:
     """Drive one job to a state where it stops progressing, in the foreground.
+
+    Each attempt runs one alternative of the job's requirement at its minimum, on capacity invented to fit it, as if
+    it asked for no ``gpu_share``; a choice is never pinned, but a pinned activation runs exactly its pin.
 
     :param workspace: Run the job in this workspace.
     :param target: Identify an existing job, or give a prepared payload directory to submit.
@@ -119,8 +135,11 @@ def debug_job(
     :param poll_interval: Delay between foreground observations.
     :param emit: Write debug lines with this callback.
     :param cwd: Resolve relative job paths from this directory.
+    :param alternative: The declared index of the alternative the job's attempts run; ``None`` for the pinned one
+        of a pinned activation, else the first (0). Spawned children driven here run their own default.
     :return: The final state and exit status of the debugged job.
-    :raises ValueError: For a selector naming no job or several, or a step override of an existing job.
+    :raises ValueError: For a selector naming no job or several, a step override of an existing job, an
+        alternative the job does not declare (or not its pin), or a job that cannot start (with the reason).
     :raises TimeoutError: When the job does not stop progressing within *timeout*.
     """
 
@@ -156,6 +175,7 @@ def debug_job(
         timeout=timeout,
         poll_interval=poll_interval,
         write=write,
+        alternative=alternative,
     )
     return DebugOutcome(final.job_id, final.job_key, final.state, _exit_code(final.state))
 
@@ -174,8 +194,9 @@ def _debug_capacity(job: JobDefinition, doc: StateDoc | None = None) -> dict[str
         *(declared[0] for declared in job.declared_step_resources.values()),
     ]
     try:
-        if doc is not None and doc.resources is not None:
-            levels.append(validate_stored_requirement(without_gpu_share(doc.resources), "resources")[0])
+        stored = None if doc is None else stored_requirement(doc.resources, keep_gpu_share=False)
+        if stored is not None:
+            levels.append(stored[0])
     except RequirementError:
         # The manager reports it as the job's blocker.
         pass
@@ -193,6 +214,53 @@ def _debug_capacity(job: JobDefinition, doc: StateDoc | None = None) -> dict[str
                 least = value if isinstance(value, int) else value[0][0]
                 capacity[name] = max(capacity.get(name, 0), max(1, least))
     return capacity
+
+
+def _chosen(assessment: Assessment, alternative: int | None) -> Alternative:
+    """Return the alternative *alternative* names among the assessed ones, by its declared index."""
+
+    if assessment.pinned_alternative is not None:
+        (pinned,) = assessment.alternatives
+        if alternative not in (None, pinned.index):
+            raise ValueError(
+                f"the job's activation is pinned to alternative {pinned.index}; pause it, then override_step to its "
+                "step, to choose another"
+            )
+        return pinned
+    index = 0 if alternative is None else alternative
+    for item in assessment.alternatives:
+        if item.index == index:
+            return item
+    declared = ", ".join(str(item.index) for item in assessment.alternatives)
+    raise ValueError(f"the job has no alternative {index}; its alternatives are {declared}")
+
+
+def _steering(
+    manager: "TaskManager", job: JobDefinition, doc: StateDoc | None, alternative: int | None
+) -> tuple[Steering | None, str | None]:
+    """Size the debug manager to the chosen alternative's minimum and return the start that runs exactly it, or why
+    the job cannot start here (its blocker).
+
+    Every alternative keeps its declared index, so an index names the same alternative a manager runs.
+    """
+
+    manager.resources = _debug_capacity(job, doc)
+    assessment = assess(manager, job, doc)
+    if assessment.blocker is not None and not assessment.alternatives:
+        return None, f"{assessment.blocker[0]}: {assessment.blocker[1]}"
+    chosen = _chosen(assessment, alternative)
+    for name, value in chosen.minimum.items():
+        if name != "gpu_share":
+            manager.resources[name] = max(manager.resources.get(name, 0), max(1, value))
+    # The widened capacity changes the fair share of omitted labels: assessed again.
+    assessment = assess(manager, job, doc)
+    if assessment.blocker is not None and not assessment.alternatives:
+        return None, f"{assessment.blocker[0]}: {assessment.blocker[1]}"
+    chosen = _chosen(assessment, alternative)
+    blocker = assessment.blockers[assessment.alternatives.index(chosen)]
+    if blocker is not None:
+        return None, f"alternative {chosen.index} is blocked on {blocker[0]}: {blocker[1]}"
+    return Steering(assessment_key(assessment, job, doc), (chosen.index, chosen.minimum)), None
 
 
 def _summary(doc: StateDoc | None) -> str:
@@ -218,8 +286,13 @@ def _drive(
     timeout: float,
     poll_interval: float,
     write: Callable[[str], None],
+    alternative: int | None = None,
 ) -> JobRef:
-    """Drive one job with a private manager that claims only this job, until it stops progressing."""
+    """Drive one job with a private manager that claims only this job, until it stops progressing.
+
+    A job the manager won but did not start (a blocker, a malformed stored requirement or pin) fails at once with
+    the reason, printed once, instead of being claimed again until the timeout.
+    """
 
     # Imported here: ``manager`` reaches ``introspection`` through ``gc`` and ``_exchange``, a cycle the
     # lazy package root no longer pre-orders.
@@ -267,9 +340,19 @@ def _drive(
                 write(f"[{meta}] {current.job_key} finished as {current.state}")
                 return current
             if current.state == "ready":
-                # This single-job foreground manager sizes its capacity to the job's latest dynamic resources.
-                manager.resources = _debug_capacity(job, doc)
-                manager._claim_and_launch(current)
+                # This single-job foreground manager sizes its capacity to the job's latest dynamic resources and
+                # starts exactly the chosen alternative at its minimum.
+                job = read_job(current)[0] or job
+                steering, reason = _steering(manager, job, doc, alternative)
+                if steering is not None:
+                    status, detail = manager._claim_and_start(current, steering)
+                    if status in {"no_room", "held"}:
+                        reason = f"{status}" + ("" if detail is None else f": {detail}")
+                    # An ineligible job changed when its claim reconciled it: the next pass
+                    # assesses its fresh state, and names the blocker or starts it.
+                if reason is not None:
+                    write(f"[{meta}] {current.job_key} cannot start here: {reason}")
+                    raise ValueError(f"job {current.job_key} cannot start: {reason}")
             elif current.state == "waiting":
                 if not follow_children:
                     write(
