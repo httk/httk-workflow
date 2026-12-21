@@ -49,7 +49,9 @@ hooks that run at instantiation and collection (`[workflow.instantiate]`,
 `[workflow.collect]`), curated postprocess scripts
 (`[workflow.postprocess.NAME]`), a build step for compiled runners
 (`[workflow.build]`), the other workflows it calls (`[workflow.calls]`), the
-retry policy of its jobs (`[workflow.retry_policy]`), the literature its
+retry policy of its jobs (`[workflow.retry_policy]`), resource alternatives
+and value domains (`[[workflow.resources]]`, `procs = "16-64"`, see
+{doc}`details/workflow_packages`), the literature its
 method relies on (`[workflow.references.LABEL]`, cited by the collected
 results), and minimum distribution versions (`requires`). Hooks and scripts are executables
 in any language that exchange JSON envelopes.

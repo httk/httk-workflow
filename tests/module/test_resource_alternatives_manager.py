@@ -136,8 +136,8 @@ def test_job_json_takes_alternatives_domains_and_reselect_resources_false() -> N
     )
     job = JobDefinition.from_mapping(document)
     assert not job.reselect_resources
-    assert len(job.declared_resources) == 2 and job.declared_resources[1]["procs"] == ((2, 8),)
-    assert job.declared_step_resources["run"][1]["gpus"] == ((1, 2),)
+    assert len(job._declared_resources) == 2 and job._declared_resources[1]["procs"] == ((2, 8),)
+    assert job._declared_step_resources["run"][1]["gpus"] == ((1, 2),)
     again = JobDefinition.from_bytes(job.encode())
     assert again.as_mapping() == job.as_mapping() and json.loads(job.encode())["reselect_resources"] is False
     with pytest.raises(FormatError, match="reselect_resources must be false"):

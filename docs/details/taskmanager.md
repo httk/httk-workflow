@@ -494,7 +494,8 @@ limit, and there is no `manager.resources` workspace setting.
 ### How jobs are packed
 
 A manager skips a ready job when one of its declared resources is missing,
-zero-capacity, or larger than the manager's capacity. Such a job is never
+zero-capacity, or larger than the manager's capacity (for a job with
+[alternatives](#alternatives-and-value-domains): in every alternative). Such a job is never
 claimed by that manager and is reported in the idle summary under
 `ready_blocked["resources"]`. Jobs that fit are packed against the reservations
 of running attempts.
@@ -509,6 +510,8 @@ next activation and is kept across retries. From the SDK:
 `a.advance("analyse", resources={"procs": 1, "mem": 2000, "matlab_license_slots": 1})`.
 The Bash bridge equivalent is
 `httk_workflow_advance analyse --resource procs=1 --resource mem=2000 --resource matlab_license_slots=1`.
+A dynamic requirement may also be a list of alternatives with value domains,
+as below.
 
 ### Example
 
@@ -536,6 +539,107 @@ httk run --workers 4 \
 
 `relax` then runs alone, while one-proc `analyse` steps run together, at most
 two at a time because of the two `matlab_license_slots`.
+
+### Alternatives and value domains
+
+A requirement is one table or a list of 2 to 16 tables, its *alternatives*, in
+preference order. This step runs on 16 to 64 processors, or on one GPU:
+
+```toml
+[[workflow.steps.relax.resources]]
+procs = "16-64"
+mem = "64000-"
+maxtime = "24:00:00"
+
+[[workflow.steps.relax.resources]]
+gpus = 1
+procs = 8
+maxtime = "12:00:00"
+```
+
+From the SDK the same is `resources=[{...}, {...}]`, and from the Bash bridge
+`--resource procs=16-64 ... --or --resource gpus=1 ...`; see
+[the manifest](workflow_packages.md#workflowresources-and-workflowstepsname).
+
+`procs`, `gpus`, `mem` and labels without a reserved meaning take a *value
+domain* instead of one integer: comma-separated items, each `N`, `MIN-MAX` or,
+for the last one, the open `MIN-`, such as `"16-32"`, `"8,16,32"`,
+`"1-4,8-16"` or `"16-"`. Items are sorted and adjacent ones merged;
+overlapping items, empty items, signs and 0 beside other values are refused.
+Text holding one value (`"16"`, `"16-16"`) is that integer. `nodes`,
+`gpu_share` and the time labels take no domain; the time labels may differ
+between alternatives. `job.json`, outcomes and `state.json` store a list of
+alternatives as a JSON array and a domain as a list of `[min, max]` pairs,
+`max` `null` when open (`"1-4,8-"` is `[[1, 4], [8, null]]`).
+
+The built-in choice starts the first alternative, in declared order, that is
+not blocked and whose *minimum* (every label at its smallest allowed value)
+fits the free resources now. It then raises its labels one at a time, `gpus`,
+`procs`, `mem`, then the others by name, each to the largest allowed value
+that fits with the labels before it at their chosen values and those after it
+at their minimum. Accepted consequences:
+
+- An alternative whose minimum does not fit counts as not fitting, even where a
+  larger value would fit: `mem` is split over nodes in proportion to `procs`,
+  so `{procs = "1-2", mem = 100}` on two nodes of 50 each fits only at 2
+  processors.
+- Each label is raised in turn: the result is not a global optimum.
+- An open or wide domain takes all the free capacity it can reach, so jobs
+  after it in the same pass may wait; give domains a maximum. It also takes
+  the processors a suspended attempt gave back, which then cannot resume.
+
+A [scheduling algorithm](scheduling_algorithm_authoring.md#choosing-resources)
+can choose differently. Omitted `procs` and `mem` get the fair share in every
+alternative. The attempt runs with one concrete value per label: the context
+member `resources` (time labels included, in seconds), `resource_alternative`
+(the declared index, 0 for a single table), and the variables
+`HTTK_WORKFLOW_RESOURCES` (sorted `name=value` pairs joined by `,`, empty
+without labels) and `HTTK_WORKFLOW_RESOURCE_ALTERNATIVE`. Settings and launch
+options cannot set `HTTK_WORKFLOW_*` variables, and the ranks of confined
+parallel launches do not receive these two.
+
+The requirement an attempt chooses from comes from one level: the dynamic
+requirement of the last `advance` or `wait` outcome, else the step's, else the
+job's, taking the first that is a list, an empty table, or a table naming a
+label other than the time labels. Each time label still resolves on its own
+through the levels, with the selected level replaced by the alternative; a list
+at another level contributes a time label only when all its alternatives
+declare the same value, except that its largest `maxtime` always applies.
+
+A job none of whose alternatives can run here is counted in the census under
+the blocker of the alternative that got furthest through the checks (GPU
+sharing, resources, GPU health, then time; the earlier alternative on a tie),
+so a reason that clears by itself wins over a static one. `job why` lists the
+alternatives and any pin; whether one fits a manager's free resources now is
+not known there.
+
+### Keeping the first choice
+
+By default every attempt chooses afresh, so a retry may run another
+alternative or other values. With `[workflow] reselect_resources = false` (or
+`ChildSpec(reselect_resources=False)`; `job.json` then carries
+`"reselect_resources": false`), the first attempt of an activation that
+actually runs pins its choice: the alternative and the exact concrete
+requirement it launched with, fair shares and time labels included, in
+`state.json` `activation.resource_choice`. Retries, `continue` and `restart`
+keep it on any manager; the next activation (an advance, a join, or
+`override_step`) chooses afresh. A vetoed, held or failed launch pins
+nothing, and `job debug` never pins.
+
+A pinned job waits until exactly its pin fits. A manager it can never fit
+reports it as `resources pinned`; to choose afresh, pause the job, then
+`override_step` to its step. An invalid stored requirement or pin, possible
+only by hand editing, is reported as `resources invalid` and never silently
+replaced.
+
+### Upgrading before using alternatives
+
+Older managers cannot read alternatives or domains: they skip a ready job
+declaring them, fail as damaged a waiting parent declaring them or a job whose
+dynamic requirement is a list, and stop altogether on a domain in a dynamic
+requirement. Upgrade every manager, daemon and CLI that
+serves a workspace before any workflow there declares or publishes a list or a
+domain. Single-table requirements, and their `job.json`, are unchanged.
 
 ### Time requirements
 
@@ -971,7 +1075,7 @@ GPU sharing has so far been tested only against a stand-in for
 resources, from the SDK (`resources={"gpu_share": 25}`), from Bash
 (`--resource gpu_share=25`) and in dynamic requirements. It combines with
 `procs`, `mem` and other labels, but a positive `gpu_share` with a positive
-`gpus` or `nodes` is refused. It is a job requirement, never a capacity:
+`gpus` or `nodes`, or a `gpus` domain, in one alternative is refused. It is a job requirement, never a capacity:
 `--worker-resource gpu_share N` refuses the manager start. Undeclared `procs`
 and `mem` get the fair share as usual, so declare both for dense packing;
 `manager.workers` still bounds how many attempts run. `gpu_share` was an
@@ -1170,9 +1274,10 @@ to the free worker slots (with the default
 [scheduling algorithm](#scheduling-algorithms)). Priority is therefore best-within-window, not
 exact-global: the price of bounded discovery. Eligibility is checked from
 `job.json` and `state.json` before claiming, in this order: pool, capabilities,
-the workflow and its calls installed and built, the installed `requires`, GPU
-sharing, the resources, GPU health, and `mintime` against the drain point. A job that fails a check stays
-`ready`, unclaimed and not failed.
+the workflow and its calls installed and built, the installed `requires`, then
+for each [alternative](#alternatives-and-value-domains) GPU sharing, the
+resources, GPU health, and `mintime` against the drain point. A job that fails
+a check (every alternative fails one) stays `ready`, unclaimed and not failed.
 
 A claim is one atomic rename of the job directory into `jobs/owned/<owner-id>/`.
 Of two managers that try, exactly one wins; the other moves on.
@@ -1208,7 +1313,7 @@ first come, first served:
 - An overdue job that does not fit is protected only when the capacity it waits
   for is bound to return: every running attempt has a deadline (a `maxtime`,
   or the manager's drain point) and, with a drain point, the job's `mintime`
-  fits between the last of those deadlines and the drain point. Otherwise it
+  (the smallest among its unblocked alternatives) fits between the last of those deadlines and the drain point. Otherwise it
   is not protected (the manager log says so once) and the next overdue job is
   considered.
 - It stops no attempt, changes no priority durably and starts no job around a
@@ -1353,7 +1458,10 @@ annotations.
 
 - `ready`: every claim precondition, one line each: the installed and built
   workflow and its calls, the claim pool, required capabilities, each live
-  manager's verdict, and the attempt budgets;
+  manager's verdict, and the attempt budgets; for a job with alternatives,
+  domains or a pin, a `resources` line lists them (domains as text) and says
+  that whether one fits a manager's free resources is not known here, and an
+  invalid stored requirement or pin fails that line;
 - `owned`: the owner's liveness from the death proof (alive, dead and about to
   be recovered, or undecidable from this host) and the phase (`idle`,
   `launching` or `running`);
@@ -1574,6 +1682,14 @@ payload's initial step; for a job with history use an `override_step` request.
 resumes the parent. The exit status is `0` when the job succeeded, `3` when it
 failed, and `4` when it stopped without finishing (paused, cancelled, or
 waiting for children without `--follow-children`).
+
+Each attempt runs one [alternative](#alternatives-and-value-domains) at its
+minimum, on capacity invented to fit it: `--alternative N` names it by its
+declared index (default: the pinned one of a pinned activation, else 0;
+naming another than the pin, or one the job does not declare, is refused).
+`job debug` never pins a choice, and a job that cannot start here (a blocker,
+such as its claim pool) stops at once with the reason instead of waiting for
+the timeout.
 
 ## Runner contract
 

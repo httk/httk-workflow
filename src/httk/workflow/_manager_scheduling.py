@@ -170,9 +170,9 @@ def effective_alternatives(
     """
 
     stored = stored_requirement(None if doc is None else doc.resources, keep_gpu_share=keep_gpu_share)
-    step = job.declared_step_resources.get(current_step(job, doc))
+    step = job._declared_step_resources.get(current_step(job, doc))
     return resolve_levels(
-        [stored, step, job.declared_resources],
+        [stored, step, job._declared_resources],
         capacity,
         maximum_workers,
         whole_nodes=whole_nodes,

@@ -353,12 +353,12 @@ class ChildSpec:
         resources: _Requirement
         step_resources: dict[str, _Requirement]
         if self.resources is None:
-            resources = _without_mintime(parent.declared_resources)
+            resources = _without_mintime(parent._declared_resources)
         else:
             resources = requirement_json(normalize_requirement(self.resources, "child resources"))
         if self.step_resources is None:
             step_resources = {
-                step: _without_mintime(requirement) for step, requirement in parent.declared_step_resources.items()
+                step: _without_mintime(requirement) for step, requirement in parent._declared_step_resources.items()
             }
         else:
             step_resources = {

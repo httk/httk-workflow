@@ -699,7 +699,7 @@ def _child_resources(a: Attempt, job: Any) -> dict[str, object] | list[dict[str,
         ]
         row = rows[0] if isinstance(authored, Mapping) else rows
     if isinstance(row, Mapping):
-        inherited = [cast(dict[str, object], requirement_json((item,))) for item in a.job.declared_resources]
+        inherited = [cast(dict[str, object], requirement_json((item,))) for item in a.job._declared_resources]
         merged = [
             {**{label: value for label, value in item.items() if label != "mintime"}, **row} for item in inherited
         ]

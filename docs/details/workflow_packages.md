@@ -94,7 +94,8 @@ and output relationships are all validated before a provider is returned.
 | `description` | no | Human-readable summary and generated declaration description. |
 | `declaration_uri` | no | String `$id` for the generated or external workflow declaration. |
 | `declaration_file` | no | Relative regular-file member containing an externally authored OPTIMADE-format workflow declaration JSON. |
-| `resources` | no | Default resource requirements: a table mapping resource labels to non-negative integers, or to Slurm duration strings for `maxtime`, `mintime` and `warntime`. |
+| `resources` | no | Default resource requirements: a table mapping resource labels to non-negative integers or value domains, or to Slurm duration strings for `maxtime`, `mintime` and `warntime`; or an array of such tables, the alternatives. |
+| `reselect_resources` | no | Boolean, default `true`. `false` keeps the resources the first running attempt of an activation chose for its retries; see [keeping the first choice](taskmanager.md#keeping-the-first-choice). |
 | `retry_policy` | no | The retry policy every job of the package is created with; see [`[workflow.retry_policy]`](#workflowretry_policy). |
 | `steps` | no | Per-step resource overrides. Valid only with an executable runner, and only for names in its declared `steps` list. |
 | `calls` | no | The sub-workflows this one calls: a `[workflow.calls]` table mapping an alias to a workflow name or commit-pinned git URI. |
@@ -220,7 +221,7 @@ seconds. The reserved label `gpu_share` is an integer percentage of one GPU,
 0 to 100, that excludes a positive `gpus` or `nodes`; see
 [sharing GPUs](taskmanager.md#sharing-gpus-nvidia-mps). A Python `WorkflowProvider(resources=..., step_resources=...)` takes the
 same Slurm strings as the manifest. An executable runner may add
-`[workflow.steps.NAME]` tables, each holding only a `resources` table, where
+`[workflow.steps.NAME]` tables, each holding only `resources`, where
 `NAME` must occur in `[workflow.runner].steps`. `format` runners reject
 `[workflow.steps]`, because the realization supplies the steps.
 
@@ -241,6 +242,37 @@ Here `relax` and `analyse` override the defaults. The manager's advertised
 capacities decide whether each activation fits. The time labels resolve one by
 one rather than as a whole table, so `relax` keeps the 24-hour `maxtime`; they
 are never counted against a manager's capacity.
+
+A requirement may instead list 2 to 16 alternatives in preference order, as an
+array of tables (`[[workflow.resources]]`, `[[workflow.steps.NAME.resources]]`)
+or an inline array; one table keeps the meaning above. `procs`, `gpus`, `mem`
+and labels without a reserved meaning also take a value domain as text:
+`"16-32"`, `"8,16,32"`, `"1-4,8-16"` or the open `"16-"`. A manager runs the
+first alternative whose minimum fits, each domain raised as far as it fits;
+see [alternatives and value domains](taskmanager.md#alternatives-and-value-domains)
+for the grammar, the choice and its limits.
+
+```toml
+[workflow]
+name = "example.vasp"
+reselect_resources = false   # retries keep the first running attempt's choice
+
+[[workflow.resources]]       # first choice: CPUs, as many as fit up to 64
+procs = "16-64"
+mem = "64000-"
+maxtime = "24:00:00"
+
+[[workflow.resources]]       # otherwise one GPU
+gpus = 1
+procs = 8
+maxtime = "12:00:00"
+
+[workflow.steps.analyse]
+resources = [{ procs = "4-8", mem = 8000 }, { procs = 1, mem = 2000 }]
+```
+
+A Python `WorkflowProvider` takes the same as a sequence of mappings and
+`reselect_resources=False`.
 
 ### `[workflow.retry_policy]`
 

@@ -201,6 +201,7 @@ step composed lives in shell state, so the subshell costs a step nothing.
 | `$HTTK_WORKFLOW_WORKDIR`, `$HTTK_WORKFLOW_JOB_DIR`, `$HTTK_WORKFLOW_DATA_DIR` | absolute paths: the persistent `run/` workdir, the job directory, and its `data/`, which exists once a transaction put something there |
 | `$HTTK_WORKFLOW_DURABLE` | `1` on a storage-durable workspace, `0` otherwise |
 | `$HTTK_WORKFLOW_IS_RESTART`, `$HTTK_WORKFLOW_UNCLEAN_RESTART`, `$HTTK_WORKFLOW_ATTEMPT_REASON` | the context's `is_restart` and `is_unclean_restart` as `1`/`0`, and its `attempt_reason` |
+| `httk_workflow_context resources`, `$HTTK_WORKFLOW_RESOURCES`, `$HTTK_WORKFLOW_RESOURCE_ALTERNATIVE` | the concrete resources this attempt runs with: the context object (time labels in seconds), the same as sorted `name=value` pairs joined by `,` (empty without labels), and the index of the [alternative](../details/taskmanager.md#alternatives-and-value-domains) chosen (0 for a single requirement; `httk_workflow_context resource_alternative`); the ranks of confined parallel launches do not get the variables |
 | `httk_workflow_context deadline`, `$HTTK_WORKFLOW_DEADLINE` | the epoch second at which the manager stops this attempt: the earlier of its start plus its `maxtime` and the manager's drain start; with neither, the call prints nothing and the variable is unset |
 | `httk_workflow_context stop_warning`, `$HTTK_WORKFLOW_STOP_WARNING` | the epoch second from which this attempt should wind down: its deadline minus its `warntime`, at least 0; without a deadline or a `warntime`, the call prints nothing and the variable is unset |
 | `httk_workflow_context binding`, `$HTTK_WORKFLOW_NODELIST`, `$HTTK_WORKFLOW_NODEFILE`, `$HTTK_WORKFLOW_LAUNCH` | the nodes, nodefile and launch prefix the attempt was given: the context object (its `file` member names `binding.json`, which adds per-node `gpu_ids` and `cpus`, and `cpu_domains` and `gpu_domains` on a node [placed by locality](../details/taskmanager.md#placing-by-locality-numa)), the comma-separated hosts, the nodefile path (one host line per processor slot), and the shell-quoted launch prefix (such as `srun ...`, or in a confined attempt the launch client that has the manager start the ranks; set only when one applies; run it with `eval` when it may hold quoted words); only when the manager has a node inventory, otherwise the call exits 1 and the variables are unset |
@@ -334,8 +335,8 @@ draft by whichever process asks next.
 
 | Call | Meaning |
 | --- | --- |
-| `httk_workflow_advance STEP [--state NAME=VALUE ...] [--priority N] [--resource NAME=VALUE ...]` | run `STEP` next; the state is written before publication |
-| `httk_workflow_gather STEP [--when C] [--count N] [--on-impossible STEP] [--priority N] [--resource NAME=VALUE ...]` | wait for the children spawned on this attempt, then run `STEP` at the optional priority |
+| `httk_workflow_advance STEP [--state NAME=VALUE ...] [--priority N] [--resource NAME=VALUE ... [--or --resource NAME=VALUE ...]]` | run `STEP` next; the state is written before publication |
+| `httk_workflow_gather STEP [--when C] [--count N] [--on-impossible STEP] [--priority N] [--resource NAME=VALUE ... [--or --resource NAME=VALUE ...]]` | wait for the children spawned on this attempt, then run `STEP` at the optional priority |
 | `httk_workflow_succeed` | the job is done |
 | `httk_workflow_retry REASON` | repeat this activation within the job's attempt budget |
 | `httk_workflow_pause REASON` | stop until an operator resumes the job |
@@ -380,8 +381,8 @@ this attempt's.
 | `--tag TAG`, `--name NAME` | override what the child is called |
 | `--priority N`, `--claim-pool POOL`, `--capability NAME` | override how the child is scheduled |
 | `--retry-on CODE`, `--max-attempts-per-activation N`, `--max-total-attempts N`, `--max-activations N` | the child's retry policy; with none of them, the spawning job's |
-| `--resources @FILE.json` | the child's requested resources (`maxtime`, `mintime` and `warntime` as Slurm duration strings) |
-| `--step-resources @FILE.json` | the child's per-step resource requirements (time labels as Slurm duration strings) |
+| `--resources @FILE.json` | the child's requested resources: a JSON object, or an array of up to 16 objects, the alternatives (`maxtime`, `mintime` and `warntime` as Slurm duration strings, other values integers or domain text) |
+| `--step-resources @FILE.json` | the child's per-step resource requirements: an object whose values are spelled as `--resources` |
 
 To start a different workflow, use `httk_workflow_call`.
 
@@ -426,9 +427,20 @@ When the condition can no longer be met the job advances to `--on-impossible` if
 one is named, and fails with `dependency_failure` otherwise. Add
 `--resource NAME=VALUE` one or more times to `httk_workflow_advance` or
 `httk_workflow_gather` to set the next activation's resource requirement. A
-value is an integer, except for the reserved time labels `maxtime`, `mintime`
-and `warntime`, which take a Slurm duration such as `--resource maxtime=1:30:00`
-(`M`, `M:S`, `H:M:S`, `D-H`, `D-H:M`, or `D-H:M:S`).
+value is an integer or value-domain text such as `--resource procs=16-64`,
+except for the reserved time labels `maxtime`, `mintime` and `warntime`, which
+take a Slurm duration such as `--resource maxtime=1:30:00` (`M`, `M:S`,
+`H:M:S`, `D-H`, `D-H:M`, or `D-H:M:S`). A bare `--or` separates
+[alternatives](../details/taskmanager.md#alternatives-and-value-domains), in
+preference order:
+
+```bash
+httk_workflow_advance relax --resource procs=16-64 --resource maxtime=24:00:00 \
+    --or --resource gpus=1 --resource procs=8
+```
+
+A leading, trailing or doubled `--or`, and a label given twice in one
+alternative, are refused.
 
 ### Data and workdir changes
 

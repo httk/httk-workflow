@@ -17,7 +17,8 @@ from importlib.machinery import ModuleSpec, PathFinder
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
-from httk.workflow._resource_model import normalize_requirement, requirement_json
+from httk.workflow._resource_model import normalize_requirement as _normalize_requirement
+from httk.workflow._resource_model import requirement_json as _requirement_json
 from httk.workflow.compat import (
     LanguagePorts,
     LanguageRequest,
@@ -117,7 +118,8 @@ def _job_resources(value: object) -> list[list[object]]:
     rows: list[list[object]] = []
     for glob, table in value.items():
         alternatives = [
-            requirement_json((item,)) for item in normalize_requirement(table, f"[workflow.runner.resources.{glob!r}]")
+            _requirement_json((item,))
+            for item in _normalize_requirement(table, f"[workflow.runner.resources.{glob!r}]")
         ]
         rows.append([str(glob), alternatives[0] if isinstance(table, Mapping) else alternatives])
     return rows

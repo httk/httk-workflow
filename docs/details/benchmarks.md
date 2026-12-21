@@ -10,7 +10,7 @@ not run against this version. The numbers below are a historical reference
 until they are re-measured.
 ```
 
-Two benchmarks do run against this version; see
+Three benchmarks do run against this version; see
 [Current-layout benchmarks](#current-layout-benchmarks).
 
 This page records a measured scale snapshot from the opt-in runner
@@ -138,4 +138,16 @@ describe every option and measured quantity.
 nice -n 10 python benchmarks/local_scale.py --out DIR --jobs 100
 nice -n 10 python benchmarks/transfer_scale.py --out DIR --direction push --jobs 2000
 python benchmarks/local_scale.py --out DIR --summarize
+```
+
+A third script, `benchmarks/resource_choice.py`, measures the built-in
+[resource choice](taskmanager.md#alternatives-and-value-domains) in process:
+placement-plan calls and wall time per `choose` on idle node inventories
+(`--sizes NODESxPROCSxGPUS,...`), for fixed, ranged and whole-node
+alternatives and for a pass over 4096 jobs of 16 alternatives each. It prints
+one line per measurement, also as JSON with `--json FILE`, and asserts
+nothing.
+
+```console
+PYTHONPATH=src python benchmarks/resource_choice.py --sizes 16x64x4,64x128x4
 ```

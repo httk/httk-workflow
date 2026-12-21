@@ -368,7 +368,7 @@ partition at a time, not as one in-memory result array.
 | --- | --- |
 | `workspace`, `workspace_id` | the absolute workspace root and its identity |
 | `job_id`, `job_key` | the job UUID and the complete `tag--uuid` key |
-| `job` | the validated job definition, including its `digest`, `workflow` (the declared installed workflow's id) and `workflow_name`; `workflow_override` (`{id, name}`) only when an operator's `set_workflow` made the job run another installation |
+| `job` | the validated job definition, including its `digest`, `workflow` (the declared installed workflow's id) and `workflow_name`; `workflow_override` (`{id, name}`) only when an operator's `set_workflow` made the job run another installation; `resources` and `step_resources` as stored, so a requirement may be a list of [alternatives](taskmanager.md#alternatives-and-value-domains) with `[min, max]` domains |
 | `runner_provenance` | `{"id", "tree_sha256", "source"}` of the workflow the job last launched with (`source` `installed` or `copy`), or `null` |
 | `state` | the kind this job stopped in: `succeeded`, `failed`, `cancelled`, or `paused` |
 | `failure` | the unified failure record — `code`, `message`, optional `details`, `retryable` — or `null` |

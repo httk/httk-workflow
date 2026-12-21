@@ -427,7 +427,7 @@ def _child_resources(
     attempt = SimpleNamespace(
         parameter=lambda key, default=None: [] if row is None else [["relax*", row]],
         context=SimpleNamespace(resources={"maxtime": 3600}),
-        job=SimpleNamespace(declared_resources=parent),
+        job=SimpleNamespace(_declared_resources=parent),
         log=SimpleNamespace(append=lambda kind, message: warnings.append(message)),
     )
     job = SimpleNamespace(name=name, config=SimpleNamespace(manager_config=manager_config or {}))

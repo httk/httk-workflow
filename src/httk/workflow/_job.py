@@ -261,8 +261,8 @@ class JobDefinition:
     :param claim_pool: The claim pool.
     :param required_capabilities: The manager capabilities a claimant must have.
     :param retry_policy: The attempt budgets.
-    :param resources: The resource requirement as stored: one mapping, or a list of alternatives in preference order
-        (see :attr:`declared_resources`).
+    :param resources: The resource requirement as stored: one mapping, or a list of alternatives in preference
+        order.
     :param step_resources: Per-step resource requirements as stored, each in the form of *resources*.
     :param parameters: Opaque job parameters.
     :param declarations: Workflow declarations, keyed by name.
@@ -285,8 +285,6 @@ class JobDefinition:
     :param reselect_resources: Whether each attempt chooses its resources afresh; ``False`` (the member present as
         ``false``) keeps the first running attempt's choice for the rest of its activation.
     :param stored_digest: The SHA-256 of the stored bytes this definition was read from, if any.
-    :param declared_resources: The validated alternatives of *resources*.
-    :param declared_step_resources: The validated alternatives of each step's requirement.
     """
 
     id: str
@@ -315,8 +313,8 @@ class JobDefinition:
     reselect_resources: bool = True
     stored_digest: str | None = field(default=None, compare=False, repr=False)
     # Derived from resources and step_resources by from_mapping, the only constructor.
-    declared_resources: Declared = field(default=(), compare=False, repr=False)
-    declared_step_resources: Mapping[str, Declared] = field(default_factory=dict, compare=False, repr=False)
+    _declared_resources: Declared = field(default=(), compare=False, repr=False)
+    _declared_step_resources: Mapping[str, Declared] = field(default_factory=dict, compare=False, repr=False)
 
     @property
     def job_key(self) -> str:
@@ -392,8 +390,8 @@ class JobDefinition:
                 _embedded(doc["embedded"], workflow_id, workflow_name, initial_step) if "embedded" in doc else None
             ),
             reselect_resources="reselect_resources" not in doc,
-            declared_resources=declared,
-            declared_step_resources=step_requirements,
+            _declared_resources=declared,
+            _declared_step_resources=step_requirements,
         )
 
     @classmethod

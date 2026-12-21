@@ -71,23 +71,29 @@ The queries:
   {py:class}`~httk.workflow.scheduling.ReadyJob` views in `(priority,
   order_key)` order. Listing advances the cursor; the window is listed at most
   once per pass and later calls return the same views. A `ReadyJob` carries the
-  job's effective requirement, `maxtime`/`mintime`/`warntime`, workflow, step,
-  `job.json`, `state.json` and `waiting_since`, the manager's estimate of when
-  the job started waiting. `blocked_jobs()` lists the window's jobs this manager
-  may not run, each with its blocker `(kind, name)`.
+  job's resource `alternatives` and `pin` (see [choosing resources](#choosing-resources)),
+  workflow, step, `job.json`, `state.json` and `waiting_since`, the manager's
+  estimate of when the job started waiting. `blocked_jobs()` lists the window's
+  jobs this manager may not run, each with its blocker `(kind, name)` and its
+  `alternatives` (empty when a job-wide check such as the pool blocks it).
 - `refresh(job)`: re-read one job by id without claiming it, returning its
   current view, its blocker, or `None` once it is no longer ready. This is how
   an algorithm checks a job it remembers from an earlier window.
-- {py:meth}`~httk.workflow.scheduling.SchedulingInterface.fits`,
+- {py:meth}`~httk.workflow.scheduling.SchedulingInterface.choose` (the
+  built-in resource choice),
+  {py:meth}`~httk.workflow.scheduling.SchedulingInterface.fits`,
   {py:meth}`~httk.workflow.scheduling.SchedulingInterface.admissible` (`has_room()`
   and it fits) and
   {py:meth}`~httk.workflow.scheduling.SchedulingInterface.default_binding`
-  (what the built-in placement would reserve now). `fits` and
-  `default_binding` take `released=`, a what-if: the answer as if those running
-  attempts had ended, so a preempting algorithm need not reimplement placement.
+  (what the built-in placement would reserve now), each for the job or for one
+  {py:class}`~httk.workflow.scheduling.ResourceChoice` of it. `choose`, `fits`
+  and `default_binding` take `released=`, a what-if: the answer as if those
+  running attempts had ended, so a preempting algorithm need not reimplement
+  placement.
 - {py:meth}`~httk.workflow.scheduling.SchedulingInterface.running`: one
   {py:class}`~httk.workflow.scheduling.LiveAttempt` per attempt, with its
-  reservation, binding, start time, deadline, launcher pid, rendered launch
+  reservation, the `choice` it launched with and whether a retry keeps it
+  (`pinned`), binding, start time, deadline, launcher pid, rendered launch
   prefix (`launch`), `suspended`, `stopping` (`cancel`, `timeout`, `drain`,
   `scheduling`, `exiting` once its runner exited, or `None`), `phase`
   (`starting` during `attempt_starting`, then `running`) and
@@ -118,7 +124,7 @@ slots first, with an option naming the resource to sort by:
 from collections.abc import Mapping
 from typing import ClassVar
 
-from httk.workflow.scheduling import SchedulingAlgorithm, SchedulingInterface
+from httk.workflow.scheduling import ReadyJob, SchedulingAlgorithm, SchedulingInterface
 
 
 class SmallestFirstScheduling(SchedulingAlgorithm):
@@ -142,15 +148,21 @@ class SmallestFirstScheduling(SchedulingAlgorithm):
         # A full manager lists nothing: listing reads the job directories.
         if not interface.workers_free() or not interface.has_room():
             return
-        jobs = sorted(
-            interface.ready_jobs(),
-            key=lambda job: (job.requirement.get(self.resource, 0), job.priority, job.order_key),
-        )
+        jobs = sorted(interface.ready_jobs(), key=lambda job: (self.least(job), job.priority, job.order_key))
         for job in jobs:
             if not interface.has_room():
                 break
             if interface.fits(job):
                 interface.start(job)
+
+    def least(self, job: ReadyJob) -> int:
+        """Return the least of the resource any alternative the job may run here needs.
+
+        :param job: The job.
+        :return: The smallest minimum among its unblocked alternatives.
+        """
+
+        return min(item.minimum.get(self.resource, 0) for item in job.alternatives if item.blocker is None)
 ```
 
 The class attribute `name` is the algorithm's identity: it must match
@@ -235,8 +247,8 @@ instance directly: `TaskManager(workspace, scheduling=SmallestFirstScheduling({}
 
 Every action returns a result whose `status` says how it ended, with an
 optional `detail` text; none raises for an ordinary refusal. Plugin mistakes
-(a binding or options that cannot apply, a priority outside 0 to 999) raise
-`ValueError` before anything is touched.
+(a choice, binding or options that cannot apply, a priority outside 0 to 999)
+raise `ValueError` before anything is touched.
 
 ### Starting
 
@@ -250,8 +262,8 @@ statuses:
 | `started` | launched; `attempt` is its `LiveAttempt` (admission, not runner success) |
 | `lost` | another owner claimed it first, or it is no longer ready |
 | `consumed` | claimed, but reconciliation left nothing to launch (a request applied, a recovery, a damaged job): it is no longer as observed |
-| `stale` | with an explicit binding or options only: the job's requirement or `job.json` digest changed, or they no longer validate; released untouched |
-| `ineligible` | a blocker appeared once owned; released |
+| `stale` | with an explicit choice, binding or options only: the job's alternatives, pin, step, activation or `job.json` digest changed, or they no longer validate; released untouched |
+| `ineligible` | a blocker appeared once owned (with an explicit choice: on its alternative); released |
 | `no_room` | no worker slot or resources, checked before the claim and again after reconciliation; released or never claimed |
 | `held` | confinement is unavailable, or a GPU share waits for its MPS daemon ([GPU sharing](#gpu-sharing)); released |
 | `budget_exhausted` | failed by the job's retry budget |
@@ -262,9 +274,51 @@ An explicit `binding=` (a {py:class}`~httk.workflow.scheduling.ResourceBinding`
 of {py:class}`~httk.workflow.scheduling.NodeBinding` shares) needs a node
 inventory. It names shares as `default_binding` returns them, whose output it
 accepts unchanged, and is reserved by the processor-slot and GPU identities it
-names. A binding that does not match the job's requirement or the nodes raises
+names. A binding that does not match the choice or the nodes raises
 `ValueError` before the claim; one whose resources are taken now gives
-`no_room` without claiming.
+`no_room` without claiming. For a job with a label of more than one allowed
+value, a binding needs an explicit `choice=`, and `default_binding` one too.
+
+### Choosing resources
+
+A job's requirement is one or more
+[alternatives](taskmanager.md#alternatives-and-value-domains), each label with
+a set of allowed values. `ReadyJob.alternatives` holds every declared one as a
+{py:class}`~httk.workflow.scheduling.ResourceAlternative`: its declared
+`index`, `allowed` values per consumable label (a
+{py:class}`~httk.workflow.scheduling.ResourceDomain`, `(min, max)` pairs with
+`max` `None` when open; a fixed or fair-share value `v` is `((v, v),)`), its
+`minimum`, its time labels and its `blocker` in this pass (`None` when it may
+run; GPU health and the drain point can clear it later). A job with
+`reselect_resources = false` whose activation already ran has `pin`, a
+`ResourceChoice`, and only that alternative.
+
+`start(job)` launches the built-in choice, which `choose(job)` returns: the
+first unblocked alternative whose minimum fits, its labels raised in turn
+(`gpus`, `procs`, `mem`, then the others by name) to the largest allowed value
+that fits. `choose(job, alternative=N)` applies that rule to one alternative.
+To choose otherwise, pass a `ResourceChoice(alternative, requirement)` with
+one allowed value for exactly each label of an unblocked alternative's
+`allowed`; `fits`, `admissible` and `default_binding` take it too. This
+algorithm starts every job at its minimum, so domains never take more than
+they must:
+
+```python
+from httk.workflow.scheduling import ResourceChoice
+
+for job in interface.ready_jobs():
+    for alternative in job.alternatives:
+        choice = ResourceChoice(alternative.index, alternative.minimum)
+        if alternative.blocker is None and interface.admissible(job, choice):
+            interface.start(job, choice=choice)
+            break
+```
+
+`start(job, choice=...)` validates the choice against the view before the
+claim, raising `ValueError` for an unknown or blocked index, a missing or extra
+label, or a value outside its domain. Once owned, the job is `stale` when its
+alternatives, pin, step, activation or `job.json` digest changed, and
+`ineligible` when the chosen alternative is now blocked.
 
 ### Steering a launch
 
@@ -448,7 +502,7 @@ A mode governs future placements only:
   whole-GPU attempt on a GPU set to `shared`, run to their end. Once a `whole`
   GPU holds no share, its MPS daemon stops at the end of the tick, even while
   shares wait.
-- `fits`, `admissible` and `default_binding` answer with the new mode at once.
+- `choose`, `fits`, `admissible` and `default_binding` answer with the new mode at once.
   Views taken before the change predate it; call `nodes()` again. `fits` and
   `default_binding` with `released=` keep modes and health and assume no MPS
   daemons, so under
@@ -511,7 +565,7 @@ class SplitGpusScheduling(GreedyScheduling):
 
 An explicit `binding=` for a `gpu_share` job is one
 {py:class}`~httk.workflow.scheduling.NodeBinding` on the sharing node, not
-`whole`, with `gpus` 0, the job's `gpu_share`, the one GPU in `gpu_ids`, and
+`whole`, with `gpus` 0, the alternative's `gpu_share`, the one GPU in `gpu_ids`, and
 its `procs`, `mem` and CPU slots, as `default_binding` returns it; any other
 shape raises `ValueError`. A binding whose GPU refuses the placement now (its
 mode, health or daemon, or a full GPU) gives `no_room` with the reason in
@@ -553,8 +607,8 @@ without locality it is empty, and `GpuView.domain` is `None`.
 the host, so it is not `NodeView.free_mem`, the manager's own accounting.
 Slots and GPUs in no domain are unlocalized.
 
-The built-in choice already prefers locality: `start` without a binding, and
-`default_binding`, take CPU slots in the domains of the attempt's GPUs and
+The built-in placement already prefers locality: `start` without a binding,
+and `default_binding`, take CPU slots in the domains of the attempt's GPUs and
 trade idle, interchangeable GPUs for ones near free slots, without changing
 what fits. An algorithm that never names slots or GPUs keeps the guarantee
 that locality never changes which jobs a pass admits.

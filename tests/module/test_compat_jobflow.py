@@ -2287,7 +2287,7 @@ def test_child_resources_warn_when_a_table_exceeds_the_flow_maxtime() -> None:
     attempt = SimpleNamespace(
         parameter=lambda name, default=None: [["relax*", {"maxtime": 7200, "procs": 4}]],
         context=SimpleNamespace(resources={"maxtime": 3600}),
-        job=SimpleNamespace(declared_resources=({"procs": 1, "maxtime": 3600},)),
+        job=SimpleNamespace(_declared_resources=({"procs": 1, "maxtime": 3600},)),
         log=SimpleNamespace(append=lambda kind, message: warnings.append(message)),
     )
     job = SimpleNamespace(name="relax 1", config=SimpleNamespace(manager_config={}))

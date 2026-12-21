@@ -249,19 +249,26 @@ procs = 4
 Keys are `fnmatch` globs over the jobflow job name (case-sensitive), tried in
 manifest order; values are validated like `[workflow.resources]`, with
 `maxtime`/`mintime`/`warntime` as Slurm durations. When no glob matches, the job's
-`JobConfig.manager_config["httk"]["resources"]` table applies (settable per job
+`JobConfig.manager_config["httk"]["resources"]` table or list applies (settable per job
 with `Flow.update_config` or a `config` override); a malformed table there fails
-the parent with `jobflow.resources_invalid`. The table found overlays the
-inherited resources: named labels are replaced, the others kept (`mintime` is
-never inherited). Without either, the child keeps the inherited resources. A
+the parent with `jobflow.resources_invalid`. A table found overlays every
+inherited [alternative](taskmanager.md#alternatives-and-value-domains): named
+labels are replaced, the others kept (`mintime` is never inherited), and
+alternatives the overlay made equal are kept once. A list of tables, of any
+length (for example `[[workflow.runner.resources."relax*"]]`, values as in
+`[workflow.resources]`, domains included) replaces the inherited requirement
+instead. Every resulting alternative is validated before any of the jobs
+ready at that point spawns; an invalid one fails the parent with `jobflow.resources_invalid`.
+Without either, the child keeps the inherited resources. A
 trailing `"*"` row makes every job's resources explicit. jobflow's
 `pass_manager_config` copies a generating job's `manager_config` to the
 dynamic jobs it creates, so name globs remain the way to set those apart.
 
 A child's `maxtime` is capped at the parent attempt's effective `maxtime`, so
 a package whose jobs need long walltimes declares a parent `[workflow.resources]`
-`maxtime` at least as long; the parent's own steps are light. A table whose
-`maxtime` exceeds the parent attempt's appends a run-log warning naming both.
+`maxtime` at least as long; the parent's own steps are light. A table, or an
+alternative of a list, whose own `maxtime` exceeds the parent attempt's appends
+a run-log warning naming both; an inherited `maxtime` is capped silently.
 A table no manager can satisfy (more `procs` or `mem` than any manager offers)
 leaves that child, and so the flow, waiting rather than failed; `httk job why`
 and the census show what it waits for.

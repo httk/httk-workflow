@@ -1258,7 +1258,8 @@ exchange bundle rewrites the client's ids and `claim.pool` before publication
 | `priority` | `0`–`999` | The submitted priority. |
 | `claim` | `{pool, required_capabilities}` | Eligibility labels; pool `default` needs no routing. A pool `exchange-<16 hex>` is an exchange pool (§Adopt). |
 | `retry_policy` | `{maximum_attempts_per_activation?, maximum_total_attempts?, maximum_activations?, retry_on?}` | Budgets (absent is unbounded) and the manager-detected failure codes that are retried. |
-| `resources`, `step_resources` | objects | Requirements per job and per step; `maxtime`/`mintime`/`warntime` are seconds; `gpu_share` is a percentage of one GPU, 0 to 100, excluding a positive `gpus` or `nodes`. |
+| `resources`, `step_resources` | object or array; object of those | Requirements per job and per step: one object, or an array of 2 to 16 distinct objects, the alternatives in preference order. A value is an integer `>= 0` or, except for `nodes`, `gpu_share` and the time labels, a domain: ascending, disjoint, non-adjacent `[min, max]` pairs of integers `>= 1` (at most 32, only the last `max` `null` for open), never exactly one value. `maxtime`/`mintime`/`warntime` are seconds; `gpu_share` is a percentage of one GPU, 0 to 100, excluding a positive `gpus` or `nodes`, or a `gpus` domain, in the same alternative. See [alternatives and value domains](taskmanager.md#alternatives-and-value-domains). |
+| `reselect_resources` (optional) | `false` | Present only as `false`: the first running attempt of each activation pins its resource choice in `state.json` `activation.resource_choice`, and the activation's later attempts run exactly it. |
 | `parameters`, `declarations`, `declared`, `environment` | objects | Workflow inputs and metadata, opaque to the protocol. |
 | `parent` | `{workspace_id, job_id, job_key, placement, activation_id, spawn_id}` or `null` | The spawning job. |
 | `seal_succeeded` | boolean or `null` | Whether a succeeded job is sealed; `null` defers to the `seal.succeeded` setting. |
@@ -1290,10 +1291,10 @@ activation). It is strict except that an absent `job_digest`, `budget_override`,
 | `updated_at` | timestamp | |
 | `owner_id` | owner id or `null` | The last writer. |
 | `phase` | `{kind, attempt_id}` | `kind` is `idle`, `launching` or `running`; `attempt_id` is `null` exactly when `idle`. |
-| `activation` | `{id, step, ordinal, reason}` or `null` | `reason`: `initial`, `advance`, `retry`, `manual_continue`, `override_step` or `join`. |
+| `activation` | `{id, step, ordinal, reason, resource_choice?}` or `null` | `reason`: `initial`, `advance`, `retry`, `manual_continue`, `override_step` or `join`. `resource_choice`, `{alternative, requirement}`, is the pin of a job with `reselect_resources: false`: the declared index and the exact concrete requirement (time labels in seconds) its first running attempt launched with, written with `phase: running`. |
 | `attempt` | `{id, ordinal, reason, previous_attempt_id, started_at, unclean}` or `null` | The current attempt; `started_at` is `null` until a launch enters `launching`. |
 | `counters` | `{activations, attempts_total}` | Budget counters. |
-| `resources` | object or `null` | The dynamic requirement of the activation (from an outcome). |
+| `resources` | object, array or `null` | The dynamic requirement of the activation (from an outcome), in the form of `job.json` `resources`; opaque to the state format and checked by the manager that plans it. |
 | `runner_steps` | list or `null` | Steps an outcome declared; evidence only. |
 | `failure` | failure object or `null` | The current failure (§Outcomes). |
 | `failure_history` | list, at most 16 | The last failures. |
@@ -1384,8 +1385,9 @@ every move. The checks run in this order, and a job that fails one stays in
 3. the job's workflow and the transitive closure of its calls are installed,
    and each package with a build section is built for this platform;
 4. the installed manifest's `requires` is met by the manager's environment;
-5. the effective resource requirement fits the manager's capacity;
-6. the effective `mintime` fits before the manager's drain point.
+5. for some alternative of the effective resource requirement (the pinned one
+   when the activation is pinned), its minimum fits the manager's capacity and
+   its `mintime` fits before the manager's drain point.
 
 A manager acts only on jobs whose directory and `job.json` its own uid owns. It
 claims eligible jobs in priority order within a bounded, resumed window.

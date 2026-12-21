@@ -352,7 +352,7 @@ manager's platform stays `ready` and unclaimed there.
 | `job log JOB...` | print run logs (remote: over the adapter) | `--workspace`, `--limit`, `--json` |
 | `job why JOB...` | explain why jobs are not progressing (remote: over the adapter) | `--workspace`, `--json` |
 | `job precheck` | check pending jobs before they start, without changing the workspace | `--workspace`, `--placement`, `--json` |
-| `job debug JOB` | drive one job to a terminal state in the foreground | `--workspace`, `--start-step`, `--placement`, `--follow-children`, `--timeout`, `--log-level` |
+| `job debug JOB` | drive one job to a terminal state in the foreground | `--workspace`, `--start-step`, `--placement`, `--follow-children`, `--alternative`, `--timeout`, `--log-level` |
 | `job verify JOB...` | verify job seals against their payloads (exit `3` untrusted, `4` unverifiable, `1` invalid); a JOB that is a payload directory (holding `job.json`) is verified where it is, also outside any workspace | `--workspace`, `--content`, `--trusted-key`, `--json` |
 | `httk push [SRC] DST` | move the `ready` jobs (as `job move --tree --state ready`); the omitted SRC is the enclosing or default workspace | `--job`, `--state`, `--step`, `--placement`, `--json`, `-q`/`--quiet`, `--adapter-timeout` |
 | `httk pull SRC [DST]` | move the `succeeded` jobs (as `job move --tree --state succeeded`); the omitted DST is the enclosing or default workspace | `--job`, `--state`, `--step`, `--placement`, `--json`, `-q`/`--quiet`, `--adapter-timeout` |
@@ -729,7 +729,10 @@ httk job debug --workspace WORKSPACE --follow-children PAYLOAD_OR_JOB
 ```
 
 `job debug` exits `0` on success, `3` on failure, and `4` when the job stopped
-without finishing.
+without finishing. `--alternative N` runs the job's resource alternative of
+declared index N at its minimum (default: a pinned activation's, else 0) and
+never pins it; `job why` lists the alternatives, domains and any pin. See
+[alternatives and value domains](taskmanager.md#alternatives-and-value-domains).
 
 `job list --json` returns `format`, `format_version`, `jobs`, and `next_after`.
 Each row has `job_key`, `job_id`, `state`, `step`, `phase`, `placement`,

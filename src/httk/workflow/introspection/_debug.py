@@ -190,8 +190,8 @@ def _debug_capacity(job: JobDefinition, doc: StateDoc | None = None) -> dict[str
     one; ``gpu_share`` is treated as absent."""
 
     levels: list[Mapping[str, Value]] = [
-        job.declared_resources[0],
-        *(declared[0] for declared in job.declared_step_resources.values()),
+        job._declared_resources[0],
+        *(declared[0] for declared in job._declared_step_resources.values()),
     ]
     try:
         stored = None if doc is None else stored_requirement(doc.resources, keep_gpu_share=False)

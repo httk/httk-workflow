@@ -192,6 +192,7 @@ rules.
 | Member | What it is |
 | --- | --- |
 | `a.context` | the immutable identity and restart evidence of this attempt |
+| `a.context.resources`, `a.context.resource_alternative` | the concrete resources this attempt runs with (time labels in seconds) and the index of the [alternative](taskmanager.md#alternatives-and-value-domains) they were chosen from (0 for a single requirement) |
 | `a.step` | the step this attempt runs |
 | `a.payload`, `a.workdir`, `a.workspace`, `a.data` | absolute paths; `a.workdir` is the persistent `run/` and `a.data` is `data/` of the payload, which exists once a transaction put something there |
 | `a.job`, `a.parameters`, `a.parameter(name[, default])` | the job definition and its opaque implementation `parameters` object |
@@ -316,6 +317,15 @@ and the manager publish. `code` is the string a job lists in `retry_on`.
 honours within the job's budgets. The manager records a malformed failure as
 `protocol_error`.
 
+`advance` and `gather` take `resources=`, the next activation's requirement: a
+mapping, or a sequence of 2 to 16 mappings, the
+[alternatives](taskmanager.md#alternatives-and-value-domains) in preference
+order. Time labels are Slurm durations, other values integers or domain text:
+
+```python
+a.advance("relax", resources=[{"procs": "16-64", "maxtime": "24:00:00"}, {"gpus": 1, "procs": 8}])
+```
+
 ### Spawning children
 
 `a.spawn(child, label=..., placement=...)` registers one child job, created
@@ -348,7 +358,12 @@ A `ChildSpec` needs no prepared payload. It synthesizes a complete `job.json`
 from the child's starting step and parameters, and everything else follows
 the spawning job: its installed workflow, claim pool, priority, resources, and
 sealing. A child never inherits `mintime`, and its `maxtime` is capped at the
-spawning attempt's `maxtime`. To start a different workflow, use `a.call`.
+spawning attempt's `maxtime`, in every alternative. `ChildSpec(resources=...)`
+and `step_resources=` take a mapping or a sequence of alternatives as
+`advance` does, and `reselect_resources=False` keeps each activation's first
+running choice ([keeping the first choice](taskmanager.md#keeping-the-first-choice));
+omitted, the spawning job's setting applies. To start a different workflow,
+use `a.call`.
 
 A prepared payload directory is spawned as written, with its `job.json` from
 `protocol.prepare_job_payload`; its workflow must be installed by the time the
