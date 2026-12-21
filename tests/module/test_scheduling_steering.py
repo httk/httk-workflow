@@ -359,16 +359,17 @@ def test_a_stale_or_fabricated_view_is_not_started(tmp_path: Path) -> None:
     algorithm = _Scripted({})
     options = LaunchOptions(environment={"OMP_NUM_THREADS": "1"})
 
-    def start_changed(requirement: Any) -> Callable[[SchedulingInterface], object]:
+    def start_changed(allowed: Any) -> Callable[[SchedulingInterface], object]:
         def step(interface: SchedulingInterface) -> object:
             (job,) = interface.ready_jobs()
-            view: ReadyJob = dataclasses.replace(job, requirement=requirement)
+            alternative = dataclasses.replace(job.alternatives[0], allowed=allowed)
+            view: ReadyJob = dataclasses.replace(job, alternatives=(alternative,))
             return _raising(lambda: interface.start(view, options=options))
 
         return step
 
     with TaskManager(ws, heartbeat_interval=0.01, scheduling=algorithm) as manager:
-        stale = _pass(manager, algorithm, start_changed(MappingProxyType({"procs": 2})))
+        stale = _pass(manager, algorithm, start_changed(MappingProxyType({"procs": ((2, 2),)})))
         assert stale.status == "stale" and find(ws, job_id).state == "ready"
         error = _pass(manager, algorithm, start_changed({"procs": "2"}))
         assert isinstance(error, ValueError) and manager._scheduling_interface.latched is None

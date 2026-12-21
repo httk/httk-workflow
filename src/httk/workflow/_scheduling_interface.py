@@ -15,7 +15,7 @@ from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, get_args
 
-from . import _confine, _kernel, _manager_scheduling, _topology
+from . import _confine, _kernel, _manager_scheduling, _resource_choice, _topology
 from ._allocation import bind_cpus_setting, format_cpulist
 from ._attempt_scope import scope_pids, set_affinity
 from ._launch_protocol import RESERVED_ENVIRONMENT_NAMES
@@ -31,7 +31,17 @@ from ._manager_binding import (
     validate_placement,
 )
 from ._manager_commit import retry_budget_available
-from ._manager_scheduling import ReadyMemo, consumable, current_step, effective_workflow
+from ._manager_scheduling import (
+    Assessment,
+    ReadyMemo,
+    StaleKey,
+    StaticMemo,
+    consumable,
+    current_step,
+    effective_workflow,
+    stale_key,
+)
+from ._resource_model import Alternative
 from .models import placement_text
 from .scheduling import (
     AttemptEnding,
@@ -51,7 +61,9 @@ from .scheduling import (
     PriorityResult,
     ReadyJob,
     RebindResult,
+    ResourceAlternative,
     ResourceBinding,
+    ResourceChoice,
     SchedulingAlgorithm,
     SchedulingError,
     SchedulingInterface,
@@ -77,9 +89,11 @@ _VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 @dataclass(frozen=True)
 class Steering:
-    """The validated explicit binding and launch options of one start.
+    """The validated explicit choice, binding and launch options of one start.
 
-    :param expected: The requirement and ``job.json`` digest they were decided for.
+    :param expected: What they were decided for (see :func:`~httk.workflow._manager_scheduling.stale_key`).
+    :param choice: The explicit choice: the alternative's index and its consumable requirement, or ``None`` for the
+        built-in one.
     :param placement: The explicit placement, or ``None`` for the built-in one.
     :param environment: Extra runner environment variables.
     :param cpus: The launcher's CPU affinity, or ``None``.
@@ -87,7 +101,8 @@ class Steering:
     :param launch_arguments: Arguments appended to the rendered launch prefix.
     """
 
-    expected: tuple[Mapping[str, int], str]
+    expected: StaleKey
+    choice: tuple[int, Mapping[str, int]] | None = None
     placement: Placement | None = None
     environment: Mapping[str, str] = field(default_factory=dict)
     cpus: frozenset[int] | None = None
@@ -125,14 +140,96 @@ def permitted_cpus() -> frozenset[int]:
         return frozenset[int]()
 
 
-def _requirement(job: ReadyJob) -> dict[str, int]:
-    requirement: object = job.requirement
-    if not isinstance(requirement, Mapping) or not all(
-        isinstance(name, str) and isinstance(value, int) and not isinstance(value, bool)
-        for name, value in requirement.items()
+def _integer(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _alternatives(job: ReadyJob) -> list[tuple[Alternative, Blocker | None]]:
+    # The view's alternatives as the engine takes them; a fabricated view's shape errors are the plugin's.
+    alternatives: object = job.alternatives
+    if not isinstance(alternatives, tuple) or not alternatives:
+        raise ValueError(f"a job view's alternatives must be a non-empty tuple: {alternatives!r}")
+    result: list[tuple[Alternative, Blocker | None]] = []
+    for view in alternatives:
+        allowed = view.allowed if isinstance(view, ResourceAlternative) else None
+        if (
+            not isinstance(view, ResourceAlternative)
+            or not _integer(view.index)
+            or not isinstance(allowed, Mapping)
+            or not all(isinstance(name, str) and _domain(pairs) for name, pairs in allowed.items())
+            or not all(value is None or (_integer(value) and value >= 0) for value in _times(view).values())
+        ):
+            raise ValueError(f"a job view's alternative must be a valid ResourceAlternative: {view!r}")
+        times = {name: value for name, value in _times(view).items() if value is not None}
+        result.append((Alternative(view.index, MappingProxyType(dict(allowed)), MappingProxyType(times)), view.blocker))
+    return result
+
+
+def _times(view: ResourceAlternative) -> dict[str, int | None]:
+    return {"maxtime": view.maxtime, "mintime": view.mintime, "warntime": view.warntime}
+
+
+def _domain(pairs: object) -> bool:
+    # Ascending, disjoint (min, max) pairs of non-negative integers, only the last one open.
+    if not isinstance(pairs, tuple) or not pairs:
+        return False
+    previous = -1
+    for index, pair in enumerate(pairs):
+        if not isinstance(pair, tuple) or len(pair) != 2 or not _integer(pair[0]) or pair[0] <= previous:
+            return False
+        low, high = pair
+        if high is None and index == len(pairs) - 1:
+            continue
+        if not _integer(high) or high < low:
+            return False
+        previous = high
+    return True
+
+
+def _eligible(job: ReadyJob) -> list[Alternative]:
+    return [alternative for alternative, blocker in _alternatives(job) if blocker is None]
+
+
+def _choice(job: ReadyJob, choice: object) -> tuple[Alternative, dict[str, int]]:
+    # The unblocked alternative a choice names and its requirement: one allowed value of each of its labels.
+    if not isinstance(choice, ResourceChoice):
+        raise ValueError(f"a choice must be a ResourceChoice: {choice!r}")
+    index = choice.alternative
+    found = [alternative for alternative in _eligible(job) if _integer(index) and alternative.index == index]
+    if not found:
+        raise ValueError(f"a choice must name an unblocked alternative of the job: {index!r}")
+    alternative = found[0]
+    requirement: object = choice.requirement
+    if not isinstance(requirement, Mapping) or set(requirement) != set(alternative.allowed):
+        labels = sorted(alternative.allowed)
+        raise ValueError(f"a choice of alternative {index} must give exactly {labels}: {requirement!r}")
+    chosen = dict(requirement)
+    for name, value in chosen.items():
+        if not _integer(value) or not any(
+            low <= value and (high is None or value <= high) for low, high in alternative.allowed[name]
+        ):
+            raise ValueError(f"a choice of alternative {index} gives {name} a value it does not allow: {value!r}")
+    return alternative, chosen
+
+
+def _view_key(job: ReadyJob) -> StaleKey:
+    # What a start with steering is decided for, read off the view (see stale_key).
+    pin: object = job.pin
+    if pin is not None and (
+        not isinstance(pin, ResourceChoice)
+        or not _integer(pin.alternative)
+        or not isinstance(pin.requirement, Mapping)
+        or not all(isinstance(name, str) and _integer(value) for name, value in pin.requirement.items())
     ):
-        raise ValueError(f"a job view's requirement must map names to integers: {requirement!r}")
-    return dict(requirement)
+        raise ValueError(f"a job view's pin must be a ResourceChoice or None: {pin!r}")
+    activation = None if job.state is None or job.state.activation is None else job.state.activation.get("id")
+    return stale_key(
+        (alternative for alternative, _ in _alternatives(job)),
+        None if pin is None else (pin.alternative, pin.requirement),
+        job.step,
+        activation if isinstance(activation, str) else None,
+        job.definition.digest,
+    )
 
 
 def _cpus(cpus: object, permitted: frozenset[int]) -> frozenset[int]:
@@ -272,6 +369,10 @@ class ManagerSchedulingInterface(SchedulingInterface):
         # The listed reference of each job of the window, by job id.
         self._refs: dict[str, _kernel.JobRef] = {}
         self._fit_memo: dict[tuple[tuple[str, int], ...], bool] = {}
+        # The built-in choice of an alternative now, by its key; cleared with _fit_memo.
+        self._choice_memo: dict[object, dict[str, int] | None] = {}
+        # Whether an alternative's minimum never fits this manager (its static blocker), by its key, for the pass.
+        self._static: StaticMemo = {}
         # The what-if counts and inventory per set of released attempt ids.
         self._what_ifs: dict[frozenset[str], tuple[dict[str, int], Inventory | None]] = {}
         self._changed = False
@@ -319,6 +420,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
             self._pass_thread = None
             self.last_hold = self._hold
             self._window, self._blocked, self._refs, self._fit_memo, self._what_ifs = None, (), {}, {}, {}
+            self._choice_memo, self._static = {}, {}
             self._confinement_held = None
         if self._latched is not None:
             raise self._latched
@@ -648,14 +750,13 @@ class ManagerSchedulingInterface(SchedulingInterface):
                 continue
             job, doc = loaded
             since = self._waiting_since(ref.job_id, doc, ctime, now)
-            requirement, blocker = _manager_scheduling.assess(manager, job, doc)
-            if blocker is not None:
+            assessment = _manager_scheduling.assess(manager, job, doc, self._static)
+            if (blocker := assessment.blocker) is not None:
                 _LOGGER.debug("skipping ready job %s: %s %s", ref.job_key, *blocker)
-                blocked.append(((ref.priority, ref.cursor), _blocked_view(ref, job, doc, blocker)))
+                blocked.append(((ref.priority, ref.cursor), _blocked_view(ref, job, doc, assessment, blocker)))
                 continue
-            assert requirement is not None
             refs_by_id[ref.job_id] = ref
-            jobs.append(_ready_view(ref, job, doc, requirement, since))
+            jobs.append(_ready_view(ref, job, doc, assessment, since))
         manager._ready_memo = memo
         self._blocked = tuple(view for _key, view in sorted(blocked, key=lambda item: item[0]))
         if manager._cursor is None:
@@ -712,24 +813,71 @@ class ManagerSchedulingInterface(SchedulingInterface):
         if loaded is None:
             return None
         job, doc = loaded
-        requirement, blocker = _manager_scheduling.assess(manager, job, doc)
-        if blocker is not None:
-            return blocker
-        assert requirement is not None
-        if self._pass_thread is not None:
+        in_pass = self._pass_thread is not None
+        assessment = _manager_scheduling.assess(manager, job, doc, self._static if in_pass else None)
+        if assessment.blocker is not None:
+            return assessment.blocker
+        if in_pass:
             self._refs[ref.job_id] = ref
-        return _ready_view(ref, job, doc, requirement, self._waiting_since(ref.job_id, doc, ctime, self.now()))
+        return _ready_view(ref, job, doc, assessment, self._waiting_since(ref.job_id, doc, ctime, self.now()))
 
-    def fits(self, job: ReadyJob, *, released: Sequence[LiveAttempt] = ()) -> bool:
-        """Return whether the job's requirement fits the free resources.
+    def choose(
+        self, job: ReadyJob, *, alternative: int | None = None, released: Sequence[LiveAttempt] = ()
+    ) -> ResourceChoice | None:
+        """Return the built-in choice for the job: its first unblocked alternative whose minimum fits, scaled.
 
         :param job: The job.
+        :param alternative: Choose only within this unblocked alternative's index, or ``None`` for any.
         :param released: Answer as if these running attempts had ended.
-        :return: Whether it fits.
+        :return: The choice, or ``None`` when no alternative fits.
+        :raises ValueError: For an index that is not one of the job's unblocked alternatives.
         """
 
         # The plugin's arguments are read outside the guard: a bug there is the plugin's, never latched.
-        return self._fits(dict(job.requirement), frozenset(attempt.attempt_id for attempt in released))
+        candidates = _eligible(job)
+        if alternative is not None:
+            candidates = [item for item in candidates if _integer(alternative) and item.index == alternative]
+            if not candidates:
+                raise ValueError(f"not an unblocked alternative of the job: {alternative!r}")
+        ids = frozenset(attempt.attempt_id for attempt in released)
+        found = self._guarded(lambda: self._choose(candidates, ids))
+        return None if found is None else ResourceChoice(found[0].index, MappingProxyType(found[1]))
+
+    def _choose(
+        self, candidates: Sequence[Alternative], ids: frozenset[str]
+    ) -> tuple[Alternative, dict[str, int]] | None:
+        if ids:
+            return _manager_scheduling.builtin_choice(candidates, *self._what_if(ids))
+        available, inventory = self._what_if(ids)
+        for alternative in candidates:
+            if alternative.key in self._choice_memo:
+                chosen = self._choice_memo[alternative.key]
+            else:
+                chosen = _resource_choice.choose(alternative, available, inventory)
+                if self._pass_thread is not None:
+                    # Memoized within the pass only, until the next start changes the reservations.
+                    self._choice_memo[alternative.key] = chosen
+            if chosen is not None:
+                return alternative, dict(chosen)
+        return None
+
+    def fits(
+        self, job: ReadyJob, choice: ResourceChoice | None = None, *, released: Sequence[LiveAttempt] = ()
+    ) -> bool:
+        """Return whether the job fits the free resources: some unblocked alternative's minimum, or *choice*.
+
+        :param job: The job.
+        :param choice: A choice for the job, or ``None``.
+        :param released: Answer as if these running attempts had ended.
+        :return: Whether it fits.
+        :raises ValueError: For a choice that is not one for the job.
+        """
+
+        # The plugin's arguments are read outside the guard: a bug there is the plugin's, never latched.
+        ids = frozenset(attempt.attempt_id for attempt in released)
+        if choice is not None:
+            return self._fits(_choice(job, choice)[1], ids)
+        return any(self._fits(alternative.minimum, ids) for alternative in _eligible(job))
 
     def _fits(self, requirement: dict[str, int], ids: frozenset[str]) -> bool:
         if ids:
@@ -742,6 +890,12 @@ class ManagerSchedulingInterface(SchedulingInterface):
             # Memoized within the pass only, until the next start changes the reservations.
             self._fit_memo[key] = fits
         return fits
+
+    def _availability_changed(self) -> None:
+        # A start, suspension, resumption, GPU mode change or slot swap changed what is free: forget what fit.
+        self._fit_memo.clear()
+        self._choice_memo.clear()
+        self._what_ifs.clear()
 
     def _what_if(self, released: frozenset[str]) -> tuple[dict[str, int], Inventory | None]:
         # The free counts and inventory as if the released attempts had ended: the manager's own (never changed by
@@ -768,24 +922,41 @@ class ManagerSchedulingInterface(SchedulingInterface):
             self._what_ifs[released] = (available, inventory)
         return available, inventory
 
-    def admissible(self, job: ReadyJob) -> bool:
-        """Return whether :meth:`start` could start the job now: :meth:`has_room` and it fits.
+    def admissible(self, job: ReadyJob, choice: ResourceChoice | None = None) -> bool:
+        """Return whether :meth:`start` could start the job (with *choice*) now: :meth:`has_room` and it fits.
 
         :param job: The job.
+        :param choice: A choice for the job, or ``None``.
         :return: Whether it is admissible.
+        :raises ValueError: For a choice that is not one for the job.
         """
 
-        return self.has_room() and self.fits(job)
+        if choice is not None:
+            _choice(job, choice)
+        return self.has_room() and self.fits(job, choice)
 
-    def default_binding(self, job: ReadyJob, *, released: Sequence[LiveAttempt] = ()) -> ResourceBinding | None:
-        """Return the binding the built-in placement would give the job now.
+    def default_binding(
+        self, job: ReadyJob, choice: ResourceChoice | None = None, *, released: Sequence[LiveAttempt] = ()
+    ) -> ResourceBinding | None:
+        """Return the binding the built-in placement would give the job, with *choice* or the built-in one, now.
 
         :param job: The job.
+        :param choice: A choice for the job, or ``None`` for the built-in one.
         :param released: Answer as if these running attempts had ended.
         :return: The binding, or ``None`` when it does not fit or there is no inventory.
+        :raises ValueError: For a choice that is not one for the job, or none for a job with a label of more than
+            one allowed value.
         """
 
-        requirement = dict(job.requirement)
+        if choice is None:
+            if any(not alternative.fixed for alternative in _eligible(job)):
+                raise ValueError("a job whose alternatives allow more than one value of a label needs a choice")
+            picked = self.choose(job, released=released)
+            if picked is None:
+                return None
+            requirement = dict(picked.requirement)
+        else:
+            requirement = _choice(job, choice)[1]
         ids = frozenset(attempt.attempt_id for attempt in released)
         if self._manager._inventory is None or not self._fits(requirement, ids):
             return None
@@ -815,7 +986,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
             definition=job,
             state=doc,
             reservation=MappingProxyType(reservation),
-            requirement=MappingProxyType(dict(local.resources)),
+            choice=ResourceChoice(local.alternative, MappingProxyType(consumable(local.resources))),
             binding=None if local.placement is None else resource_binding(local.placement),
             started_at=local.started_at,
             elapsed=time.monotonic() - local.started,
@@ -829,6 +1000,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
             stopping=_stop_cause(local),
             requeues_if_stopped=_requeues(local),
             phase="starting" if local.starting else "running",
+            pinned=not job.reselect_resources,
         )
 
     def pids(self, attempt: LiveAttempt) -> tuple[int, ...]:
@@ -871,50 +1043,71 @@ class ManagerSchedulingInterface(SchedulingInterface):
     # -- actions ------------------------------------------------------------------------------------------------------
 
     def start(
-        self, job: ReadyJob, *, binding: ResourceBinding | None = None, options: LaunchOptions | None = None
+        self,
+        job: ReadyJob,
+        *,
+        choice: ResourceChoice | None = None,
+        binding: ResourceBinding | None = None,
+        options: LaunchOptions | None = None,
     ) -> StartResult:
         """Claim the job and launch its next attempt.
 
-        The job is re-assessed once owned and launched if it is still eligible and fits. An explicit *binding* and
-        the *options* are validated before the claim (a binding whose resources are taken now is ``no_room``,
-        unclaimed); once owned, a job whose requirement or ``job.json`` digest differs from the view, or whose
-        binding or environment no longer validates, is released untouched (``stale``).
+        The job is re-assessed once owned and launched with *choice* (if its alternative is still unblocked) or the
+        built-in choice, if it fits. An explicit *choice*, *binding* and the *options* are validated before the
+        claim (a binding whose resources are taken now is ``no_room``, unclaimed); once owned, a job whose
+        alternatives, pin, step, activation or ``job.json`` digest differ from the view, or whose binding or
+        environment no longer validates, is released untouched (``stale``).
 
         :param job: The job.
+        :param choice: The exact choice to launch with, or ``None`` for the built-in one.
         :param binding: The exact node shares to reserve (by their slot and GPU identities), or ``None`` for the
             built-in placement.
         :param options: Launch steering, or ``None``.
         :return: How it ended.
-        :raises ValueError: For a binding or options that cannot apply to the view (see
+        :raises ValueError: For a choice, binding or options that cannot apply to the view (see
             :class:`~httk.workflow.scheduling.LaunchOptions`), or a binding without a node inventory.
         :raises httk.workflow.scheduling.SchedulingError: Outside the algorithm's ``schedule``.
         """
 
         self._mutating("start")
         job_id, placement = job.job_id, PurePosixPath(job.definition.placement)
-        if binding is None and options is None:
+        if choice is None and binding is None and options is None:
             return self._guarded(lambda: self._start(job_id, placement, None))
         # The plugin's arguments are checked outside the guard: their errors are the plugin's, never latched.
-        steering, problem = self._steering(job, binding, options)
+        steering, problem = self._steering(job, choice, binding, options)
         if problem is not None:
             return StartResult("no_room", detail=problem)
         return self._guarded(lambda: self._start(job_id, placement, steering))
 
     def _steering(
-        self, job: ReadyJob, binding: ResourceBinding | None, options: LaunchOptions | None
+        self,
+        job: ReadyJob,
+        choice: ResourceChoice | None,
+        binding: ResourceBinding | None,
+        options: LaunchOptions | None,
     ) -> tuple[Steering, str | None]:
         # The validated steering, and why its binding cannot be reserved now.
-        requirement = _requirement(job)
-        digest = job.definition.digest
+        expected = _view_key(job)
+        eligible = _eligible(job)
+        picked = None if choice is None else _choice(job, choice)
         inventory = self._manager._inventory
         placement = problem = None
         if binding is not None:
             if inventory is None:
                 raise ValueError("explicit bindings need a node inventory")
             placement = _placement_of(inventory, binding)
-            problem = validate_placement(inventory, requirement, placement)
+            if picked is None:
+                if any(not alternative.fixed for alternative in eligible):
+                    raise ValueError("a binding for a job whose alternatives allow more than one value needs a choice")
+                # Those whose minimum fits now first (as choose and so default_binding would), else in order.
+                fitting = self._guarded(
+                    lambda: [item for item in eligible if _manager_scheduling.fits_now(self._manager, item.minimum)]
+                )
+                picked = _matched(inventory, [*fitting, *(item for item in eligible if item not in fitting)], placement)
+            problem = validate_placement(inventory, picked[1], placement)
+        chosen = None if picked is None else (picked[0].index, MappingProxyType(picked[1]))
         if options is None:
-            return Steering((requirement, digest), placement), problem
+            return Steering(expected, chosen, placement), problem
         if not isinstance(options, LaunchOptions):
             raise ValueError(f"options must be LaunchOptions: {options!r}")
         environment = _environment(options.environment)
@@ -924,20 +1117,28 @@ class ManagerSchedulingInterface(SchedulingInterface):
         cpus = None
         if options.cpus is not None:
             cpus = _cpus(options.cpus, permitted_cpus())
-            if self._guarded(lambda: self._slotted(placement, requirement)):
+            if self._guarded(lambda: self._slotted(placement, eligible, None if picked is None else picked[1])):
                 raise ValueError("this binding has CPU slot identities: choose its CPUs through its cpu_slots")
         wrapper = _wrapper(options.wrapper)
         arguments = _words("launch_arguments", options.launch_arguments)
-        steering = Steering((requirement, digest), placement, environment, cpus, wrapper, arguments)
+        steering = Steering(expected, chosen, placement, environment, cpus, wrapper, arguments)
         return steering, problem
 
-    def _slotted(self, placement: Placement | None, requirement: Mapping[str, int]) -> bool:
+    def _slotted(
+        self, placement: Placement | None, eligible: Sequence[Alternative], requirement: Mapping[str, int] | None
+    ) -> bool:
         # Whether the attempt's CPUs on this host have slot identities: the local share of the explicit placement,
-        # or of the built-in one planned now (which the launch reserves unless the job changes, then stale).
+        # or of the built-in one planned now for the choice (which the launch reserves unless the job changes, then
+        # stale).
         manager = self._manager
         if manager._inventory is None:
             return False
         if placement is None:
+            if requirement is None:
+                found = _manager_scheduling.builtin_choice(eligible, manager._available_resources(), manager._inventory)
+                if found is None:
+                    return False
+                requirement = found[1]
             shares = _plan(manager._inventory, requirement)
             if shares is None:
                 return False
@@ -959,8 +1160,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
             ref = _kernel.locate(manager.workspace, job_id, placement_hint=placement, include_owned=False)
             if ref is None or ref.state != "ready":
                 return StartResult("lost", detail="the job is no longer ready")
-        self._fit_memo.clear()
-        self._what_ifs.clear()
+        self._availability_changed()
         before = set(manager._running)
         status, detail = manager._claim_and_start(ref, steering)
         self._changed |= status != "lost"
@@ -1058,8 +1258,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
         if sum(other.suspended for other in manager._running.values()) >= manager.maximum_workers:
             return ControlResult("limit", detail=f"at most {manager.maximum_workers} attempts may be suspended")
         problem = manager._suspend_attempt(local)
-        self._fit_memo.clear()
-        self._what_ifs.clear()
+        self._availability_changed()
         return ControlResult("failed", detail=problem) if problem is not None else ControlResult("done")
 
     def _unsteerable(self, local: "RunningAttempt") -> str | None:
@@ -1114,8 +1313,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
         problem = manager._resume_attempt(local, share)
         if problem is not None:
             return ControlResult("no_room", detail=problem)
-        self._fit_memo.clear()
-        self._what_ifs.clear()
+        self._availability_changed()
         return ControlResult("done")
 
     def set_gpu_mode(self, host: str, gpu_id: str, mode: GpuMode) -> GpuModeResult:
@@ -1151,8 +1349,7 @@ class ManagerSchedulingInterface(SchedulingInterface):
             del free.gpu_mode[gpu_id]
         else:
             free.gpu_mode[gpu_id] = mode
-        self._fit_memo.clear()
-        self._what_ifs.clear()
+        self._availability_changed()
         name = self._manager.scheduling_name
         _LOGGER.info(
             "scheduling algorithm %s set GPU %s of %s from %s to %s",
@@ -1210,10 +1407,25 @@ class ManagerSchedulingInterface(SchedulingInterface):
                 except ValueError as exc:
                     return str(exc)
                 local.placement = Placement((moved,), local.placement.gpu_variable)
-                self._fit_memo.clear()
-                self._what_ifs.clear()
+                self._availability_changed()
         applied, failed, complete = set_affinity(local.process.pid, _marker(local), cpus)
         return RebindResult("applied", applied, failed, complete)
+
+
+def _matched(
+    inventory: Inventory, eligible: Sequence[Alternative], placement: Placement
+) -> tuple[Alternative, dict[str, int]]:
+    # The first fixed alternative (in the caller's order) an explicit placement matches, for a binding given without
+    # a choice.
+    errors: list[ValueError] = []
+    for alternative in eligible:
+        try:
+            validate_placement(inventory, alternative.minimum, placement)
+        except ValueError as exc:
+            errors.append(exc)
+            continue
+        return alternative, alternative.minimum
+    raise errors[0] if errors else ValueError("the job view has no unblocked alternative")
 
 
 def _resumed_share(manager: "TaskManager", local: "RunningAttempt", placement: Placement) -> NodeShare | str:
@@ -1292,7 +1504,9 @@ def _requeues(local: "RunningAttempt") -> bool:
     return "owner_lost" in job.retry_policy.retry_on and doc is not None and retry_budget_available(job, doc)
 
 
-def _blocked_view(ref: _kernel.JobRef, job: "JobDefinition", doc: "StateDoc | None", blocker: Blocker) -> BlockedJob:
+def _blocked_view(
+    ref: _kernel.JobRef, job: "JobDefinition", doc: "StateDoc | None", assessment: Assessment, blocker: Blocker
+) -> BlockedJob:
     return BlockedJob(
         job_id=ref.job_id,
         job_key=ref.job_key,
@@ -1301,6 +1515,22 @@ def _blocked_view(ref: _kernel.JobRef, job: "JobDefinition", doc: "StateDoc | No
         blocker=blocker,
         definition=job,
         state=doc,
+        alternatives=_alternative_views(assessment),
+    )
+
+
+def _alternative_views(assessment: Assessment) -> tuple[ResourceAlternative, ...]:
+    return tuple(
+        ResourceAlternative(
+            index=alternative.index,
+            allowed=alternative.allowed,
+            minimum=MappingProxyType(alternative.minimum),
+            maxtime=alternative.times.get("maxtime"),
+            mintime=alternative.times.get("mintime"),
+            warntime=alternative.times.get("warntime"),
+            blocker=blocker,
+        )
+        for alternative, blocker in zip(assessment.alternatives, assessment.blockers, strict=True)
     )
 
 
@@ -1308,11 +1538,11 @@ def _ready_view(
     ref: _kernel.JobRef,
     job: "JobDefinition",
     doc: "StateDoc | None",
-    requirement: Mapping[str, int],
+    assessment: Assessment,
     since: float,
 ) -> ReadyJob:
     workflow_id, workflow_name = effective_workflow(job, doc)
-    times: dict[str, Any] = {name: requirement.get(name) for name in ("maxtime", "mintime", "warntime")}
+    pin, index = assessment.pin, assessment.pinned_alternative
     return ReadyJob(
         job_id=ref.job_id,
         job_key=ref.job_key,
@@ -1323,10 +1553,8 @@ def _ready_view(
         workflow_id=workflow_id,
         workflow_name=workflow_name,
         step=current_step(job, doc),
-        requirement=MappingProxyType(dict(requirement)),
-        maxtime=times["maxtime"],
-        mintime=times["mintime"],
-        warntime=times["warntime"],
+        alternatives=_alternative_views(assessment),
+        pin=None if pin is None or index is None else ResourceChoice(index, MappingProxyType(consumable(pin))),
         waiting_since=since,
         definition=job,
         state=doc,

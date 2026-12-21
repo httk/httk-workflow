@@ -161,10 +161,10 @@ def test_a_manager_declared_dead_between_its_claim_and_its_launch_launches_nothi
     frozen = TaskManager(ws, heartbeat_interval=0.01)
     real = TaskManager._launch
 
-    def declared_dead_first(self: TaskManager, *arguments: object) -> None:
+    def declared_dead_first(self: TaskManager, *arguments: object, **keywords: object) -> None:
         if self is frozen:
             _declare_dead_and_recover(ws, frozen.manager_id)
-        real(self, *arguments)  # type: ignore[arg-type]
+        real(self, *arguments, **keywords)  # type: ignore[arg-type]
 
     monkeypatch.setattr(TaskManager, "_launch", declared_dead_first)
     with pytest.raises(_kernel.OwnerDeclaredDead):

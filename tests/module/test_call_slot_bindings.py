@@ -284,11 +284,11 @@ def test_a_job_waits_for_its_bound_workflow_not_for_the_default(tmp_path: Path, 
     job, pair, other = _bound_job(tmp_path, workspace)
     _uninstall(workspace, pair)  # only the overridden default is gone: no dependency of this job
     with TaskManager(workspace, heartbeat_interval=0.01) as manager:
-        assert assess(manager, job, None)[1] is None
+        assert assess(manager, job, None).blocker is None
     assert _workflow_problems(workspace, job.workflow_id, job)[1] == []
     _uninstall(workspace, other)
     with TaskManager(workspace, heartbeat_interval=0.01) as manager:
-        blocker = assess(manager, job, None)[1]
+        blocker = assess(manager, job, None).blocker
     assert blocker is not None and blocker[0] == "calls" and f"{other.id} is not installed" in blocker[1]
     assert _workflow_problems(workspace, job.workflow_id, job)[1] == [
         f"called workflow {other.id} is not installed in this workspace; run 'httk workflow install'"
@@ -308,11 +308,13 @@ def test_bindings_must_be_exactly_the_installed_slots(tmp_path: Path, workspace:
                 "the job binds call slots ['forces.dft'], but workflow local:tests.binding.pair has call slots none",
             ),
         ):
-            blocker = assess(manager, job, None)[1]
+            blocker = assess(manager, job, None).blocker
             assert blocker is not None and blocker[0] == "calls" and message in blocker[1]
             assert any(message in problem for problem in _workflow_problems(workspace, job.workflow_id, job)[1])
         # A workflow without slots and a job without bindings: nothing changes.
-        assert assess(manager, JobDefinition.from_mapping(job_mapping(pair, {"start": "succeed"})), None)[1] is None
+        assert (
+            assess(manager, JobDefinition.from_mapping(job_mapping(pair, {"start": "succeed"})), None).blocker is None
+        )
 
 
 # -- workflow switch ------------------------------------------------------------------------------------------------

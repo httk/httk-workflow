@@ -144,6 +144,13 @@ def _mapping_or_none(value: object, name: str) -> Mapping[str, Frozen] | None:
     return value
 
 
+def _requirement_or_none(value: object) -> Mapping[str, Frozen] | tuple[Frozen, ...] | None:
+    # Opaque (December 16 pin): an invalid requirement inside blocks the job when assessed, never its state.
+    if value is None or isinstance(value, (Mapping, tuple)):
+        return value
+    raise FormatError("state.json resources must be an object, an array or null")
+
+
 def _unlocked(value: object) -> Mapping[str, Frozen] | None:
     # {at, operator?, reason?, inherited_from?}: every member a string, at required.
     unlocked = _mapping_or_none(value, "unlocked")
@@ -217,7 +224,8 @@ class StateDoc:
     :param activation: The current activation, or ``None``.
     :param attempt: The current attempt, or ``None``.
     :param counters: ``{activations, attempts_total}``.
-    :param resources: Resources chosen for the job, or ``None``.
+    :param resources: The dynamic requirement the last ``advance`` or ``wait`` outcome declared (an object or a list
+        of alternatives), opaque here: the manager checks it when it assesses the job; or ``None``.
     :param runner_steps: The runner's steps, or ``None``.
     :param failure: The current failure, or ``None``.
     :param failure_history: The last failures (at most 16).
@@ -257,7 +265,7 @@ class StateDoc:
     activation: Mapping[str, Frozen] | None
     attempt: Mapping[str, Frozen] | None
     counters: Mapping[str, Frozen]
-    resources: Mapping[str, Frozen] | None
+    resources: Mapping[str, Frozen] | tuple[Frozen, ...] | None
     runner_steps: tuple[Frozen, ...] | None
     failure: Mapping[str, Frozen] | None
     failure_history: tuple[Mapping[str, Frozen], ...]
@@ -385,7 +393,7 @@ class StateDoc:
             activation=_mapping_or_none(doc["activation"], "activation"),
             attempt=_mapping_or_none(doc["attempt"], "attempt"),
             counters=counters,
-            resources=_mapping_or_none(doc["resources"], "resources"),
+            resources=_requirement_or_none(doc["resources"]),
             runner_steps=runner_steps,
             failure=_mapping_or_none(doc["failure"], "failure"),
             failure_history=_records(doc["failure_history"], "failure_history", _FAILURE_HISTORY_LIMIT),
@@ -514,6 +522,20 @@ class StateDoc:
         }
         counters = {**self.counters, "attempts_total": _count(self.counters, "attempts_total") + 1}
         return self.updated(attempt=attempt, counters=counters)
+
+    def with_resource_choice(self, alternative: int, requirement: Mapping[str, int]) -> Self:
+        """Return the document whose activation pins the resource choice its later attempts keep.
+
+        :param alternative: The index of the chosen alternative in the declared list (0 for a mapping).
+        :param requirement: The concrete requirement the attempt launched with, time labels included.
+        :return: The new document.
+        :raises ValueError: Without a current activation.
+        """
+
+        if self.activation is None:
+            raise ValueError(f"job {self.job_id} has no activation to pin resources for")
+        choice = {"alternative": alternative, "requirement": dict(requirement)}
+        return self.updated(activation={**self.activation, "resource_choice": choice})
 
     def with_phase(self, kind: str, attempt_id: str | None) -> Self:
         """Return the document in phase *kind*; entering ``launching`` stamps the attempt's ``started_at``.

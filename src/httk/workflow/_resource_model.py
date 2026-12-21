@@ -97,11 +97,7 @@ def validate_requirement(value: object, name: str) -> Declared:
     :raises RequirementError: If the shape, a label, a value or a per-alternative rule is invalid.
     """
 
-    if isinstance(value, Mapping):
-        return _declared([_alternative(value, name)], name)
-    if not isinstance(value, (list, tuple)) or not 2 <= len(value) <= MAXIMUM_ALTERNATIVES:
-        raise RequirementError(f"{name} must be an object or a list of 2 to {MAXIMUM_ALTERNATIVES} objects")
-    return _declared([_alternative(item, f"{name}[{i}]") for i, item in enumerate(value)], name)
+    return _protocol(value, name, ordered_times=True)
 
 
 def validate_stored_requirement(value: object, name: str) -> Declared:
@@ -114,11 +110,38 @@ def validate_stored_requirement(value: object, name: str) -> Declared:
     :raises RequirementError: If the shape, a label, a value or a per-alternative rule is invalid.
     """
 
-    if isinstance(value, Mapping):
-        return _declared([_alternative(value, name, ordered_times=False)], name)
-    if not isinstance(value, (list, tuple)) or not 2 <= len(value) <= MAXIMUM_ALTERNATIVES:
-        raise RequirementError(f"{name} must be an object or a list of 2 to {MAXIMUM_ALTERNATIVES} objects")
-    return _declared([_alternative(item, f"{name}[{i}]", ordered_times=False) for i, item in enumerate(value)], name)
+    return _protocol(value, name, ordered_times=False)
+
+
+def _protocol(value: object, name: str, *, ordered_times: bool) -> Declared:
+    # A protocol requirement. An error blocks on gpu_sharing whenever any gpu_share is invalid or excluded, whatever
+    # else is wrong and in whichever key order.
+    try:
+        if isinstance(value, Mapping):
+            return _declared([_alternative(value, name, ordered_times=ordered_times)], name)
+        if not isinstance(value, (list, tuple)) or not 2 <= len(value) <= MAXIMUM_ALTERNATIVES:
+            raise RequirementError(f"{name} must be an object or a list of 2 to {MAXIMUM_ALTERNATIVES} objects")
+        return _declared(
+            [_alternative(item, f"{name}[{i}]", ordered_times=ordered_times) for i, item in enumerate(value)], name
+        )
+    except RequirementError as exc:
+        exc.kind = "gpu_sharing" if _share_problem(value) else "resources"
+        raise
+
+
+def _share_problem(value: object) -> bool:
+    # Whether an alternative's gpu_share is not an integer from 0 to 100, or is positive beside a gpus or nodes
+    # other than 0.
+    items = (value,) if isinstance(value, Mapping) else value if isinstance(value, (list, tuple)) else ()
+    for item in items:
+        if not isinstance(item, Mapping) or "gpu_share" not in item:
+            continue
+        share = item["gpu_share"]
+        if isinstance(share, bool) or not isinstance(share, int) or not 0 <= share <= 100:
+            return True
+        if share and any(item.get(name, 0) != 0 for name in ("gpus", "nodes")):
+            return True
+    return False
 
 
 def normalize_requirement(value: object, name: str) -> Declared:
@@ -221,8 +244,7 @@ def resolve_levels(
     (none with *whole_nodes* and ``nodes >= 1``); a ``gpu_share`` of 0 is left out. Each time label resolves through
     the levels with the selected level replaced by the alternative: an unselected list contributes a value every one
     of its alternatives declares, else for ``maxtime`` only the largest one declared. A ``mintime`` above the
-    ``maxtime`` is clamped to it. For mapping-only levels this is
-    :func:`~httk.workflow._manager_scheduling.effective_requirement`.
+    ``maxtime`` is clamped to it. For mapping-only levels this is the single requirement of the mapping form.
 
     :param levels: The validated frame, step and job requirements, each ``None`` when absent.
     :param capacity: The manager's capacity.

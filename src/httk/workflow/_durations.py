@@ -6,7 +6,8 @@ a bare number is never ambiguous between seconds and minutes.
 """
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from typing import cast
 
 TIME_RESOURCES: frozenset[str] = frozenset({"maxtime", "mintime", "warntime"})
 
@@ -145,29 +146,35 @@ def effective_time_limit(settings: Mapping[str, object], requested: str | None) 
     return format_duration(seconds)
 
 
-def cap_maxtime(
-    resources: Mapping[str, int],
-    step_resources: Mapping[str, Mapping[str, int]],
+def cap_maxtime[R: Mapping[str, object] | Sequence[Mapping[str, object]]](
+    resources: R,
+    step_resources: Mapping[str, R],
     cap: int | None,
-) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
+) -> tuple[R, dict[str, R]]:
     """Clamp a child job's ``maxtime`` requirements to its parent's *cap*.
 
-    The job-level requirement always ends with ``maxtime`` at most *cap*; a
-    step-level requirement is clamped only when it declares ``maxtime``. A
-    ``mintime`` above a clamped ``maxtime`` in the same mapping is lowered to it.
+    A requirement is one mapping or a list of alternatives; each alternative is clamped as a mapping is. The
+    job-level requirement always ends with ``maxtime`` at most *cap*; a step-level requirement is clamped only where
+    it declares ``maxtime``. A ``mintime`` above a clamped ``maxtime`` in the same mapping is lowered to it.
 
     :param resources: The child's job-level requirement in protocol seconds.
     :param step_resources: The child's per-step requirements in protocol seconds.
     :param cap: The parent attempt's effective ``maxtime``, or ``None`` for no cap.
-    :return: The capped job-level and per-step requirements.
+    :return: The capped job-level and per-step requirements, in the forms given.
     """
 
-    def clamp(mapping: Mapping[str, int], always: bool) -> dict[str, int]:
+    def clamp(mapping: Mapping[str, object], always: bool) -> dict[str, object]:
         result = dict(mapping)
-        if cap is not None and (always or "maxtime" in result):
-            result["maxtime"] = min(result.get("maxtime", cap), cap)
-            if result.get("mintime", 0) > result["maxtime"]:
-                result["mintime"] = result["maxtime"]
+        maxtime, mintime = result.get("maxtime", cap), result.get("mintime", 0)
+        if cap is not None and (always or "maxtime" in result) and isinstance(maxtime, int):
+            result["maxtime"] = capped = min(maxtime, cap)
+            if isinstance(mintime, int) and mintime > capped:
+                result["mintime"] = capped
         return result
 
-    return clamp(resources, True), {step: clamp(mapping, False) for step, mapping in step_resources.items()}
+    def requirement(value: R, always: bool) -> R:
+        if isinstance(value, Mapping):
+            return cast(R, clamp(value, always))
+        return cast(R, [clamp(item, always) for item in value])
+
+    return requirement(resources, True), {step: requirement(value, False) for step, value in step_resources.items()}

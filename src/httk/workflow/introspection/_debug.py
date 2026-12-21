@@ -10,7 +10,8 @@ from .. import _fs, _joins, _kernel
 from .._durations import TIME_RESOURCES
 from .._job import JobDefinition
 from .._kernel import JobRef
-from .._manager_scheduling import effective_workflow
+from .._manager_scheduling import effective_workflow, resource_pin, without_gpu_share
+from .._resource_model import RequirementError, Value, validate_stored_requirement
 from .._state import TERMINAL_STATES, StateDoc
 from ..errors import WorkflowError
 from ..models import LOGS_DIRECTORY, normalize_placement, placement_text, validate_step
@@ -163,17 +164,34 @@ def _print_line(line: str) -> None:
     print(line, flush=True)
 
 
-def _debug_capacity(job: JobDefinition, dynamic: Mapping[str, object] | None = None) -> dict[str, int]:
-    """Return capacity sufficient for every declared consumable requirement of *job*; ``gpu_share`` is treated as
-    absent."""
+def _debug_capacity(job: JobDefinition, doc: StateDoc | None = None) -> dict[str, int]:
+    """Return capacity sufficient for the minimum of the first alternative of every declared requirement of *job*
+    (the opaque stored one of *doc* included when it is valid) and for its activation's pin, when it has a valid
+    one; ``gpu_share`` is treated as absent."""
 
+    levels: list[Mapping[str, Value]] = [
+        job.declared_resources[0],
+        *(declared[0] for declared in job.declared_step_resources.values()),
+    ]
+    try:
+        if doc is not None and doc.resources is not None:
+            levels.append(validate_stored_requirement(without_gpu_share(doc.resources), "resources")[0])
+    except RequirementError:
+        # The manager reports it as the job's blocker.
+        pass
+    try:
+        pin = resource_pin(job, doc)
+    except RequirementError:
+        pin = None
+    if pin is not None:
+        # The pinned requirement runs exactly (job debug never writes a pin, but honours one).
+        levels.append(pin[1])
     capacity: dict[str, int] = {}
-    for requirement in (job.resources, *job.step_resources.values(), dynamic or {}):
-        if not isinstance(requirement, Mapping):
-            continue
-        for name, value in requirement.items():
-            if name not in TIME_RESOURCES and name != "gpu_share" and isinstance(value, int):
-                capacity[name] = max(capacity.get(name, 0), max(1, value))
+    for level in levels:
+        for name, value in level.items():
+            if name not in TIME_RESOURCES and name != "gpu_share":
+                least = value if isinstance(value, int) else value[0][0]
+                capacity[name] = max(capacity.get(name, 0), max(1, least))
     return capacity
 
 
@@ -250,7 +268,7 @@ def _drive(
                 return current
             if current.state == "ready":
                 # This single-job foreground manager sizes its capacity to the job's latest dynamic resources.
-                manager.resources = _debug_capacity(job, None if doc is None else doc.resources)
+                manager.resources = _debug_capacity(job, doc)
                 manager._claim_and_launch(current)
             elif current.state == "waiting":
                 if not follow_children:

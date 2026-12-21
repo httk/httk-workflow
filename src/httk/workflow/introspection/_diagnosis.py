@@ -20,6 +20,7 @@ from .._job import JobDefinition
 from .._kernel import OWNED, JobRef, OwnerRecord
 from .._manager_commit import attempt_budget_failure
 from .._manager_scheduling import binding_problem, bound_workflows, effective_workflow, unmet_job_requirements
+from .._resource_model import resolve_levels
 from .._state import TERMINAL_STATES, StateDoc
 from .._util import timestamp_seconds
 from ..errors import FormatError, RunnerResolutionError, WorkflowError
@@ -281,14 +282,14 @@ def manager_refusals(
     if placement is not None and record.placement_prefixes and not _placement_covered(record, placement):
         reasons.append(f"does not scan placement {placement} (restricted to {','.join(record.placement_prefixes)})")
     if job is not None and record.end_time is not None:
-        # ponytail: reads the initial step's mintime, then the job's; a job past its first step may need another.
-        step = job.step_resources.get(job.initial_step)
-        mintime = step.get("mintime") if isinstance(step, Mapping) else None
-        mintime = job.resources.get("mintime", 0) if mintime is None else mintime
+        # ponytail: reads the initial step's and the job's declarations, without the frame or a pin; a job past its
+        # first step may need another. Any alternative whose mintime fits will do.
+        declared = (job.declared_step_resources.get(job.initial_step), job.declared_resources)
+        mintime = min(alternative.times.get("mintime", 0) for alternative in resolve_levels(declared, {}, 1))
         left = record.end_time - time.time()
         if left <= 0:
             reasons.append("its allocation has ended")
-        elif isinstance(mintime, int) and mintime > left:
+        elif mintime > left:
             reasons.append(
                 f"its allocation ends in {format_duration(int(left))}; the job needs mintime {format_duration(mintime)}"
             )

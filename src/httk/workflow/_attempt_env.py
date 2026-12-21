@@ -25,6 +25,17 @@ def _setting_variable_name(key: str) -> str:
     return "HTTK_" + key.upper().replace(".", "_")
 
 
+def resources_text(resources: Mapping[str, int]) -> str:
+    """Return a concrete requirement as ``HTTK_WORKFLOW_RESOURCES`` carries it: sorted ``name=value`` pairs joined by
+    ``,``, time labels in seconds, empty without labels.
+
+    :param resources: The requirement.
+    :return: The text.
+    """
+
+    return ",".join(f"{name}={value}" for name, value in sorted(resources.items()))
+
+
 def attempt_context(
     *,
     workspace_id: str,
@@ -49,6 +60,7 @@ def attempt_context(
     stop_warning: int | None,
     binding: Mapping[str, Any] | None,
     workflow: Mapping[str, str],
+    resource_alternative: int = 0,
 ) -> dict[str, object]:
     """Return the attempt context document a runner reads from ``HTTK_WORKFLOW_CONTEXT``.
 
@@ -69,12 +81,14 @@ def attempt_context(
     :param activation_reason: Why the activation started.
     :param durable: The workspace durability mode.
     :param settings: The effective workspace settings.
-    :param resources: The attempt's resource reservation.
+    :param resources: The attempt's concrete resource requirement, time labels included.
     :param deadline: The epoch second the attempt must finish by, or ``None``.
     :param stop_warning: The epoch second the attempt should wind down from, or ``None``.
     :param binding: The context binding, or ``None`` for an attempt without a placement.
     :param workflow: The launched installation's ``{id, name}``: the job's effective workflow, which spawned
         children and calls follow.
+    :param resource_alternative: The index of the declared alternative *resources* is the choice of (0 for a single
+        requirement).
     :return: The context mapping.
     """
 
@@ -108,6 +122,7 @@ def attempt_context(
         # parameters → environment → workspace → default resolution.
         "settings": settings,
         "resources": dict(resources),
+        "resource_alternative": resource_alternative,
         "deadline": deadline,
         "stop_warning": stop_warning,
         **({} if binding is None else {"binding": binding}),
@@ -194,6 +209,10 @@ def runner_environment(
             "HTTK_WORKFLOW_DURABLE": "1" if durable else "0",
             "HTTK_WORKFLOW_ATTEMPT_REASON": str(context["attempt_reason"]),
             "HTTK_WORKFLOW_STEP": str(context["step"]),
+            # The finalized choice, for runners that do not parse the context; manager-owned like every
+            # HTTK_WORKFLOW_ name (settings and launch options cannot set them).
+            "HTTK_WORKFLOW_RESOURCES": resources_text(context.get("resources") or {}),
+            "HTTK_WORKFLOW_RESOURCE_ALTERNATIVE": str(context.get("resource_alternative", 0)),
             "HTTK_WORKFLOW_PYTHON": sys.executable,
             "HTTK_WORKFLOW_BASH_API": str(_LANGUAGES / "bash" / "httk-workflow.sh"),
             "HTTK_WORKFLOW_LANGUAGES_DIR": str(_LANGUAGES),

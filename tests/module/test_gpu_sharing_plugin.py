@@ -102,7 +102,7 @@ def _gpu_nodes(kind: str = "host") -> Allocation:
 
 
 def _whole(interface: SchedulingInterface) -> ReadyJob:
-    return next(job for job in interface.ready_jobs() if job.requirement.get("gpus"))
+    return next(job for job in interface.ready_jobs() if job.alternatives[0].minimum.get("gpus"))
 
 
 def test_nodes_list_every_gpu_in_allocation_order_with_its_use(
@@ -327,7 +327,7 @@ def test_eligibility_ignores_modes_and_what_ifs_keep_them(
         started = _pass(
             manager,
             algorithm,
-            lambda i: i.start(next(job for job in i.ready_jobs() if not job.requirement.get("gpus"))),
+            lambda i: i.start(next(job for job in i.ready_jobs() if not job.alternatives[0].minimum.get("gpus"))),
         )
         assert started.status == "started"
         campaign.seen(manager, "cpu")

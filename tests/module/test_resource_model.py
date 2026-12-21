@@ -2,12 +2,12 @@
 
 import random
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
 from conftest import TestProfile as _TestProfile
-from httk.workflow._manager_scheduling import effective_requirement
+from httk.workflow._durations import TIME_RESOURCES
 from httk.workflow._resource_model import (
     Alternative,
     Declared,
@@ -331,6 +331,34 @@ def _random_mapping(rng: random.Random, kind: str) -> dict[str, int] | None:
     return result
 
 
+def _effective_requirement(
+    job: Any, doc: Any, capacity: dict[str, int], maximum_workers: int, *, whole_nodes: bool, keep_gpu_share: bool
+) -> dict[str, int]:
+    # The mapping-only resolution the manager used before alternatives (verbatim but for the frozen-value reads).
+    candidates: list[object] = [None if doc is None else doc.resources, job.step_resources.get("run"), job.resources]
+    levels = [mapping for mapping in candidates if isinstance(mapping, dict)]
+    selected = next(mapping for mapping in (*levels, {}) if not mapping or mapping.keys() - TIME_RESOURCES)
+    requirement = {name: value for name, value in selected.items() if name not in TIME_RESOURCES}
+    if not keep_gpu_share or requirement.get("gpu_share") == 0:
+        requirement.pop("gpu_share", None)
+    for name in ("procs", "mem"):
+        if whole_nodes and requirement.get("nodes", 0) >= 1:
+            break
+        if name in capacity and name not in requirement:
+            share = capacity[name] // maximum_workers
+            if share == 0 and capacity[name] > 0:
+                share = capacity[name]
+            requirement[name] = share
+    times: dict[str, int] = {}
+    for name in sorted(TIME_RESOURCES):
+        found = next((mapping[name] for mapping in levels if name in mapping), None)
+        if found is not None:
+            times[name] = found
+    if "maxtime" in times and times.get("mintime", 0) > times["maxtime"]:
+        times["mintime"] = times["maxtime"]
+    return requirement | times
+
+
 def test_resolution_matches_effective_requirement(test_profile: _TestProfile) -> None:
     rng = random.Random(20261221)
     kinds = ("none", "empty", "time", "consumable")
@@ -344,8 +372,8 @@ def test_resolution_matches_effective_requirement(test_profile: _TestProfile) ->
             resources=job_level, step_resources={} if step is None else {"run": step}, initial_step="run"
         )
         doc = None if frame is None and rng.random() < 0.5 else SimpleNamespace(activation=None, resources=frame)
-        expected = effective_requirement(
-            cast(Any, job), cast(Any, doc), capacity, workers, whole_nodes=whole_nodes, keep_gpu_share=keep_gpu_share
+        expected = _effective_requirement(
+            job, doc, capacity, workers, whole_nodes=whole_nodes, keep_gpu_share=keep_gpu_share
         )
         levels = [
             None if frame is None else validate_stored_requirement(frame, "frame"),

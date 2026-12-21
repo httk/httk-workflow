@@ -353,7 +353,7 @@ def test_a_default_binding_of_a_share_starts_it_explicitly(tmp_path: Path) -> No
         assert binding is not None and status == "started" and attempt is not None
         (node,) = binding.nodes
         assert (node.gpu_share, node.gpus, node.gpu_ids, binding.gpu_variable) == (25, 0, ("0",), CUDA)
-        assert attempt.binding == binding and dict(attempt.requirement)["gpu_share"] == 25
+        assert attempt.binding == binding and dict(attempt.choice.requirement)["gpu_share"] == 25
         assert manager._inventory is not None and manager._inventory.nodes[0].share_used == {"0": 25}
         # A what-if copy as if the share had ended: its MPS daemons stop too, the modes and health stay.
         live = manager._inventory.nodes[0]

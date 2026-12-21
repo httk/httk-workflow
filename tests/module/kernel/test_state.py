@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -85,7 +86,7 @@ def test_document_is_immutable_all_the_way_down() -> None:
     assert isinstance(doc.runner_steps, tuple)
     exported = doc.as_mapping()
     exported["resources"]["cores"] = 99  # type: ignore[index]
-    assert doc.resources is not None and doc.resources["cores"] == 4
+    assert isinstance(doc.resources, Mapping) and doc.resources["cores"] == 4
 
 
 @pytest.mark.parametrize(

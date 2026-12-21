@@ -228,8 +228,10 @@ class JobSpec:
                 **{name: limit for name, limit in limits.items() if limit is not None},
                 "retry_on": list(self.retry_on),
             },
-            "resources": dict(self.resources),
-            "step_resources": {step: dict(value) for step, value in self.step_resources.items()},
+            # ponytail: a list of alternatives (inherited by a ChildSpec) passes through as is, validated by
+            # JobDefinition below; JobSpec's typing and authoring of alternatives are phase 3.
+            "resources": _requirement(self.resources),
+            "step_resources": {step: _requirement(value) for step, value in self.step_resources.items()},
             "parameters": dict(self.parameters),
             "declarations": {name: dict(value) for name, value in self.declarations.items()},
             "declared": dict(self.declared),
@@ -243,6 +245,11 @@ class JobSpec:
             **({"embedded": self.embedded} if self.embedded is not None else {}),
         }
         return JobDefinition.from_mapping(mapping).as_mapping()
+
+
+def _requirement(value: object) -> object:
+    # A requirement as job.json takes it: a mapping copied, anything else (a list of alternatives) as is.
+    return dict(value) if isinstance(value, Mapping) else value
 
 
 def _staged_path(entry: object) -> str:

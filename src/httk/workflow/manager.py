@@ -157,6 +157,15 @@ _SHARING_REMEDIES = {
     "quarantined": "restore the health of the GPUs the jobs need",
 }
 
+#: The ``resources`` blockers that name no label: a pin that never fits here, and an invalid stored requirement or pin.
+_RESOURCE_REASONS = {
+    "pinned": (
+        "the resources their activation pinned",
+        "pause such a job, then override_step to the step (its next activation chooses resources afresh)",
+    ),
+    "invalid": ("valid stored resources", "fix the jobs whose stored resources or resource pin are invalid"),
+}
+
 _ENROLLED_MESSAGE = (
     "this workspace has the exchange extension enabled (WORKSPACE/exchange is written by clients), so every "
     "manager on it must confine its attempts: set manager.confine=bwrap as a workspace setting or pin it with "
@@ -211,7 +220,9 @@ class WorkCensus:
     invalid stored ``gpu_share``; or GPU health that
     keeps a requirement fitting idle nodes from fitting: ``unavailable`` or
     ``quarantined``),
-    ``resources``, ``time`` (a ``mintime`` beyond the time left
+    ``resources`` (a label no alternative's minimum fits here, ``pinned`` for an activation whose pinned
+    requirement never fits here, or ``invalid`` for an invalid stored requirement or pin), ``time`` (a ``mintime``
+    beyond the time left
     before this manager's drain start, or ``drain_point`` once it has passed),
     ``confinement``, or ``scheduling`` (the scheduling algorithm withholds them,
     by the reason it declared, while nothing runs) — mapping each requirement to
@@ -266,7 +277,7 @@ class WorkCensus:
             for name, count in sorted(self.ready_blocked.get(kind, {}).items()):
                 label = {
                     "gpu_sharing": f"GPU {'health' if name in _HEALTH_REASONS else 'sharing'} {name}",
-                    "resources": f"resource={name}",
+                    "resources": f"resource={name}" if name not in _RESOURCE_REASONS else f"resources {name}",
                     "requirements": f"requires {name}",
                     "calls": name,
                     "time": "past the drain point" if name == "drain_point" else f"{name} beyond the time left",
@@ -323,15 +334,17 @@ class WorkCensus:
 
         pools = sorted(self.ready_blocked.get("pool", {}))
         capabilities = sorted(self.ready_blocked.get("capability", {}))
-        resources = sorted(self.ready_blocked.get("resources", {}))
+        blocked_resources = self.ready_blocked.get("resources", {})
+        resources = sorted(name for name in blocked_resources if name not in _RESOURCE_REASONS)
+        reasons = sorted(name for name in blocked_resources if name in _RESOURCE_REASONS)
         requirements = sorted(self.ready_blocked.get("requirements", {}))
         calls = sorted(self.ready_blocked.get("calls", {}))
         sharing = sorted(self.ready_blocked.get("gpu_sharing", {}))
         time_advice = self.time_advice()
         timed = time_advice is not None
-        if not (pools or capabilities or resources or requirements or calls or sharing):
+        if not (pools or capabilities or resources or reasons or requirements or calls or sharing):
             return time_advice
-        if resources and not (pools or capabilities or requirements or calls or sharing or timed):
+        if resources and not (pools or capabilities or reasons or requirements or calls or sharing or timed):
             count = sum(self.ready_blocked["resources"].values())
             names = ", ".join(f"`{name}`" for name in resources)
             resource_flags = " ".join(f"--worker-resource {name} COUNT" for name in resources)
@@ -353,6 +366,9 @@ class WorkCensus:
             flags += [f"--worker-resource {name} COUNT" for name in resources]
         if flags:
             remedies.append("start a manager with " + " ".join(flags))
+        for name in reasons:
+            lacks.append(_RESOURCE_REASONS[name][0])
+            remedies.append(_RESOURCE_REASONS[name][1])
         if requirements:
             lacks.append("the job requirement(s) " + "; ".join(requirements))
             remedies.append(
@@ -444,6 +460,7 @@ class RunningAttempt:
     :param suspension_checks: How many ticks checked the suspended scope (it is rescanned every tenth).
     :param mps_frozen: The processes of its scope a stop stopped to detach its GPU share's MPS clients, with their
         start ticks, until the stop signal has been sent.
+    :param alternative: The index of the declared alternative *resources* is the concrete choice of.
     """
 
     owned: OwnedJob
@@ -472,6 +489,7 @@ class RunningAttempt:
     stopped: Recorded = ()
     suspension_checks: int = 0
     mps_frozen: Recorded = ()
+    alternative: int = 0
 
     def __repr__(self) -> str:
         return f"RunningAttempt(attempt_id={self.attempt_id!r}, pid={self.process.pid})"
@@ -2253,11 +2271,10 @@ class TaskManager:
         """Claim one ready job, reconcile it and launch its attempt while it is still eligible, saying how it ended
         (and why, when there is a detail).
 
-        With *steering* (an explicit binding or launch options, decided for the requirement and ``job.json`` digest
-        it expects), an owned job whose effective requirement or digest differs is released untouched (``stale``).
+        With *steering* (an explicit choice, binding or launch options, decided for the job as its
+        :class:`~httk.workflow._manager_scheduling.StaleKey` records), an owned job that differs is released
+        untouched (``stale``).
         """
-
-        expected = None if steering is None else steering.expected
 
         try:
             owned = _kernel.claim(self.workspace, self.owner, ref)
@@ -2268,28 +2285,13 @@ class TaskManager:
             if reconciled is None:
                 return "consumed", None
             job, doc = reconciled
-            requirement, blocker = _manager_scheduling.assess(self, job, doc)
-            status: StartStatus | None = (
-                "ineligible"
-                if requirement is None
-                else "stale"
-                if expected is not None and (requirement != dict(expected[0]) or job.digest != expected[1])
-                else "no_room"
-                if not (
-                    # An explicit placement is checked against the inventory by _launch; the counts it does not
-                    # place are checked here.
-                    _manager_scheduling.fits_free(self._available_resources(), None, requirement)
-                    if steering is not None and steering.placement is not None
-                    else _manager_scheduling.fits_now(self, requirement)
-                )
-                else None
-            )
-            if status is not None:
-                _LOGGER.debug("returning %s: no longer eligible here (%s)", owned.job_key, blocker or status)
+            assessment = _manager_scheduling.assess(self, job, doc)
+            status, launch = self._launch_choice(assessment, job, doc, steering)
+            if launch is None:
+                _LOGGER.debug("returning %s: no longer eligible here (%s)", owned.job_key, assessment.blocker or status)
                 self._release(owned, doc, Release(owned.from_state, owned.from_priority))
                 return status, None
-            assert requirement is not None
-            return self._launch(owned, job, doc, requirement, steering)
+            return self._launch(owned, job, doc, launch[1], steering, alternative=launch[0])
         except _kernel.OwnerLost:
             raise
         except (WorkflowError, OSError) as exc:
@@ -2300,6 +2302,45 @@ class TaskManager:
                 f"claim:{ref.job_key}", f"cannot claim or launch {ref.job_key}: {exc}", {"event": "claim_error"}
             )
         return "consumed", None
+
+    def _launch_choice(
+        self,
+        assessment: _manager_scheduling.Assessment,
+        job: JobDefinition,
+        doc: StateDoc,
+        steering: Steering | None,
+    ) -> tuple[StartStatus, tuple[int, dict[str, int]] | None]:
+        """Return the owned job's concrete choice (the alternative's index and the requirement it launches with,
+        time labels included), or why it does not launch: ``ineligible`` (no alternative, or not the chosen one,
+        is eligible), ``stale`` or ``no_room``, in that precedence."""
+
+        explicit = None if steering is None else steering.choice
+        if explicit is None:
+            candidates = assessment.eligible
+        else:
+            candidates = tuple(item for item in assessment.eligible if item.index == explicit[0])
+        if not candidates:
+            return "ineligible", None
+        if steering is not None:
+            key = _manager_scheduling.assessment_key(assessment, job, doc)
+            if steering.expected.activation_id is None:
+                # The first claim creates the activation: that alone is no change.
+                key = key._replace(activation_id=None)
+            if key != steering.expected:
+                return "stale", None
+        available = self._available_resources()
+        if explicit is not None:
+            # An explicit placement (a binding always comes with a choice) is checked against the inventory by
+            # _launch; the counts it does not place are checked here.
+            assert steering is not None
+            placed = None if steering.placement is not None else self._inventory
+            fits = _manager_scheduling.fits_free(available, placed, explicit[1])
+            chosen = (candidates[0], dict(explicit[1])) if fits else None
+        else:
+            chosen = _manager_scheduling.builtin_choice(candidates, available, self._inventory)
+        if chosen is None:
+            return "no_room", None
+        return "started", (chosen[0].index, chosen[1] | dict(chosen[0].times))
 
     def _claim_and_reprioritize(
         self, ref: _kernel.JobRef, priority: int
@@ -2334,8 +2375,11 @@ class TaskManager:
         doc: StateDoc,
         requirement: Mapping[str, int],
         steering: Steering | None = None,
+        *,
+        alternative: int = 0,
     ) -> tuple[StartStatus, str | None]:
-        """Launch the job's next attempt, or return the job when a host condition holds it back (with a detail).
+        """Launch the job's next attempt with *requirement*, the concrete choice of the declared *alternative*, or
+        return the job when a host condition holds it back (with a detail).
 
         Steering that no longer applies (its placement no longer matches the requirement, or confinement now
         drops its environment) returns the job untouched (``stale``); an explicit placement whose resources are
@@ -2415,7 +2459,10 @@ class TaskManager:
                     return "held", f"GPU {gpu}: {failure}"
                 self._mps.held(owned.job_id, waiting.path, requirement)
                 return "held", f"starting MPS for GPU {gpu}"
-            return self._start_attempt(owned, job, doc, requirement, settings, checked, placement, steering), None
+            started = self._start_attempt(
+                owned, job, doc, requirement, settings, checked, placement, steering, alternative=alternative
+            )
+            return started, None
         finally:
             # From before its gate opens an attempt's record owns the placement, released when it is reaped.
             if all(local.placement is not placement for local in self._running.values()):
@@ -2458,6 +2505,8 @@ class TaskManager:
         checked: _Confinement,
         placement: Placement | None,
         steering: Steering | None = None,
+        *,
+        alternative: int = 0,
     ) -> Literal["started", "budget_exhausted", "launch_failed", "vetoed"]:
         """The launch sequence of plan §7.7: phase launching, attempt directory, launch record, gated start, the
         algorithm's ``attempt_starting``, phase running, ``begin_attempt``, open gate. Returns whether the attempt
@@ -2624,6 +2673,7 @@ class TaskManager:
                 durable=self.workspace.durable,
                 settings=settings,
                 resources=requirement,
+                resource_alternative=alternative,
                 deadline=deadline,
                 stop_warning=stop_warning,
                 binding=binding,
@@ -2704,12 +2754,17 @@ class TaskManager:
                 stop_warning=stop_warning,
                 launch=None if binding is None or "launch" not in binding else tuple(binding["launch"]),
                 starting=True,
+                alternative=alternative,
             )
             self._running[attempt_id] = local
             if (refusal := self._scheduling_interface.attempt_starting(local)) is not None:
                 raise _Vetoed(refusal)
             self.owner.check_alive()
-            doc = self._write(owned, doc.with_phase("running", attempt_id))
+            running = doc.with_phase("running", attempt_id)
+            if not (job.reselect_resources or self._debugging or "resource_choice" in (doc.activation or {})):
+                # The activation's first running attempt pins its choice, durably with the phase (never job debug).
+                running = running.with_resource_choice(alternative, requirement)
+            doc = self._write(owned, running)
         except BaseException as exc:
             self._running.pop(attempt_id, None)
             if process is not None:

@@ -56,7 +56,7 @@ class AgingScheduling(SchedulingAlgorithm):
       Protection ends when the job started, left ``ready`` or became ineligible here.
     - **Bounded waiting only.** An overdue job that does not fit is protected only when the capacity it waits
       for is bound to return: every running attempt has a deadline (a ``maxtime`` or the manager's drain point)
-      and, with a drain point, the job's ``mintime`` fits between the last of those deadlines and the drain
+      and, with a drain point, the job's ``mintime`` (the smallest of its unblocked alternatives') fits between the last of those deadlines and the drain
       point. Without such deadlines it is not protected (logged once each time this begins); when its
       ``mintime`` does not fit, neither (logged once per job). The next-oldest overdue job is then considered.
     - No running attempt is stopped, no priority is changed durably, and no job is started around a
@@ -157,7 +157,7 @@ class AgingScheduling(SchedulingAlgorithm):
                 if not self._unbounded:
                     self._unbounded = True
                     interface.logger.info("aging: not protecting overdue jobs while a running attempt has no deadline")
-            elif drain is None or free_at + (job.mintime or 0) <= drain:
+            elif drain is None or free_at + _mintime(job) <= drain:
                 if job.job_id != self._announced:
                     self._announced = job.job_id
                     interface.logger.info("aging: protecting job %s until it fits", job.job_key)
@@ -179,3 +179,8 @@ class AgingScheduling(SchedulingAlgorithm):
                 delays.append(self.reserve_after - waited)
         if delays:
             interface.request_wakeup(min(delays))
+
+
+def _mintime(job: ReadyJob) -> int:
+    # The smallest mintime among the unblocked alternatives (a pinned job has only its pinned one).
+    return min((alternative.mintime or 0 for alternative in job.alternatives if alternative.blocker is None), default=0)

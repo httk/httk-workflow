@@ -42,6 +42,7 @@ from . import _fs, _joins
 from ._children import ChildPlan, labeled_join
 from ._job import JobDefinition
 from ._requests import Request
+from ._resource_model import requirement_json, validate_requirement
 from ._state import StateDoc
 from ._util import require_int
 from .errors import FormatError
@@ -53,7 +54,6 @@ from .models import (
     placement_text,
     validate_failure,
     validate_label,
-    validate_resources,
     validate_step,
 )
 
@@ -362,11 +362,12 @@ def _outcome_intent(
     action, attempt_id = str(outcome["action"]), str(outcome["attempt_id"])
     if "priority" in outcome and outcome["priority"] is not None:
         priority = require_int(outcome["priority"], "outcome.priority", maximum=999)
-    resources: dict[str, int] | None = None
+    resources: dict[str, object] | list[dict[str, object]] | None = None
     if "resources" in outcome:
         if action not in {"advance", "wait"}:
             raise FormatError("outcome resources are only valid for advance or wait")
-        resources = validate_resources(outcome["resources"], "outcome.resources")
+        # Stored in the frame as declared: only the dynamic declaration, never values derived from it.
+        resources = requirement_json(validate_requirement(outcome["resources"], "outcome.resources"))
     if action == "advance":
         next_step = validate_step(outcome.get("next_step"), "next_step")
         maximum = job.retry_policy.overridden(doc.budget_override).maximum_activations

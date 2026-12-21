@@ -6,8 +6,10 @@ import os
 import time
 from collections import Counter
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from httk.core.requirements import parse_requirements, unmet_requirements
 
@@ -15,9 +17,17 @@ from . import _kernel
 from ._durations import TIME_RESOURCES
 from ._job import JobDefinition
 from ._manager_binding import INVENTORY_LABELS, Inventory, fits
-from ._resource_choice import consumable, fits_free
+from ._resource_choice import choose, consumable, fits_free, unplaceable_label
+from ._resource_model import (
+    MAXIMUM_ALTERNATIVES,
+    Alternative,
+    RequirementError,
+    resolve_levels,
+    validate_stored_requirement,
+)
 from ._state import StateDoc, read_state_unowned
 from .errors import FormatError
+from .models import validate_resources
 from .scheduling import GpuHealth
 
 if TYPE_CHECKING:
@@ -108,7 +118,33 @@ def binding_problem(job: JobDefinition, workflow_id: str, record: Mapping[str, o
     return f"the job binds call slots {bound or 'none'}, but workflow {workflow_id} has call slots {slots or 'none'}"
 
 
-def effective_requirement(
+def resource_pin(job: JobDefinition, doc: StateDoc | None) -> tuple[int, dict[str, int]] | None:
+    """Return the resource choice the job's current activation keeps, or ``None`` when its attempts choose afresh.
+
+    Only a job with ``reselect_resources`` false keeps a choice: its activation's ``resource_choice``, which the
+    first running attempt recorded.
+
+    :param job: The job.
+    :param doc: Its ``state.json``, or ``None`` before the first claim.
+    :return: The chosen alternative's index and the concrete requirement (time labels included), or ``None``.
+    :raises httk.workflow._resource_model.RequirementError: For a malformed ``resource_choice``.
+    """
+
+    if job.reselect_resources or doc is None or doc.activation is None or "resource_choice" not in doc.activation:
+        return None
+    pin = doc.activation["resource_choice"]
+    if not isinstance(pin, Mapping) or set(pin) != {"alternative", "requirement"}:
+        raise RequirementError("resource_choice must be {alternative, requirement}")
+    index = pin["alternative"]
+    if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < MAXIMUM_ALTERNATIVES:
+        raise RequirementError("resource_choice.alternative must be an alternative's index")
+    try:
+        return index, validate_resources(pin["requirement"], "resource_choice.requirement")
+    except FormatError as exc:
+        raise RequirementError(str(exc)) from exc
+
+
+def effective_alternatives(
     job: JobDefinition,
     doc: StateDoc | None,
     capacity: Mapping[str, int],
@@ -116,54 +152,154 @@ def effective_requirement(
     *,
     whole_nodes: bool = False,
     keep_gpu_share: bool = True,
-) -> dict[str, int]:
-    """Return the resource requirement selected for the job's next attempt.
+) -> tuple[Alternative, ...]:
+    """Return the alternatives the job's next attempt chooses from, ignoring a pin (see :func:`resource_pin`).
 
-    Consumable resources resolve wholesale (the dynamic requirement an outcome
-    declared, then the step's, then the job's) and gain this manager's fair
-    share of ``procs`` and ``mem``; a mapping that names only time labels leaves
-    that choice to the next level. The time labels resolve one label at a time
-    through the same precedence. With *whole_nodes* (a manager placing on a node
-    inventory), a requirement of ``nodes`` gets no fair share. A ``gpu_share``
-    of 0 is no share and is left out; it never gets a fair share.
+    The levels are the dynamic requirement an outcome declared (``state.json``'s opaque frame, validated here), the
+    current step's and the job's, resolved by :func:`~httk.workflow._resource_model.resolve_levels`.
 
     :param job: The job.
     :param doc: Its ``state.json``, or ``None``.
     :param capacity: The manager's capacity.
     :param maximum_workers: The manager's worker count.
     :param whole_nodes: Whether nodes are given whole.
-    :param keep_gpu_share: Whether a ``gpu_share`` is kept (``job debug`` treats it as absent).
-    :return: The requirement.
+    :param keep_gpu_share: Whether a ``gpu_share`` is kept (``job debug`` treats it as absent, also in the frame).
+    :return: The alternatives, in declared order.
+    :raises httk.workflow._resource_model.RequirementError: For an invalid frame.
     """
 
-    levels = _levels(job, doc)
-    selected = next(mapping for mapping in (*levels, {}) if not mapping or mapping.keys() - TIME_RESOURCES)
-    requirement = consumable(selected)
-    if not keep_gpu_share or requirement.get("gpu_share") == 0:
-        requirement.pop("gpu_share", None)
-    for name in ("procs", "mem"):
-        if whole_nodes and requirement.get("nodes", 0) >= 1:
-            break
-        if name in capacity and name not in requirement:
-            share = capacity[name] // maximum_workers
-            if share == 0 and capacity[name] > 0:
-                share = capacity[name]
-            requirement[name] = share
-    times: dict[str, int] = {}
-    for name in sorted(TIME_RESOURCES):
-        found = next((mapping[name] for mapping in levels if name in mapping), None)
-        if found is not None:
-            times[name] = found
-    if "maxtime" in times and times.get("mintime", 0) > times["maxtime"]:
-        times["mintime"] = times["maxtime"]
-    return requirement | times
+    frame: object = None if doc is None else doc.resources
+    if frame is not None and not keep_gpu_share:
+        frame = without_gpu_share(frame)
+    stored = None if frame is None else validate_stored_requirement(frame, "resources")
+    step = job.declared_step_resources.get(current_step(job, doc))
+    return resolve_levels(
+        [stored, step, job.declared_resources],
+        capacity,
+        maximum_workers,
+        whole_nodes=whole_nodes,
+        keep_gpu_share=keep_gpu_share,
+    )
 
 
-def _levels(job: JobDefinition, doc: StateDoc | None) -> list[Mapping[str, int]]:
-    # The frozen JSON values below are validated resource mappings: names to integers.
-    step = job.step_resources.get(current_step(job, doc))
-    candidates: list[object] = [None if doc is None else doc.resources, step, job.resources]
-    return [mapping for mapping in candidates if isinstance(mapping, Mapping)]
+def without_gpu_share(frame: object) -> object:
+    """Return a stored requirement with every alternative's ``gpu_share`` left out, the rest untouched.
+
+    Alternatives that become equal are kept once, the first; a single one left is the mapping form.
+
+    :param frame: The opaque stored requirement.
+    :return: The requirement without ``gpu_share``.
+    """
+
+    if isinstance(frame, Mapping):
+        return {name: value for name, value in frame.items() if name != "gpu_share"}
+    if isinstance(frame, tuple):
+        kept: list[object] = []
+        for item in frame:
+            stripped = without_gpu_share(item) if isinstance(item, Mapping) else item
+            if stripped not in kept:
+                kept.append(stripped)
+        return kept[0] if len(kept) == 1 and len(frame) > 1 else tuple(kept)
+    return frame
+
+
+def pinned_alternative(index: int, requirement: Mapping[str, int], *, keep_gpu_share: bool = True) -> Alternative:
+    """Return the one alternative of a pinned activation: exactly its recorded requirement.
+
+    :param index: The recorded alternative's index.
+    :param requirement: The recorded concrete requirement.
+    :param keep_gpu_share: Whether a ``gpu_share`` is kept.
+    :return: The alternative.
+    """
+
+    allowed = {
+        name: ((value, value),)
+        for name, value in consumable(requirement).items()
+        if keep_gpu_share or name != "gpu_share"
+    }
+    times = {name: value for name, value in requirement.items() if name in TIME_RESOURCES}
+    return Alternative(index, MappingProxyType(allowed), MappingProxyType(times))
+
+
+def builtin_choice(
+    alternatives: Iterable[Alternative], available: Mapping[str, int], inventory: Inventory | None
+) -> tuple[Alternative, dict[str, int]] | None:
+    """Return the built-in choice: the first alternative whose minimum fits, scaled by
+    :func:`~httk.workflow._resource_choice.choose`.
+
+    :param alternatives: The eligible alternatives, in declared order.
+    :param available: The free counts.
+    :param inventory: The free part of the nodes, or ``None``.
+    :return: The alternative and its consumable labels' values, or ``None`` when none fits.
+    """
+
+    for alternative in alternatives:
+        if (chosen := choose(alternative, available, inventory)) is not None:
+            return alternative, chosen
+    return None
+
+
+class StaleKey(NamedTuple):
+    """What a start with an explicit choice, binding or launch options was decided for (see :func:`stale_key`).
+
+    :param alternatives: Each alternative's index and :attr:`~httk.workflow._resource_model.Alternative.key`.
+    :param pin: The pinned alternative's index and sorted consumable requirement, or ``None``.
+    :param step: The step the attempt runs.
+    :param activation_id: The current activation's id, or ``None`` before the first claim.
+    :param digest: The ``job.json`` digest.
+    """
+
+    alternatives: tuple[object, ...]
+    pin: tuple[int, tuple[tuple[str, int], ...]] | None
+    step: str
+    activation_id: str | None
+    digest: str
+
+
+def stale_key(
+    alternatives: Iterable[Alternative],
+    pin: tuple[int, Mapping[str, int]] | None,
+    step: str,
+    activation_id: str | None,
+    digest: str,
+) -> StaleKey:
+    """Return the structural key a start compares once it owns the job: what it was decided for.
+
+    :param alternatives: The job's alternatives, in declared order.
+    :param pin: The pinned alternative's index and consumable requirement, or ``None``.
+    :param step: The step the attempt runs.
+    :param activation_id: The current activation's id, or ``None`` before the first claim.
+    :param digest: The ``job.json`` digest.
+    :return: The key; blockers and availability are not part of it.
+    """
+
+    pinned = None if pin is None else (pin[0], tuple(sorted(consumable(pin[1]).items())))
+    keys = tuple((alternative.index, alternative.key) for alternative in alternatives)
+    return StaleKey(keys, pinned, step, activation_id, digest)
+
+
+def assessment_key(assessment: "Assessment", job: JobDefinition, doc: StateDoc | None) -> StaleKey:
+    """Return the :func:`stale_key` of an owned job as :func:`assess` found it.
+
+    :param assessment: The assessment.
+    :param job: The job.
+    :param doc: Its ``state.json``.
+    :return: The key.
+    """
+
+    pin = (
+        None
+        if assessment.pin is None or assessment.pinned_alternative is None
+        else (assessment.pinned_alternative, assessment.pin)
+    )
+    activation = None if doc is None or doc.activation is None else doc.activation.get("id")
+    return stale_key(
+        assessment.alternatives,
+        pin,
+        current_step(job, doc),
+        activation if isinstance(activation, str) else None,
+        job.digest,
+    )
 
 
 def unfit_resource(requirement: Mapping[str, int], capacity: Mapping[str, int]) -> str | None:
@@ -234,29 +370,117 @@ def time_left(manager: "TaskManager") -> float | None:
     return None if manager.drain_start is None else manager.drain_start - time.time()
 
 
+@dataclass(frozen=True)
+class Assessment:
+    """What :func:`assess` found: the job's alternatives and why each is or is not eligible here.
+
+    :param alternatives: The alternatives in declared order (the pinned one alone when pinned); empty for a
+        job-wide blocker.
+    :param blockers: Each alternative's blocker, ``None`` for an eligible one.
+    :param pin: The pinned concrete requirement (time labels included), or ``None``.
+    :param pinned_alternative: The pinned alternative's index, or ``None``.
+    :param blocker: The job-wide blocker or, when no alternative is eligible, the one the census counts (that of the
+        alternative that got furthest down the checks, the earlier one on a tie); ``None`` when one is eligible.
+    """
+
+    alternatives: tuple[Alternative, ...] = ()
+    blockers: tuple[Blocker | None, ...] = ()
+    pin: Mapping[str, int] | None = None
+    pinned_alternative: int | None = None
+    blocker: Blocker | None = None
+
+    @property
+    def eligible(self) -> tuple[Alternative, ...]:
+        """The alternatives without a blocker, in declared order."""
+
+        return tuple(
+            alternative
+            for alternative, blocker in zip(self.alternatives, self.blockers, strict=True)
+            if blocker is None
+        )
+
+
+#: Pass-scoped memo of :func:`~httk.workflow._resource_choice.unplaceable_label` by
+#: :attr:`~httk.workflow._resource_model.Alternative.key` (the clean inventory does not change within a pass).
+type StaticMemo = dict[object, str | None]
+
+
 def assess(
-    manager: "TaskManager", job: JobDefinition, doc: StateDoc | None
-) -> tuple[dict[str, int] | None, Blocker | None]:
+    manager: "TaskManager", job: JobDefinition, doc: StateDoc | None, static: StaticMemo | None = None
+) -> Assessment:
     """Decide whether this manager may run the job's next attempt, before claiming it (plan §7.7).
 
-    The checks run in a fixed order, so a job this manager cannot run is
-    attributed to exactly one blocker: pool, capability, the installed workflow
-    and its call closure, the job's call slot bindings and theirs (``calls``), the installed manifest's ``requires``,
-    an invalid stored ``gpu_share`` (``gpu_sharing``: ``invalid``), a ``gpu_share`` this manager cannot place
-    (``gpu_sharing``, see :func:`gpu_sharing_blocker`), resources, GPU
-    health that keeps a requirement fitting clean nodes from fitting now (``gpu_sharing``: ``unavailable`` or
-    ``quarantined``), and ``mintime`` against the drain point.
+    The job-wide checks run first, in a fixed order: pool, capability, the installed workflow and its call closure,
+    the job's call slot bindings and theirs (``calls``), the installed manifest's ``requires``, then a pin or the
+    stored dynamic requirement that is invalid (``resources`` or ``gpu_sharing``: ``invalid``). Then each
+    alternative passes, in order: a ``gpu_share`` this manager cannot place (``gpu_sharing``, see
+    :func:`gpu_sharing_blocker`), its minimum never fitting this manager (``resources``: the label, or ``pinned``
+    for a pinned activation), GPU health that keeps a minimum fitting clean nodes from fitting now
+    (``gpu_sharing``: ``unavailable`` or ``quarantined``), and ``mintime`` against the drain point (``time``).
+    The reasons ``gpu_sharing`` names are reported once per job, and the MPS demand of a share job that waits for
+    room is noted.
 
     :param manager: The manager.
     :param job: The job.
     :param doc: Its ``state.json``, or ``None``.
-    :return: ``(requirement, None)`` when eligible, otherwise ``(None, blocker)``.
+    :param static: A pass's memo of the static check, or ``None``.
+    :return: The assessment.
     """
 
+    if (blocker := _job_blocker(manager, job, doc)) is not None:
+        return Assessment(blocker=blocker)
+    keep_gpu_share = not manager._debugging
+    try:
+        pin = resource_pin(job, doc)
+        alternatives = (
+            effective_alternatives(
+                job,
+                doc,
+                manager.resources,
+                manager.maximum_workers,
+                whole_nodes=manager._inventory is not None,
+                keep_gpu_share=keep_gpu_share,
+            )
+            if pin is None
+            else (pinned_alternative(*pin, keep_gpu_share=keep_gpu_share),)
+        )
+    except RequirementError as exc:
+        # State.json is opaque: what it stores is checked here, before anything plans it.
+        if exc.kind == "gpu_sharing":
+            report_gpu_sharing(manager, "invalid")
+        return Assessment(blocker=(exc.kind, "invalid"))
+    left = time_left(manager)
+    checked = [
+        _alternative_blocker(manager, alternative, left, pin is not None, static) for alternative in alternatives
+    ]
+    blockers = tuple(blocker for _, blocker in checked)
+    attributed = None
+    if all(blocker is not None for blocker in blockers):
+        # Furthest down the checks, the earlier alternative on a tie: self-clearing reasons win over static ones.
+        attributed = blockers[max(range(len(checked)), key=lambda index: (checked[index][0], -index))]
+        if attributed is not None and attributed[0] == "gpu_sharing":
+            report_gpu_sharing(manager, attributed[1])
+    assessment = Assessment(
+        alternatives, blockers, None if pin is None else pin[1], None if pin is None else pin[0], attributed
+    )
+    eligible = assessment.eligible
+    if (
+        manager._mps is not None
+        and eligible
+        and eligible[0].minimum.get("gpu_share", 0)
+        and (not has_room(manager) or not any(fits_now(manager, alternative.minimum) for alternative in eligible))
+    ):
+        # The share the job would run with waits for room: its MPS daemons are not idle.
+        manager._mps.note_demand()
+    return assessment
+
+
+def _job_blocker(manager: "TaskManager", job: JobDefinition, doc: StateDoc | None) -> Blocker | None:
+    # The checks that hold for every alternative: pool, capability, workflow, calls and requires.
     if not manager.accept_any_pool and job.claim_pool not in manager.pools:
-        return None, ("pool", job.claim_pool)
+        return "pool", job.claim_pool
     if missing := job.required_capabilities - manager.capabilities:
-        return None, ("capability", min(missing))
+        return "capability", min(missing)
     workflow_id, _name = effective_workflow(job, doc)
     record: Mapping[str, object]
     if job.embedded is not None:
@@ -265,50 +489,41 @@ def assess(
     else:
         installed, problem = manager._workflow(workflow_id)
         if installed is None:
-            return None, ("calls", problem or f"workflow {workflow_id} is not installed")
+            return "calls", problem or f"workflow {workflow_id} is not installed"
         record = installed.record
     if (problem := binding_problem(job, workflow_id, record)) is not None:
-        return None, ("calls", problem)
+        return "calls", problem
     for bound in bound_workflows(job):
         # Cached per workflow id: the facts about one installation, never the job-specific union.
         found, problem = manager._workflow(bound)
         if found is None:
-            return None, ("calls", problem or f"workflow {bound} is not installed")
+            return "calls", problem or f"workflow {bound} is not installed"
     requires = record.get("requires")
     unmet = unmet_job_requirements(tuple(str(item) for item in requires) if isinstance(requires, list | tuple) else ())
-    if unmet:
-        return None, ("requirements", unmet[0])
-    requirement = effective_requirement(
-        job,
-        doc,
-        manager.resources,
-        manager.maximum_workers,
-        whole_nodes=manager._inventory is not None,
-        keep_gpu_share=not manager._debugging,
-    )
-    share = requirement.get("gpu_share", 0)
-    if "gpu_share" in requirement and (
-        # State.json resources are opaque: a stored share is checked here, before anything plans it.
-        type(share) is not int or not 1 <= share <= 100 or requirement.get("gpus") or requirement.get("nodes")
-    ):
-        report_gpu_sharing(manager, "invalid")
-        return None, ("gpu_sharing", "invalid")
-    if share and (reason := gpu_sharing_blocker(manager, requirement)) is not None:
-        report_gpu_sharing(manager, reason)
-        return None, ("gpu_sharing", reason)
-    if (resource := unplaceable_resource(manager, requirement)) is not None:
-        return None, ("resources", resource)
+    return ("requirements", unmet[0]) if unmet else None
+
+
+def _alternative_blocker(
+    manager: "TaskManager", alternative: Alternative, left: float | None, pinned: bool, static: StaticMemo | None
+) -> tuple[int, Blocker | None]:
+    # How far the alternative's minimum gets down the per-alternative checks, and what stopped it.
+    minimum = alternative.minimum
     inventory = manager._inventory
-    if inventory is not None and (reason := health_blocker(inventory, requirement)) is not None:
-        report_gpu_sharing(manager, reason)
-        return None, ("gpu_sharing", reason)
-    left = time_left(manager)
-    if left is not None and requirement.get("mintime", 0) > left:
-        return None, ("time", "drain_point" if left <= 0 else "mintime")
-    if share and manager._mps is not None and waits_for_room(manager, requirement):
-        # A share job this manager could run waits for room: its MPS daemons are not idle.
-        manager._mps.note_demand()
-    return requirement, None
+    if minimum.get("gpu_share", 0) and (reason := gpu_sharing_blocker(manager, minimum)) is not None:
+        return 0, ("gpu_sharing", reason)
+    if static is not None and alternative.key in static:
+        label = static[alternative.key]
+    else:
+        label = unplaceable_label(alternative, manager.resources, inventory)
+        if static is not None:
+            static[alternative.key] = label
+    if label is not None:
+        return 1, ("resources", "pinned" if pinned else label)
+    if inventory is not None and (reason := health_blocker(inventory, minimum)) is not None:
+        return 2, ("gpu_sharing", reason)
+    if left is not None and alternative.times.get("mintime", 0) > left:
+        return 3, ("time", "drain_point" if left <= 0 else "mintime")
+    return 4, None
 
 
 def gpu_sharing_blocker(manager: "TaskManager", requirement: Mapping[str, int]) -> str | None:
@@ -538,7 +753,7 @@ def work_census(manager: "TaskManager") -> "WorkCensus":
         if loaded is None:
             continue
         job, doc = loaded
-        _, blocker = assess(manager, job, doc)
+        blocker = assess(manager, job, doc).blocker
         if blocker is None:
             claimable += 1
         else:

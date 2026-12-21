@@ -49,7 +49,10 @@ __all__ = [
     "ReadyJob",
     "RebindResult",
     "RebindStatus",
+    "ResourceAlternative",
     "ResourceBinding",
+    "ResourceChoice",
+    "ResourceDomain",
     "SchedulingAlgorithm",
     "SchedulingError",
     "SchedulingInterface",
@@ -102,8 +105,13 @@ type GpuDaemonState = Literal["starting", "running", "stopping"]
 #: Why a ready job is not this manager's work: ``(kind, name)``, as in the manager's work census; for example
 #: ``("gpu_sharing", reason)`` for a ``gpu_share`` the manager cannot place (``off``, ``no_inventory``,
 #: ``confined`` or ``too_large``) or whose stored value is invalid (``invalid``), or for GPU health that keeps a
-#: requirement fitting idle nodes from fitting (``unavailable`` or ``quarantined``).
+#: requirement fitting idle nodes from fitting (``unavailable`` or ``quarantined``), ``("resources", "pinned")`` for
+#: a pinned activation whose recorded requirement never fits this manager, and ``("resources", "invalid")`` for an
+#: invalid stored requirement or pin.
 type Blocker = tuple[str, str]
+#: The allowed values of one label: ascending, disjoint ``(min, max)`` pairs, ``max`` ``None`` when open; a fixed
+#: value ``v`` is ``((v, v),)``.
+type ResourceDomain = tuple[tuple[int, int | None], ...]
 
 _EMPTY: Mapping[str, str] = MappingProxyType({})
 
@@ -329,6 +337,42 @@ class NodeView:
     domains: tuple[DomainView, ...] = ()
 
 
+@dataclass(frozen=True)
+class ResourceAlternative:
+    """One alternative of a ready job's resource requirement, as this manager resolved it.
+
+    :param index: Its index in the job's declared list of alternatives (0 for a single requirement).
+    :param allowed: The allowed values of each consumable label, this manager's fair share of ``procs`` and ``mem``
+        included as fixed values.
+    :param minimum: Each label's smallest allowed value: the alternative fits exactly when this fits.
+    :param maxtime: The ``maxtime`` in seconds, or ``None``.
+    :param mintime: The ``mintime`` in seconds, or ``None``.
+    :param warntime: The ``warntime`` in seconds, or ``None``.
+    :param blocker: Why this manager may not run it in this pass, or ``None``; GPU health and the drain point can
+        change it in a later pass.
+    """
+
+    index: int
+    allowed: Mapping[str, ResourceDomain]
+    minimum: Mapping[str, int]
+    maxtime: int | None
+    mintime: int | None
+    warntime: int | None
+    blocker: Blocker | None
+
+
+@dataclass(frozen=True)
+class ResourceChoice:
+    """The concrete consumable requirement of one alternative: a value of each of its labels.
+
+    :param alternative: The alternative's index.
+    :param requirement: One allowed value of each of the alternative's consumable labels.
+    """
+
+    alternative: int
+    requirement: Mapping[str, int]
+
+
 @dataclass(frozen=True, eq=False)
 class ReadyJob:
     """One eligible ready job of the manager's current discovery window.
@@ -345,10 +389,10 @@ class ReadyJob:
     :param workflow_id: The effective workflow id.
     :param workflow_name: The effective workflow name.
     :param step: The step the next attempt runs.
-    :param requirement: The effective resource requirement, this manager's fair share included.
-    :param maxtime: The ``maxtime`` in seconds, or ``None``.
-    :param mintime: The ``mintime`` in seconds, or ``None``.
-    :param warntime: The ``warntime`` in seconds, or ``None``.
+    :param alternatives: Every alternative of its resource requirement in declared order, blocked ones with their
+        blockers (at least one is unblocked); a pinned activation has only its pinned one.
+    :param pin: The choice the job's activation keeps (its ``reselect_resources`` is false and an attempt ran), or
+        ``None``: then only that choice can run.
     :param waiting_since: This manager's estimate of when the job started waiting (epoch seconds).
     :param definition: The job's ``job.json``.
     :param state: The job's ``state.json``, or ``None`` before its first claim.
@@ -363,10 +407,8 @@ class ReadyJob:
     workflow_id: str
     workflow_name: str
     step: str
-    requirement: Mapping[str, int]
-    maxtime: int | None
-    mintime: int | None
-    warntime: int | None
+    alternatives: tuple[ResourceAlternative, ...]
+    pin: ResourceChoice | None
     waiting_since: float
     definition: JobDefinition
     state: StateDoc | None
@@ -380,9 +422,11 @@ class BlockedJob:
     :param job_key: The job key.
     :param priority: The current priority (lower runs first).
     :param placement: The job's placement path.
-    :param blocker: Why this manager may not run it.
+    :param blocker: Why this manager may not run it (for a job whose every alternative is blocked, the blocker of
+        the alternative that got furthest down the checks).
     :param definition: The job's ``job.json``.
     :param state: The job's ``state.json``, or ``None`` before its first claim.
+    :param alternatives: Every alternative with its blocker; empty when a job-wide check blocks it.
     """
 
     job_id: str
@@ -392,6 +436,7 @@ class BlockedJob:
     blocker: Blocker
     definition: JobDefinition
     state: StateDoc | None
+    alternatives: tuple[ResourceAlternative, ...] = ()
 
 
 @dataclass(frozen=True, eq=False)
@@ -410,7 +455,7 @@ class LiveAttempt:
     :param definition: The job's ``job.json``.
     :param state: The job's ``state.json`` as written at launch.
     :param reservation: The resources charged against the manager now.
-    :param requirement: The requirement at launch.
+    :param choice: The choice it launched with.
     :param binding: Its node shares, or ``None`` without an inventory.
     :param started_at: When it was launched (epoch seconds).
     :param elapsed: Seconds since its launch.
@@ -425,6 +470,7 @@ class LiveAttempt:
     :param requeues_if_stopped: Whether a stop would retry the job (``owner_lost`` in its ``retry_on`` and the
         budgets allowing another attempt).
     :param phase: Whether it is still starting or runs.
+    :param pinned: Whether a retry of its activation keeps its choice (the job's ``reselect_resources`` is false).
     """
 
     attempt_id: str
@@ -436,7 +482,7 @@ class LiveAttempt:
     definition: JobDefinition
     state: StateDoc | None
     reservation: Mapping[str, int]
-    requirement: Mapping[str, int]
+    choice: ResourceChoice
     binding: ResourceBinding | None
     started_at: float
     elapsed: float
@@ -450,6 +496,7 @@ class LiveAttempt:
     stopping: StopCause | None
     requeues_if_stopped: bool
     phase: AttemptPhase
+    pinned: bool
 
 
 @dataclass(frozen=True)
@@ -472,10 +519,11 @@ class AttemptEnding:
 class StartResult:
     """The result of :meth:`SchedulingInterface.start`.
 
-    :param status: How the start ended; ``started`` confirms admission, not runner success. ``stale`` arises
-        only for a start with an explicit binding or launch options, when the owned job's requirement or
-        ``job.json`` digest no longer matches the view, or the binding or environment no longer validates
-        against it. ``vetoed`` means
+    :param status: How the start ended; ``started`` confirms admission, not runner success. ``ineligible``
+        means the owned job (with an explicit choice: its chosen alternative) may no longer run here. ``stale``
+        arises only for a start with an explicit choice, binding or launch options, when the owned job's
+        alternatives, pin, step, activation or ``job.json`` digest no longer match the view, or the binding or
+        environment no longer validates against it. ``vetoed`` means
         :meth:`SchedulingAlgorithm.attempt_starting` raised: the job went back to ``ready`` without charging an
         attempt, and its next launch reuses the attempt id.
     :param attempt: The started attempt, with ``started``.
@@ -664,29 +712,57 @@ class SchedulingInterface(ABC):
         """
 
     @abstractmethod
-    def fits(self, job: ReadyJob, *, released: Sequence[LiveAttempt] = ()) -> bool:
-        """Return whether the job's requirement fits the free resources.
+    def choose(
+        self, job: ReadyJob, *, alternative: int | None = None, released: Sequence[LiveAttempt] = ()
+    ) -> ResourceChoice | None:
+        """Return the built-in choice for the job: the first unblocked alternative whose minimum fits the free
+        resources, each of its labels then raised in turn (``gpus``, ``procs``, ``mem``, then the others by name)
+        to the largest allowed value that fits with the labels before it.
 
         :param job: The job.
+        :param alternative: Choose only within this unblocked alternative's index, or ``None`` for any.
+        :param released: Answer as if these running attempts had ended.
+        :return: The choice, or ``None`` when no alternative fits.
+        :raises ValueError: For an index that is not one of the job's unblocked alternatives.
+        """
+
+    @abstractmethod
+    def fits(
+        self, job: ReadyJob, choice: ResourceChoice | None = None, *, released: Sequence[LiveAttempt] = ()
+    ) -> bool:
+        """Return whether the job fits the free resources: some unblocked alternative's minimum, or *choice*.
+
+        :param job: The job.
+        :param choice: A choice for the job (as :meth:`start` validates it), or ``None``.
         :param released: Answer as if these running attempts had ended.
         :return: Whether it fits.
+        :raises ValueError: For a choice that is not one for the job.
         """
 
     @abstractmethod
-    def admissible(self, job: ReadyJob) -> bool:
-        """Return whether :meth:`start` could start the job now: :meth:`has_room` and it fits.
+    def admissible(self, job: ReadyJob, choice: ResourceChoice | None = None) -> bool:
+        """Return whether :meth:`start` could start the job (with *choice*) now: :meth:`has_room` and it fits.
 
         :param job: The job.
+        :param choice: A choice for the job, or ``None``.
         :return: Whether it is admissible.
+        :raises ValueError: For a choice that is not one for the job.
         """
 
     @abstractmethod
-    def default_binding(self, job: ReadyJob, *, released: Sequence[LiveAttempt] = ()) -> ResourceBinding | None:
-        """Return the binding the built-in placement would give the job now.
+    def default_binding(
+        self, job: ReadyJob, choice: ResourceChoice | None = None, *, released: Sequence[LiveAttempt] = ()
+    ) -> ResourceBinding | None:
+        """Return the binding the built-in placement would give the job, with *choice* or the built-in one, now.
+
+        A job whose unblocked alternatives have a label of more than one allowed value needs *choice*:
+        :meth:`start` takes the binding with that same choice.
 
         :param job: The job.
+        :param choice: A choice for the job, or ``None`` for the built-in one.
         :param released: Answer as if these running attempts had ended.
         :return: The binding, or ``None`` when it does not fit or there is no inventory.
+        :raises ValueError: For a choice that is not one for the job, or none for a job that needs one.
         """
 
     @abstractmethod
@@ -729,27 +805,35 @@ class SchedulingInterface(ABC):
 
     @abstractmethod
     def start(
-        self, job: ReadyJob, *, binding: ResourceBinding | None = None, options: LaunchOptions | None = None
+        self,
+        job: ReadyJob,
+        *,
+        choice: ResourceChoice | None = None,
+        binding: ResourceBinding | None = None,
+        options: LaunchOptions | None = None,
     ) -> StartResult:
         """Claim the job and launch its next attempt.
 
-        Once owned, the job is assessed again and launched if it is still
-        eligible and fits. With an explicit *binding* or *options*, which were
-        decided for the view, a job whose requirement or ``job.json`` digest
-        changed meanwhile is released untouched instead (``stale``).
+        Once owned, the job is assessed again. Without *choice* it launches with the built-in choice
+        (:meth:`choose`) if one fits; with *choice* it launches with exactly that choice if its alternative is still
+        unblocked (else ``ineligible``) and it fits. With an explicit *choice*, *binding* or *options*, which were
+        decided for the view, a job whose alternatives, pin, step, activation or ``job.json`` digest changed
+        meanwhile is released untouched instead (``stale``).
 
         An explicit *binding* needs a node inventory and names node shares as
         :meth:`default_binding` returns them (whose output it accepts
-        unchanged); it is reserved by the slot and GPU identities it names.
-        Shares that do not match the job's requirement or the nodes raise
-        :class:`ValueError` before the claim; resources that are taken now give
-        ``no_room`` without claiming.
+        unchanged, given the same *choice*); it is reserved by the slot and GPU identities it names. It needs
+        *choice* for a job whose unblocked alternatives have a label of more than one allowed value; otherwise it
+        applies to the first unblocked alternative it matches. Shares that do not match the choice or the nodes
+        raise :class:`ValueError` before the claim; resources that are taken now give ``no_room`` without claiming.
 
         :param job: The job.
+        :param choice: The exact choice to launch with (a value of each of the alternative's labels within its
+            allowed values), or ``None`` for the built-in one.
         :param binding: The exact binding to reserve, or ``None`` for the built-in placement.
         :param options: Launch steering, or ``None``.
         :return: How it ended.
-        :raises ValueError: For a binding or options that cannot apply to the view.
+        :raises ValueError: For a choice, binding or options that cannot apply to the view.
         """
 
     @abstractmethod

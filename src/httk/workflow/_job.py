@@ -21,6 +21,7 @@ from httk.core.git_sources import parse_git_uri
 from httk.core.requirements import parse_requirements
 
 from httk.workflow import _fs
+from httk.workflow._resource_model import Declared, validate_requirement
 from httk.workflow._state import Frozen, _freeze, _thaw
 from httk.workflow._util import json_bytes, require_int, require_mapping, require_string
 from httk.workflow.errors import FormatError
@@ -28,7 +29,6 @@ from httk.workflow.models import (
     EMBEDDED_WORKFLOW_PREFIX,
     RetryPolicy,
     _reserved_payload_member,
-    _validate_step_resources,
     canonical_uuid,
     check_job_placement,
     is_workflow_id,
@@ -46,7 +46,6 @@ from httk.workflow.models import (
     validate_label,
     validate_parameters,
     validate_persist_outputs,
-    validate_resources,
     validate_runner_command,
     validate_step,
 )
@@ -83,9 +82,10 @@ _MEMBERS = frozenset(
         "calls",
         "persist_outputs",
         "embedded",
+        "reselect_resources",
     }
 )
-_OPTIONAL_MEMBERS = frozenset({"staged_files", "calls", "persist_outputs", "embedded"})
+_OPTIONAL_MEMBERS = frozenset({"staged_files", "calls", "persist_outputs", "embedded", "reselect_resources"})
 _EMBEDDED_MEMBERS = frozenset(
     {"tree_sha256", "runner", "steps", "initial_step", "calls", "slots", "requires", "source"}
 )
@@ -111,6 +111,14 @@ def _frozen(value: object) -> Mapping[str, Frozen]:
     frozen = _freeze(value)
     assert isinstance(frozen, Mapping)
     return frozen
+
+
+def _step_requirements(value: object) -> dict[str, Declared]:
+    # Each step's declared requirement, validated once here (models.py may not import _resource_model: a cycle).
+    return {
+        validate_step(step, "step_resources step"): validate_requirement(requirement, f"step_resources.{step}")
+        for step, requirement in require_mapping(value, "step_resources").items()
+    }
 
 
 def _placement(value: object, name: str) -> PurePosixPath:
@@ -253,8 +261,9 @@ class JobDefinition:
     :param claim_pool: The claim pool.
     :param required_capabilities: The manager capabilities a claimant must have.
     :param retry_policy: The attempt budgets.
-    :param resources: The resource requirements.
-    :param step_resources: Per-step resource requirements.
+    :param resources: The resource requirement as stored: one mapping, or a list of alternatives in preference order
+        (see :attr:`declared_resources`).
+    :param step_resources: Per-step resource requirements as stored, each in the form of *resources*.
     :param parameters: Opaque job parameters.
     :param declarations: Workflow declarations, keyed by name.
     :param declared: Declared parameter and input metadata, keyed by section.
@@ -273,7 +282,11 @@ class JobDefinition:
     :param embedded: The trusted settings of the workflow the job embeds in its ``workflow/``, frozen at creation:
         ``{tree_sha256, runner, steps, initial_step, calls, slots, requires, source}``; ``None`` (the member absent)
         for a job of an installed workflow. Present exactly when ``workflow_id`` starts with ``embedded:``.
+    :param reselect_resources: Whether each attempt chooses its resources afresh; ``False`` (the member present as
+        ``false``) keeps the first running attempt's choice for the rest of its activation.
     :param stored_digest: The SHA-256 of the stored bytes this definition was read from, if any.
+    :param declared_resources: The validated alternatives of *resources*.
+    :param declared_step_resources: The validated alternatives of each step's requirement.
     """
 
     id: str
@@ -287,7 +300,7 @@ class JobDefinition:
     claim_pool: str
     required_capabilities: frozenset[str]
     retry_policy: RetryPolicy
-    resources: Mapping[str, Frozen]
+    resources: Frozen
     step_resources: Mapping[str, Frozen]
     parameters: Mapping[str, Frozen]
     declarations: Mapping[str, Frozen]
@@ -299,7 +312,11 @@ class JobDefinition:
     calls: Mapping[str, Frozen] | None = None
     persist_outputs: Mapping[str, Frozen] | None = None
     embedded: Mapping[str, Frozen] | None = None
+    reselect_resources: bool = True
     stored_digest: str | None = field(default=None, compare=False, repr=False)
+    # Derived from resources and step_resources by from_mapping, the only constructor.
+    declared_resources: Declared = field(default=(), compare=False, repr=False)
+    declared_step_resources: Mapping[str, Declared] = field(default_factory=dict, compare=False, repr=False)
 
     @property
     def job_key(self) -> str:
@@ -342,6 +359,10 @@ class JobDefinition:
         initial_step = validate_step(doc["initial_step"], "initial_step")
         if ("embedded" in doc) != workflow_id.startswith(EMBEDDED_WORKFLOW_PREFIX):
             raise FormatError("job.json has an embedded member exactly when workflow.id starts with embedded:")
+        if "reselect_resources" in doc and doc["reselect_resources"] is not False:
+            raise FormatError("reselect_resources must be false when present (true is the default: omit it)")
+        declared = validate_requirement(doc["resources"], "resources")
+        step_requirements = _step_requirements(doc["step_resources"])
         return cls(
             id=canonical_uuid(doc["id"], "id"),
             tag=None if tag is None else validate_label(tag, "tag"),
@@ -354,8 +375,8 @@ class JobDefinition:
             claim_pool=validate_label(claim["pool"], "claim.pool"),
             required_capabilities=frozenset(validate_label(item, "capability") for item in capabilities),
             retry_policy=RetryPolicy.from_mapping(retry),
-            resources=_frozen(validate_resources(doc["resources"])),
-            step_resources=_frozen(_validate_step_resources(doc["step_resources"])),
+            resources=_freeze(doc["resources"]),
+            step_resources=_frozen(doc["step_resources"]),
             parameters=_frozen(validate_parameters(doc["parameters"])),
             declarations=_frozen(validate_declarations(doc["declarations"])),
             declared=_frozen(validate_declared(doc["declared"])),
@@ -370,6 +391,9 @@ class JobDefinition:
             embedded=(
                 _embedded(doc["embedded"], workflow_id, workflow_name, initial_step) if "embedded" in doc else None
             ),
+            reselect_resources="reselect_resources" not in doc,
+            declared_resources=declared,
+            declared_step_resources=step_requirements,
         )
 
     @classmethod
@@ -448,6 +472,7 @@ class JobDefinition:
             **({"calls": _thaw(self.calls)} if self.calls is not None else {}),
             **({"persist_outputs": _thaw(self.persist_outputs)} if self.persist_outputs is not None else {}),
             **({"embedded": _thaw(self.embedded)} if self.embedded is not None else {}),
+            **({} if self.reselect_resources else {"reselect_resources": False}),
         }
 
     def encode(self) -> bytes:

@@ -190,12 +190,12 @@ def test_owner_loss_caught_by_the_algorithm_still_fail_stops_the_manager(
     manager = TaskManager(ws, heartbeat_interval=0.01, maximum_workers=2, scheduling=Swallowing({}))
     real = TaskManager._launch
 
-    def declared_dead_first(self: TaskManager, *arguments: Any) -> Any:
+    def declared_dead_first(self: TaskManager, *arguments: Any, **keywords: Any) -> Any:
         # A false death verdict between the claim and the launch: an operator's attestation, then a recoverer.
         _kernel.attest_dead(ws, self.manager_id, by="operator", evidence=[], reason="mistaken attestation")
         with h.cli_owner(ws) as recoverer:
             _kernel.recover(ws, recoverer, self.manager_id)
-        return real(self, *arguments)
+        return real(self, *arguments, **keywords)
 
     monkeypatch.setattr(TaskManager, "_launch", declared_dead_first)
     with pytest.raises(_kernel.OwnerLost):
@@ -301,7 +301,7 @@ def test_what_if_fits_answer_as_if_running_attempts_had_ended(tmp_path: Path, in
         (view,) = interface.ready_jobs()
         answers = {
             "live": (live.job_id, dict(live.reservation), live.binding),
-            "view": (view.job_id, dict(view.requirement)),
+            "view": (view.job_id, dict(view.alternatives[0].minimum)),
             "fits": interface.fits(view),
             "fits_released": interface.fits(view, released=(live,)),
             "binding": interface.default_binding(view),
@@ -581,8 +581,9 @@ def _legacy_claim_pass(manager: TaskManager) -> bool:
         loaded, _ctime = _manager_scheduling.read_ready_memoized(manager, ref, memo)
         if loaded is None:
             continue
-        requirement, blocker = _manager_scheduling.assess(manager, *loaded)
-        if blocker is None and requirement is not None and _manager_scheduling.fits_now(manager, requirement):
+        assessment = _manager_scheduling.assess(manager, *loaded)
+        # A mapping-form job has one alternative: its requirement, of fixed values.
+        if assessment.blocker is None and _manager_scheduling.fits_now(manager, assessment.eligible[0].minimum):
             candidates.append(ref)
     manager._ready_memo = memo
     changed = False

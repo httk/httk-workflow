@@ -26,6 +26,7 @@ from httk.core.git_sources import GitUri, parse_git_uri
 from .. import _fs, _kernel, _landing, _store
 from .._durations import TIME_RESOURCES, format_duration
 from .._manager_scheduling import bound_workflows, effective_workflow
+from .._resource_model import format_domain
 from ..adapters import probe_remote_workspace, resolve_remote, run_adapter
 from ..errors import ResolutionMiss
 from ..introspection import iter_jobs, read_job, read_state
@@ -219,8 +220,8 @@ def _description(workflow: ResolvedWorkflow, source_document: Mapping[str, objec
         "steps": [{"name": step, "initial": step == workflow.initial_step} for step in workflow.steps],
         "manifest_step_drift": _manifest_step_drift(workflow),
         "initial_step": workflow.initial_step,
-        "resources": dict(workflow.resources),
-        "step_resources": {step: dict(resources) for step, resources in workflow.step_resources.items()},
+        "resources": _requirement_json(workflow.resources),
+        "step_resources": {step: _requirement_json(resources) for step, resources in workflow.step_resources.items()},
         "retry_policy": (
             None
             if workflow.retry_policy is None
@@ -298,10 +299,24 @@ def _value(value: object) -> str:
     return json.dumps(value, sort_keys=True)
 
 
-def _resources_text(resources: Any) -> dict[str, object]:
-    """Return one resource mapping with its time labels as Slurm durations."""
+def _requirement_json(requirement: Mapping[str, object] | Sequence[Mapping[str, object]]) -> object:
+    """Return one requirement, a mapping or a list of alternatives, as plain JSON."""
 
-    return {name: format_duration(value) if name in TIME_RESOURCES else value for name, value in resources.items()}
+    return dict(requirement) if isinstance(requirement, Mapping) else [dict(item) for item in requirement]
+
+
+def _resources_text(resources: Any) -> object:
+    """Return one requirement for display: time labels as Slurm durations, domains as text (``"8-16,32-"``), and a
+    list of alternatives as a list."""
+
+    if isinstance(resources, list):
+        return [_resources_text(item) for item in resources]
+    return {
+        name: format_duration(value)
+        if name in TIME_RESOURCES
+        else format_domain(value if isinstance(value, int) else tuple(tuple(pair) for pair in value))
+        for name, value in resources.items()
+    }
 
 
 def _calls_text(calls: Any) -> list[str]:

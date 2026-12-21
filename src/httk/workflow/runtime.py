@@ -57,6 +57,8 @@ class AttemptContext:
         wind down, or ``None`` when it has no deadline or no ``warntime``.
     :param binding: Record the nodes, slots, nodefile and launch prefix the
         attempt was given, or ``None`` when its manager has no node inventory.
+    :param resource_alternative: Record the index of the declared resource alternative *resources* is the choice
+        of: 0 for a single requirement, and when an older manager wrote the context without it.
     """
 
     workspace_id: str
@@ -104,6 +106,7 @@ class AttemptContext:
     #: ``gpu_domains``) and, when one applies, ``launch`` prefix this attempt
     #: was given by a manager with a node inventory; ``None`` otherwise.
     binding: Mapping[str, Any] | None = None
+    resource_alternative: int = 0
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> Self:
@@ -202,6 +205,7 @@ class AttemptContext:
             deadline=optional_integer("deadline"),
             stop_warning=optional_integer("stop_warning"),
             binding=binding,
+            resource_alternative=optional_integer("resource_alternative") or 0,
         )
 
 

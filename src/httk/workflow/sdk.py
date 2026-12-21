@@ -47,6 +47,7 @@ from ._children import newest_labeled
 from ._data import Transaction
 from ._durations import cap_maxtime
 from ._job import JobDefinition
+from ._resource_model import Declared, requirement_json
 from ._state import StateDoc, _thaw, read_state_unowned
 from ._util import json_bytes, read_json, require_string, validate_inputs, write_json_atomic
 from .errors import FormatError, WorkflowError
@@ -63,7 +64,6 @@ from .models import (
     validate_declarations,
     validate_failure,
     validate_label,
-    validate_resources,
     validate_step,
 )
 from .runtime import AttemptContext, CommandResult, _read_environment, run_command
@@ -261,6 +261,29 @@ def _environment_log_message(values: Mapping[str, Mapping[str, object]]) -> str:
     return f"parameters are in job.json; environment resolved as {pairs}"
 
 
+#: A requirement in protocol form: one mapping, or a list of alternatives.
+type _Requirement = dict[str, object] | list[dict[str, object]]
+
+
+def _without_mintime(declared: Declared) -> _Requirement:
+    # An inherited requirement: a child never inherits mintime, from any alternative.
+    return requirement_json(
+        tuple({name: value for name, value in item.items() if name != "mintime"} for item in declared)
+    )
+
+
+def _distinct(requirement: _Requirement) -> _Requirement:
+    # Alternatives an inherited requirement made equal (no mintime, a capped maxtime) are kept once, the first; a
+    # single one is the mapping form. The child's requirement is then valid.
+    if isinstance(requirement, dict):
+        return requirement
+    kept: dict[str, dict[str, object]] = {}
+    for item in requirement:
+        kept.setdefault(json.dumps(item, sort_keys=True), item)
+    alternatives = list(kept.values())
+    return alternatives[0] if len(alternatives) == 1 else alternatives
+
+
 @dataclass(frozen=True)
 class ChildSpec:
     """A complete child job described by the step and parameters it starts with.
@@ -324,24 +347,26 @@ class ChildSpec:
         effective ``maxtime``.
         """
 
+        resources: _Requirement
+        step_resources: dict[str, _Requirement]
         if self.resources is None:
-            inherited = validate_resources(_thaw(parent.resources))
-            resources = {name: value for name, value in inherited.items() if name != "mintime"}
+            resources = _without_mintime(parent.declared_resources)
         else:
-            resources = normalize_resources(self.resources, "child resources")
+            resources = dict(normalize_resources(self.resources, "child resources"))
         if self.step_resources is None:
             step_resources = {
-                step: {
-                    name: value for name, value in validate_resources(_thaw(requirement)).items() if name != "mintime"
-                }
-                for step, requirement in parent.step_resources.items()
+                step: _without_mintime(requirement) for step, requirement in parent.declared_step_resources.items()
             }
         else:
             step_resources = {
-                step: normalize_resources(requirement, f"child step_resources.{step}")
+                step: dict(normalize_resources(requirement, f"child step_resources.{step}"))
                 for step, requirement in self.step_resources.items()
             }
         resources, step_resources = cap_maxtime(resources, step_resources, maxtime_cap)
+        resources, step_resources = (
+            _distinct(resources),
+            {step: _distinct(item) for step, item in step_resources.items()},
+        )
         attempts, total, activations, retry_on = (
             self.maximum_attempts_per_activation,
             self.maximum_total_attempts,
@@ -370,8 +395,10 @@ class ChildSpec:
             maximum_total_attempts=total,
             maximum_activations=activations,
             retry_on=retry_on,
-            resources=resources,
-            step_resources=step_resources,
+            # ponytail: JobSpec still types the mapping form; an inherited list of alternatives passes through it
+            # once JobSpec takes alternatives (the authoring phase).
+            resources=cast(Mapping[str, int], resources),
+            step_resources=cast(Mapping[str, Mapping[str, int]], step_resources),
             parameters=dict(self.parameters),
             declarations=validate_declarations(self.declarations, "child declarations"),
             seal_succeeded=parent.seal_succeeded,

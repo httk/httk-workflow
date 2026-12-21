@@ -330,7 +330,7 @@ def test_a_claim_abandoned_mid_launch_is_recovered_by_the_other_manager(
         # Manager A stops existing between its claim and its launch.
         with monkeypatch.context() as patch:
 
-            def stop(*arguments: object) -> None:
+            def stop(*arguments: object, **keywords: object) -> None:
                 raise _StoppedManager()
 
             patch.setattr(TaskManager, "_launch", stop)

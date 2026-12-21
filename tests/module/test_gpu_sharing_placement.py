@@ -24,7 +24,7 @@ from httk.workflow._manager_binding import (
     reserve_processors,
     validate_placement,
 )
-from httk.workflow._manager_scheduling import effective_requirement, fits_free, health_blocker, unfit_resource
+from httk.workflow._manager_scheduling import effective_alternatives, fits_free, health_blocker, unfit_resource
 from httk.workflow._scheduling_interface import _placement_of, _planned, resource_binding
 from httk.workflow.errors import FormatError
 from httk.workflow.models import validate_capacity, validate_resources
@@ -132,7 +132,8 @@ def test_a_zero_share_is_no_share_and_debug_drops_any_share() -> None:
             "parent": None,
             "seal_succeeded": None,
         }
-        return effective_requirement(JobDefinition.from_mapping(mapping), None, {"procs": 4}, 2, **options)
+        (alternative,) = effective_alternatives(JobDefinition.from_mapping(mapping), None, {"procs": 4}, 2, **options)
+        return alternative.minimum | dict(alternative.times)
 
     assert requirement({"gpu_share": 0, "procs": 1}) == {"procs": 1}
     assert requirement({"gpu_share": 25}) == {"gpu_share": 25, "procs": 2}
