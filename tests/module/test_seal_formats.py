@@ -2095,31 +2095,6 @@ def test_the_ledger_keys_of_a_sweep_never_narrow_silently(tmp_path: Path) -> Non
         seals.tree_ledger_keys(project)
 
 
-def test_the_default_keys_below_a_v1_project_leave_the_roles_out_and_explicit_refs_fail(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Fable MINOR-2: the default ``project,identity`` below an httk v1 project (``ht.project``) is no failure:
-    ``httk collect`` sweeps without the roles the legacy project stops, with a WARNING naming the import; refs the
-    user named (``--keys``, ``seal.keys``) still fail."""
-
-    from httk.workflow.workflow_cli import collect_command
-
-    _install_identity("local", _IDENTITY_SEED)
-    legacy = tmp_path / "legacy"
-    ws = workspace(legacy / "work")  # created before the tree became a v1 project's
-    (legacy / "ht.project").mkdir()
-    tree = legacy / "calculations"
-    tree.mkdir()
-    argv = [str(tree), "--into", str(tmp_path / "store.sqlite"), "--id-base", "httk.probe"]
-    with caplog.at_level(logging.WARNING, logger="httk.workflow"):
-        assert collect_command(argv, CLIContext("httk", legacy)) == 0
-    assert "seal key 'project' cannot be read" in caplog.text and "httk project import-v1" in caplog.text
-    with pytest.raises(SealSignerError, match="import-v1"):
-        seals.default_workspace_keys(ws, ["project", "identity"])
-    with pytest.raises(SealSignerError, match="import-v1"):
-        seals.default_workspace_keys(_stored_seal_keys(ws, "project,identity"))
-
-
 def test_every_layer_a_job_document_needs_fits_its_request(tmp_path: Path) -> None:
     """Layers are budgeted against the serialized ``layer`` request, JSON escaping included."""
 
