@@ -28,5 +28,11 @@ jobs:
         run: |
           pip install -e .[dev,ci]
 
+      - name: Remove world write from the interpreter, which the daemon refuses (the runner image makes its tool cache mode 777)
+        run: |
+          interpreter="$(python -c 'import os, sys; print(os.path.realpath(sys.executable))')"
+          stat -c '%A %U:%G %n' "$interpreter"
+          sudo chmod o-w "$interpreter"
+
       - name: Run the extended tests
         run: make test-extended

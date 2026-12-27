@@ -19,6 +19,10 @@ _FORMAT_VERSION = 6
 _HEX_ID = re.compile(r"[0-9a-f]{32}\Z")
 _LAUNCHER_NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 _SLURM_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+#: A user or group name as the system resolves it; commas separate list items, so they never occur in one.
+_ACCOUNT_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@$-]{0,255}\Z")
+#: The optional policy lists of the users and groups that may own the trusted executables.
+SYSTEM_SOFTWARE_KEYS = ("system_software_allowed_owners", "system_software_allowed_groups")
 _BOMS = (b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00", b"\xef\xbb\xbf", b"\xfe\xff", b"\xff\xfe")
 _SETTING_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -53,6 +57,14 @@ def _number(value: object, name: str, minimum: float, maximum: float) -> float:
 def _name(value: object, name: str, pattern: re.Pattern[str]) -> str:
     if type(value) is not str or pattern.fullmatch(value) is None:
         raise ValueError(f"invalid {name}")
+    return value
+
+
+def _account_names(value: object, name: str) -> tuple[str, ...]:
+    if not isinstance(value, tuple) or len(set(value)) != len(value):
+        raise ValueError(f"{name} must be a tuple of unique user or group names")
+    for item in value:
+        _name(item, f"{name} entry", _ACCOUNT_NAME)
     return value
 
 
@@ -341,6 +353,10 @@ class Policy:
     :param max_output_bytes: Maximum captured command output in bytes.
     :param request_max_age: Maximum signed request lifetime in seconds.
     :param sacct: Optional Slurm accounting executable, used only to report how manager jobs ended.
+    :param system_software_allowed_owners: Users of whom one must own each trusted executable (interpreter,
+        Bubblewrap and Slurm clients); empty to check no owner.
+    :param system_software_allowed_groups: Groups of which one must own each trusted executable; empty to check
+        no group.
     """
 
     workspace: Path
@@ -362,6 +378,8 @@ class Policy:
     max_output_bytes: int = 65_536
     request_max_age: int = 3600
     sacct: Path | None = None
+    system_software_allowed_owners: tuple[str, ...] = ()
+    system_software_allowed_groups: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _path(self.workspace, "workspace")
@@ -398,6 +416,8 @@ class Policy:
         if len(set(names)) != len(names):
             raise ValueError("launcher names must be unique")
         _authorized_keys(self.authorized_keys)
+        for name in SYSTEM_SOFTWARE_KEYS:
+            _account_names(getattr(self, name), name)
         _integer(self.max_records, "max_records", 1, 100_000)
         _integer(self.max_submissions, "max_submissions", 1, self.max_records)
         _number(self.poll_seconds, "poll_seconds", 0.05, 60.0)
@@ -598,6 +618,9 @@ def policy_document(policy: Policy) -> dict[str, object]:
         result["slurm_conf"] = str(policy.slurm_conf)
     if policy.sacct is not None:
         result["sacct"] = str(policy.sacct)
+    for name in SYSTEM_SOFTWARE_KEYS:
+        if getattr(policy, name):
+            result[name] = list(getattr(policy, name))
     return result
 
 
@@ -652,6 +675,7 @@ def _decode_policy(data: bytes) -> Policy:
         "max_output_bytes",
         "request_max_age",
         "sacct",
+        *SYSTEM_SOFTWARE_KEYS,
     }
     if "authorized_keys" not in value:
         raise ValueError("policy authorized_keys is required and must be a nonempty array")
@@ -672,6 +696,10 @@ def _decode_policy(data: bytes) -> Policy:
     raw_authorized_keys = value["authorized_keys"]
     if not isinstance(raw_authorized_keys, list) or not raw_authorized_keys:
         raise ValueError("policy authorized_keys must be a nonempty array")
+    for name in SYSTEM_SOFTWARE_KEYS:
+        # Written only when set, so a policy without them keeps its document and digest.
+        if name in value and (not isinstance(value[name], list) or not value[name]):
+            raise ValueError(f"policy {name} must be a nonempty array when present")
     kwargs = {
         name: value[name]
         for name in (
@@ -698,6 +726,8 @@ def _decode_policy(data: bytes) -> Policy:
         authorized_keys=_authorized_keys(tuple(raw_authorized_keys)),
         slurm_conf=_json_path(value["slurm_conf"], "slurm_conf") if "slurm_conf" in value else None,
         sacct=_json_path(value["sacct"], "sacct") if "sacct" in value else None,
+        system_software_allowed_owners=tuple(value.get("system_software_allowed_owners", ())),
+        system_software_allowed_groups=tuple(value.get("system_software_allowed_groups", ())),
         **kwargs,
     )
 
@@ -750,6 +780,7 @@ __all__ = [
     "PUBLIC_KEY_BYTES",
     "PUBLISHED_LAUNCHER_SETTINGS",
     "SIGNATURE_BYTES",
+    "SYSTEM_SOFTWARE_KEYS",
     "ApprovedLauncher",
     "Policy",
     "canonical_key_text",

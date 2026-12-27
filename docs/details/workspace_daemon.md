@@ -314,6 +314,7 @@ or restores a default. `init` discovers what is not given:
 | `slurm_conf` | optional fixed Slurm configuration file | `SLURM_CONF` when it names a file, else `/etc/slurm/slurm.conf` when present |
 | `max_submissions` | quota of manager starts kept in the ledger history (see [Quotas](#quotas)) | 128 |
 | `force` | `true` approves CPU, memory and time above the sanity limits | `false` |
+| `system_software_allowed_owners`, `system_software_allowed_groups` | users and groups of which one must own the interpreter, `bwrap` and the Slurm clients (see below) | empty: no ownership check |
 | `cluster` (`init` only) | the fixed Slurm cluster name | `SLURM_CLUSTER_NAME`, the `ClusterName` of the Slurm configuration, or a bounded `scontrol show config` call |
 | `scontrol` (`init` only) | used only to discover the cluster name | on `PATH` |
 
@@ -388,12 +389,18 @@ directory.
   workspace may still hold `exchange/managers/`, `logs/batch/` and
   `.httk-workspace/daemon/jobs/` from before; remove them by hand.
 
-Trusted code (the *httk* installation, launcher bundles, Python interpreter
-and Slurm clients) must stay outside the workspace, be owned by you or root,
-and not be world-writable, nor may directories leading to them. Group write
-permission is accepted, so anyone in a file's group is trusted like you; on a
-host with shared project groups, remove group write with `chmod g-w`. The
-exchange must be the workspace's own `exchange/`.
+Trusted code (the *httk* installation, launcher bundles, Python interpreter,
+`bwrap` and Slurm clients) must stay outside the workspace, which confined jobs
+can write, and must not be world-writable. Who owns it is not checked by
+default: on many HPC systems a software account builds and owns the
+interpreter, and the daemon trusts the environment it is started in as you do.
+To require an owner, list the users in `system_software_allowed_owners` and
+the groups in `system_software_allowed_groups` (comma-separated names); the
+interpreter, `bwrap`, `sbatch`, `squeue` and `scancel` (the files they resolve
+to) must then be owned by one of the listed users and one of the listed
+groups. A name that does not resolve on the host is refused when it is set,
+and again when the daemon starts. The exchange must be the workspace's own
+`exchange/`.
 
 The Python interpreter must also not be reached through the workspace: Python
 finds a virtual environment through the path it is started by, not the file
@@ -697,9 +704,10 @@ state of one manager through a signed request.
 `daemon.json` (format version 4) lists the `signature_algorithms` the daemon
 can verify. The daemon runs in the configured `python`, which need not be the
 interpreter running `httk daemon`, so `init`, `check`, `reload` and `run`
-check that interpreter as the bootstrap does (an executable regular file owned
-by you or root, not writable by others, neither in nor reached through the
-workspace, with no virtual environment there) and then probe
+check that interpreter as the bootstrap does (an executable regular file, not
+world-writable, owned as `system_software_allowed_owners` and
+`system_software_allowed_groups` require when they are set, neither in nor
+reached through the workspace, with no virtual environment there) and then probe
 it, as the bootstrap starts it, before they activate or publish anything (a
 `workspace move` republishing the enrollment, and a reused probe result, are
 checked again). The probe imports the

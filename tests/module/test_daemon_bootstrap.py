@@ -1,8 +1,10 @@
 """Test broker bootstrap argument and descriptor boundaries with a non-confining recorder."""
 
 import base64
+import grp
 import json
 import os
+import pwd
 import runpy
 import subprocess
 import sys
@@ -521,23 +523,47 @@ def test_bootstrap_has_no_runtime_initialization_route(tmp_path: Path) -> None:
     assert not record.exists()
 
 
-@pytest.mark.parametrize("defect", ["world_writable", "foreign_owner", "mutable_root"])
-def test_broker_commands_keep_ownership_checks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str) -> None:
+def _owners(owners: tuple[str, ...] = (), groups: tuple[str, ...] = ()) -> SimpleNamespace:
+    return SimpleNamespace(system_software_allowed_owners=owners, system_software_allowed_groups=groups)
+
+
+@pytest.mark.parametrize("defect", ["world_writable", "mutable_root"])
+def test_broker_commands_keep_mode_and_root_checks(tmp_path: Path, defect: str) -> None:
     api: dict[str, Any] = runpy.run_path(str(BOOTSTRAP))
     _, policy, _ = _layout(tmp_path)
     sbatch = Path(policy["sbatch"])
     mutable = (Path(policy["workspace"]),)
-    # The broker sees the Slurm clients through its read-only host view, so only ownership and roots matter.
-    api["_check_command"](sbatch, mutable)
+    # Group and owner write are accepted; the broker sees the Slurm clients through its read-only host view.
+    sbatch.chmod(0o775)
+    api["_check_command"](sbatch, mutable, _owners())
     if defect == "world_writable":
         sbatch.chmod(0o757)
-    elif defect == "foreign_owner":
-        monkeypatch.setattr(api["os"], "geteuid", lambda: sbatch.stat().st_uid + 1)
     else:
         sbatch = Path(policy["workspace"]) / ".httk-workspace/daemon/broker/sbatch"
         _write_executable(sbatch)
-    with pytest.raises(ValueError, match="unprotected ownership or mode|across a mutable root"):
-        api["_check_command"](sbatch, mutable)
+    with pytest.raises(ValueError, match="is world-writable|across a mutable root"):
+        api["_check_command"](sbatch, mutable, _owners())
+
+
+def test_ownership_is_checked_only_against_the_listed_users_and_groups(tmp_path: Path) -> None:
+    api: dict[str, Any] = runpy.run_path(str(BOOTSTRAP))
+    _, policy, _ = _layout(tmp_path)
+    sbatch = Path(policy["sbatch"])
+    mutable = (Path(policy["workspace"]),)
+    information = sbatch.stat()
+    owner = pwd.getpwuid(information.st_uid).pw_name
+    group = grp.getgrgid(information.st_gid).gr_name
+    other_owner = next(entry.pw_name for entry in pwd.getpwall() if entry.pw_uid != information.st_uid)
+    other_group = next(entry.gr_name for entry in grp.getgrall() if entry.gr_gid != information.st_gid)
+    # No list: whoever owns it, as with software a system account installed.
+    api["_check_command"](sbatch, mutable, _owners())
+    api["_check_command"](sbatch, mutable, _owners((other_owner, owner), (group,)))
+    with pytest.raises(ValueError, match=f"not by one of system_software_allowed_owners \\({other_owner}\\)"):
+        api["_check_command"](sbatch, mutable, _owners((other_owner,)))
+    with pytest.raises(ValueError, match="not by one of system_software_allowed_groups"):
+        api["_check_command"](sbatch, mutable, _owners((owner,), (other_group,)))
+    with pytest.raises(ValueError, match="system_software_allowed_owners names an unknown owner: 'no-such-user-x9'"):
+        api["_check_command"](sbatch, mutable, _owners(("no-such-user-x9",)))
 
 
 def test_mutable_root_resolves_workspace_symlinks(tmp_path: Path) -> None:
@@ -553,7 +579,7 @@ def test_mutable_root_resolves_workspace_symlinks(tmp_path: Path) -> None:
 
     roots = api["_mutable_roots"](policy)
     with pytest.raises(ValueError, match="mutable root"):
-        api["_check_command"](alias_parent / "workspace" / "sbatch", roots)
+        api["_check_command"](alias_parent / "workspace" / "sbatch", roots, _owners())
 
 
 @pytest.mark.parametrize("mode", ["workspace", "exchange"])

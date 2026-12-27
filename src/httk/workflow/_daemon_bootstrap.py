@@ -2,8 +2,10 @@
 
 import argparse
 import fcntl
+import grp
 import json
 import os
+import pwd
 import re
 import runpy
 import socket
@@ -176,15 +178,60 @@ def _mutable_roots(policy: Any) -> tuple[Path, ...]:
     return (_resolve_declared_path(policy.workspace, strict=False),)
 
 
-def _check_command(path: Path, mutable_roots: tuple[Path, ...]) -> None:
+def _allowed_ids(policy: Any) -> tuple[dict[int, str] | None, dict[int, str] | None]:
+    """Resolve the policy's allowed owners and groups of trusted executables; ``None`` where none are listed.
+
+    :param policy: The validated daemon policy.
+    :return: User and group IDs mapped to their names.
+    :raises ValueError: If a listed user or group is unknown here.
+    """
+
+    def resolve(names: tuple[str, ...], lookup: Any, kind: str) -> dict[int, str] | None:
+        if not names:
+            return None
+        result: dict[int, str] = {}
+        for name in names:
+            try:
+                result[lookup(name)] = name
+            except KeyError:
+                raise ValueError(f"system_software_allowed_{kind}s names an unknown {kind}: {name!r}") from None
+        return result
+
+    return (
+        resolve(policy.system_software_allowed_owners, lambda name: pwd.getpwnam(name).pw_uid, "owner"),
+        resolve(policy.system_software_allowed_groups, lambda name: grp.getgrnam(name).gr_gid, "group"),
+    )
+
+
+def _check_command(path: Path, mutable_roots: tuple[Path, ...], policy: Any) -> None:
+    """Refuse a trusted executable that resolves into a mutable root, is not an executable regular file, is
+    world-writable, or is not owned by a user and group the policy lists (when it lists them).
+
+    :param path: The configured executable.
+    :param mutable_roots: Roots writable from inside the confinement.
+    :param policy: The validated daemon policy.
+    :raises ValueError: If the executable is refused.
+    """
+
     resolved = _resolve_declared_path(path, strict=True)
     if any(_overlap(resolved, mutable_root) for mutable_root in mutable_roots):
         raise ValueError(f"trusted command resolves across a mutable root: {path}")
     information = resolved.stat()
     if not stat.S_ISREG(information.st_mode) or information.st_mode & 0o111 == 0:
         raise ValueError(f"trusted command must be an executable regular file: {path}")
-    if information.st_uid not in (0, os.geteuid()) or information.st_mode & 0o002:
-        raise ValueError(f"trusted command has unprotected ownership or mode: {path}")
+    if information.st_mode & 0o002:
+        raise ValueError(f"trusted command is world-writable: {path}")
+    owners, groups = _allowed_ids(policy)
+    if owners is not None and information.st_uid not in owners:
+        raise ValueError(
+            f"trusted command is owned by user ID {information.st_uid}, not by one of system_software_allowed_owners "
+            f"({', '.join(owners.values())}): {path}"
+        )
+    if groups is not None and information.st_gid not in groups:
+        raise ValueError(
+            f"trusted command is owned by group ID {information.st_gid}, not by one of "
+            f"system_software_allowed_groups ({', '.join(groups.values())}): {path}"
+        )
 
 
 def _check_interpreter(policy: Any) -> None:
@@ -213,7 +260,7 @@ def _check_interpreter(policy: Any) -> None:
             _resolve_declared_path(configuration, strict=False), mutable_roots
         ):
             raise ValueError(f"trusted interpreter has a virtual environment in a mutable root: {configuration}")
-    _check_command(path, mutable_roots)
+    _check_command(path, mutable_roots, policy)
 
 
 def _policy_snapshot(data: bytes) -> int:
@@ -325,7 +372,7 @@ def _prepare_sandbox(
     # Before anything runs: the interpreter also runs dead-owner recovery on the host, outside the sandbox.
     _check_interpreter(policy)
     for command in (policy.bwrap, policy.sbatch, policy.squeue, policy.scancel):
-        _check_command(command, resolved_mutable)
+        _check_command(command, resolved_mutable, policy)
     if policy.slurm_conf is not None:
         resolved_slurm_conf = _resolve_declared_path(policy.slurm_conf, strict=True)
         if any(_overlap(resolved_slurm_conf, mutable_root) for mutable_root in resolved_mutable):

@@ -24,7 +24,9 @@ _MODES = {
 _KEYS_HELP = (
     "keys: launchers and authorized_keys (lists, comma-separated), bwrap, python, sbatch, "
     "squeue, scancel (executables), sacct and slurm_conf (optional paths; an empty value unsets), "
-    "max_submissions, force (true or false: approve CPU, memory and time above the sanity limits)"
+    "max_submissions, force (true or false: approve CPU, memory and time above the sanity limits), "
+    "system_software_allowed_owners and system_software_allowed_groups (lists of user and group names, one of "
+    "which must own the interpreter, bwrap and Slurm clients; empty by default: no ownership check)"
 )
 
 
@@ -60,7 +62,7 @@ def _add_subcommands(modes: "argparse._SubParsersAction[argparse.ArgumentParser]
                 default=[],
                 type=_pair,
                 metavar="KEY=VALUE",
-                help="add one launcher name or authorized key after the values are set (repeatable)",
+                help="add one item to a list key after the values are set (repeatable)",
             )
             parser.set_defaults(pairs_parser=parser)
         if mode == "set":
@@ -70,14 +72,15 @@ def _add_subcommands(modes: "argparse._SubParsersAction[argparse.ArgumentParser]
                 default=[],
                 type=_pair,
                 metavar="KEY=VALUE",
-                help="remove one launcher name or authorized key, last (repeatable)",
+                help="remove one item from a list key, last (repeatable)",
             )
         if mode == "unset":
             parser.add_argument(
                 "keys",
                 metavar="KEY",
                 nargs="+",
-                help="clear sacct or slurm_conf, or reset max_submissions or force to its default",
+                help="clear sacct, slurm_conf or a system_software_allowed_* list, or reset max_submissions or force to its "
+                "default",
             )
         if mode == "show":
             parser.add_argument("--json", action="store_true", help="print the description as one JSON document")

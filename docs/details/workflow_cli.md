@@ -1741,7 +1741,7 @@ The daemon itself is set up on its host with `httk daemon` (see
 | --- | --- | --- |
 | `daemon init WORKSPACE [KEY=VALUE...]` | approve global `slurm` launchers, create and enable the exchange when it is not enabled and enroll the workspace, then check the sandbox | `--add KEY=VALUE` |
 | `daemon set WORKSPACE KEY=VALUE...` | change the daemon configuration (values, then `--add`, then `--remove`), activated by `reload` or when the daemon next starts | `--add KEY=VALUE`, `--remove KEY=VALUE` |
-| `daemon unset WORKSPACE KEY...` | clear `sacct` or `slurm_conf`, or reset `max_submissions` or `force` to its default | |
+| `daemon unset WORKSPACE KEY...` | clear `sacct`, `slurm_conf` or a `system_software_allowed_*` list, or reset `max_submissions` or `force` to its default | |
 | `daemon show WORKSPACE` | describe the enrollment and its daemon configuration | `--json` |
 | `daemon check WORKSPACE` | activate the configuration and check the real sandbox and scheduler clients | |
 | `daemon run WORKSPACE` | activate the configuration and run the confined Slurm broker | `--once` |

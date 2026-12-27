@@ -35,7 +35,7 @@ except ImportError as _missing:
 from . import _fs
 from ._confine import confine_settings
 from ._daemon_activation import activation_document, read_active_snapshot, verify_active_snapshot
-from ._daemon_bootstrap import _broker_environment, _check_interpreter
+from ._daemon_bootstrap import _allowed_ids, _broker_environment, _check_interpreter
 from ._daemon_cli import _anchored
 from ._daemon_client import MAX_DAEMON_DOCUMENT_BYTES
 from ._daemon_keys import canonical_public_key, initialize_response_seed, response_public_key
@@ -43,6 +43,7 @@ from ._daemon_policy import (
     _LAUNCHER_NAME,
     MAX_PUBLISHED_TEXT,
     PUBLISHED_LAUNCHER_SETTINGS,
+    SYSTEM_SOFTWARE_KEYS,
     ApprovedLauncher,
     Policy,
     _object_without_duplicates,
@@ -90,11 +91,19 @@ _CONFIGURATION_FORMAT = "httk-workspace-daemon-configuration"
 _CONFIGURATION_VERSION = 1
 #: The largest saved daemon configuration, in bytes: room for well over a hundred composite authorized keys.
 _MAX_CONFIGURATION_BYTES = 512 * 1024
-_LIST_KEYS = ("launchers", "authorized_keys")
+_LIST_KEYS = ("launchers", "authorized_keys", *SYSTEM_SOFTWARE_KEYS)
 _EXECUTABLE_KEYS = ("bwrap", "python", "sbatch", "squeue", "scancel")
 _OPTIONAL_KEYS = ("sacct", "slurm_conf")
 #: The daemon configuration keys, in their stored and displayed order.
-CONFIGURATION_KEYS = (*_LIST_KEYS, *_EXECUTABLE_KEYS, *_OPTIONAL_KEYS, "max_submissions", "force")
+CONFIGURATION_KEYS = (
+    "launchers",
+    "authorized_keys",
+    *_EXECUTABLE_KEYS,
+    *_OPTIONAL_KEYS,
+    "max_submissions",
+    "force",
+    *SYSTEM_SOFTWARE_KEYS,
+)
 #: Keys accepted only by ``init``: the cluster is part of the fixed enrollment, scontrol only discovers it.
 INITIALIZE_KEYS = ("cluster", "scontrol")
 
@@ -114,6 +123,8 @@ class _Configuration:
     slurm_conf: Path | None
     max_submissions: int
     force: bool
+    system_software_allowed_owners: tuple[str, ...] = ()
+    system_software_allowed_groups: tuple[str, ...] = ()
 
 
 def _read_bounded(path: Path, limit: int, *, protected: bool = False) -> bytes:
@@ -455,7 +466,13 @@ def _apply(document: dict[str, object], changes: Sequence[tuple[str, str]], keys
                 raise ValueError(f"{key} is fixed by the enrollment; changing it requires a new enrollment")
             raise ValueError(f"unknown daemon configuration key {key!r}; valid keys: {', '.join(keys)}")
         if operation == "unset":
-            defaults = {"sacct": None, "slurm_conf": None, "max_submissions": _DEFAULT_MAX_SUBMISSIONS, "force": False}
+            defaults: dict[str, object] = {
+                "sacct": None,
+                "slurm_conf": None,
+                "max_submissions": _DEFAULT_MAX_SUBMISSIONS,
+                "force": False,
+                **{name: [] for name in SYSTEM_SOFTWARE_KEYS},
+            }
             if key not in defaults:
                 raise ValueError(f"daemon configuration {key} is required; set it to replace it")
             document[key] = defaults[key]
@@ -464,8 +481,8 @@ def _apply(document: dict[str, object], changes: Sequence[tuple[str, str]], keys
             document[key] = _setting(key, value)
             continue
         if key not in _LIST_KEYS:
-            raise ValueError(f"--{operation} applies only to the list keys {' and '.join(_LIST_KEYS)}: {key}")
-        current = document[key]
+            raise ValueError(f"--{operation} applies only to the list keys {', '.join(_LIST_KEYS)}: {key}")
+        current = document.setdefault(key, [])
         assert isinstance(current, list)
         if operation == "add" and value not in current:
             current.append(value)
@@ -516,6 +533,8 @@ def _stored_list(document: Mapping[str, object], key: str) -> tuple[str, ...]:
 def _configuration(document: Mapping[str, object]) -> _Configuration:
     """Validate one configuration document, as stored or as ``init`` and ``configure`` assembled it."""
 
+    # A configuration saved before the system-software lists existed has none: no ownership is checked.
+    document = {**{name: [] for name in SYSTEM_SOFTWARE_KEYS}, **document}
     if set(document) != {"format", "format_version", *CONFIGURATION_KEYS}:
         raise ValueError("daemon configuration fields are missing or unknown")
     # Bounded when assembled as well as when read, so init and configure refuse what could never be read back.
@@ -539,6 +558,8 @@ def _configuration(document: Mapping[str, object]) -> _Configuration:
         slurm_conf=None if document["slurm_conf"] is None else _stored_path(document, "slurm_conf"),
         max_submissions=max_submissions,
         force=force,
+        system_software_allowed_owners=_stored_list(document, "system_software_allowed_owners"),
+        system_software_allowed_groups=_stored_list(document, "system_software_allowed_groups"),
     )
 
 
@@ -572,7 +593,10 @@ def _compile(
         cluster=cluster,
         slurm_conf=configuration.slurm_conf,
         max_submissions=configuration.max_submissions,
+        system_software_allowed_owners=configuration.system_software_allowed_owners,
+        system_software_allowed_groups=configuration.system_software_allowed_groups,
     )
+    _allowed_ids(policy)  # refuse an unknown user or group when it is configured, not first when the daemon starts
     for launcher in approved:
         # Build each submission once now, so a setting the packaged dispatcher refuses fails at approval.
         submission(policy, launcher, "0" * 32, operator_key="")  # the key only names the pool

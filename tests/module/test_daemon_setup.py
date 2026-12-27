@@ -5,6 +5,7 @@ import errno
 import hashlib
 import json
 import os
+import pwd
 import subprocess
 import sys
 import threading
@@ -260,6 +261,8 @@ def test_initialize_freezes_slurm_launchers_and_publishes_the_daemon_document(
         "slurm_conf": None,
         "max_submissions": 128,
         "force": False,
+        "system_software_allowed_owners": [],
+        "system_software_allowed_groups": [],
     }
     with pytest.raises(ValueError, match=f"daemon directory already exists: {policy.daemon}"):
         _initialize(layout, "small")
@@ -1022,7 +1025,14 @@ def test_show_prints_the_enrollment_and_the_configuration(tmp_path: Path, capsys
         "cluster: test-cluster",
     ]
     assert lines[6:8] == ["launchers=small,large", f"authorized_keys={AUTHORIZED_KEY}"]
-    assert lines[-4:] == ["sacct=", "slurm_conf=", "max_submissions=128", "force=false"]
+    assert lines[-6:] == [
+        "sacct=",
+        "slurm_conf=",
+        "max_submissions=128",
+        "force=false",
+        "system_software_allowed_owners=",
+        "system_software_allowed_groups=",
+    ]
     assert _daemon_cli.command(["show", workspace, "--json"], program="httk") == 0
     document = json.loads(capsys.readouterr().out)
     assert document == _daemon_setup.describe(layout.workspace.root)
@@ -1574,7 +1584,7 @@ def test_an_untrusted_interpreter_is_refused_before_it_is_ever_run(tmp_path: Pat
     else:
         python = _logging_python(tmp_path / "service" / "python3", log)
         python.chmod(0o757)
-        message = "trusted command has unprotected ownership or mode"
+        message = "trusted command is world-writable"
     with pytest.raises(ValueError, match=message):
         _initialize(layout, "small", changes=[("set", f"python={python}")])
     assert not log.exists()
@@ -1664,10 +1674,10 @@ def test_a_reused_probe_result_still_checks_the_interpreter_first(tmp_path: Path
     document = (layout.exchange / "daemon.json").read_bytes()
     python.chmod(0o757)
     _configure(layout, ("set", "max_submissions=3"))
-    with pytest.raises(ValueError, match="trusted command has unprotected ownership or mode"):
+    with pytest.raises(ValueError, match="trusted command is world-writable"):
         _activate(layout)
     # Relocation (here, republishing at the same path) checks it as well.
-    with pytest.raises(ValueError, match="trusted command has unprotected ownership or mode"):
+    with pytest.raises(ValueError, match="trusted command is world-writable"):
         _daemon_setup.relocate(layout.workspace.root)
     assert _active(layout) == active and (layout.exchange / "daemon.json").read_bytes() == document
     python.chmod(0o755)
@@ -1675,6 +1685,42 @@ def test_a_reused_probe_result_still_checks_the_interpreter_first(tmp_path: Path
     _daemon_setup.relocate(layout.workspace.root)
     # The checked file is unchanged, so its probe result was reused rather than run again.
     assert log.read_text(encoding="utf-8") == runs
+
+
+def test_interpreter_ownership_is_checked_only_against_the_configured_owner_lists(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    python = _executable(tmp_path / "service" / "python3", f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    owner = pwd.getpwuid(python.stat().st_uid).pw_name
+    other = next(entry.pw_name for entry in pwd.getpwall() if entry.pw_uid != python.stat().st_uid)
+    _initialize(
+        layout, "small", changes=[("set", f"python={python}"), ("set", f"system_software_allowed_owners={owner}")]
+    )
+    assert _stored_configuration(layout)["system_software_allowed_owners"] == [owner]
+    assert load_policy(_active(layout)).system_software_allowed_owners == (owner,)
+    saved = (_state(layout) / "configuration.json").read_bytes()
+    with pytest.raises(ValueError, match="system_software_allowed_owners names an unknown owner"):
+        _configure(layout, ("add", "system_software_allowed_owners=no-such-user-x9"))
+    assert (_state(layout) / "configuration.json").read_bytes() == saved
+    active = _active(layout)
+    _configure(layout, ("set", f"system_software_allowed_owners={other}"))
+    with pytest.raises(ValueError, match="not by one of system_software_allowed_owners"):
+        _activate(layout)
+    assert _active(layout) == active
+    _configure(layout, ("unset", "system_software_allowed_owners"))
+    assert _stored_configuration(layout)["system_software_allowed_owners"] == []
+    assert load_policy(_activate(layout)).system_software_allowed_owners == ()
+
+
+def test_a_configuration_saved_without_the_owner_lists_checks_no_ownership(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    _initialize(layout, "small")
+    path = _state(layout) / "configuration.json"
+    document = json.loads(path.read_bytes())
+    del document["system_software_allowed_owners"], document["system_software_allowed_groups"]
+    path.write_text(json.dumps(document), encoding="utf-8")
+    configuration = cast(dict[str, object], _daemon_setup.describe(layout.workspace.root)["configuration"])
+    assert configuration["system_software_allowed_groups"] == []
+    assert "system_software_allowed_owners" not in json.loads(_active(layout).read_bytes())
 
 
 def test_an_interpreter_that_cannot_import_the_daemon_service_refuses_init_before_anything_is_created(

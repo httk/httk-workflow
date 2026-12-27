@@ -69,6 +69,12 @@ jobs:
       - name: Install development and release dependencies
         run: python -m pip install -e ".[dev,ci,docs,release]"
 
+      - name: Remove world write from the interpreter, which the daemon refuses (the runner image makes its tool cache mode 777)
+        run: |
+          interpreter="$(python -c 'import os, sys; print(os.path.realpath(sys.executable))')"
+          stat -c '%A %U:%G %n' "$interpreter"
+          sudo chmod o-w "$interpreter"
+
       - name: Run release checks
         run: make release-check
 
